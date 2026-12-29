@@ -1054,7 +1054,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         fileSize: Int64,
         tracker: inout TransferTracker
     ) throws {
-        let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE)
+        let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_EXCL)
         let state = copyfile_state_alloc()
         defer { _ = copyfile_state_free(state) }
 
@@ -1127,6 +1127,11 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
 
         if rc != 0 {
             let err = errno
+            if err != EEXIST,
+               let partial = POSIXFileHelpers.lstatInfo(at: dst),
+               !partial.isDirectory || partial.isSymlink {
+                _ = Darwin.unlink(dst.path)
+            }
             switch err {
             case ENOENT:
                 throw FinderPlusError.itemNotFound(src)
@@ -1357,7 +1362,23 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 }
             }
             restoreRelaxedDirectoryModes()
-            try? fm.moveItem(at: stageBackupURL, to: cleanDst)
+            do {
+                try fm.moveItem(at: stageBackupURL, to: cleanDst)
+            } catch {
+                // If an external process occupied `cleanDst` during rollback, never delete the external item;
+                // preserve `stageBackupURL` in `replacedBackups` so Undo still restores the user's displaced item!
+                if !wasRootCreatedInThisBatch {
+                    let fallbackDest = displacedIntraBatchMoveSource ?? cleanDst
+                    tracker.replacedBackups.append(ReplacedItemBackupEntry(
+                        destinationURL: fallbackDest,
+                        backupURL: stageBackupURL
+                    ))
+                    if let displacedIntraBatchMoveSource {
+                        tracker.movedPairs.removeValue(forKey: displacedIntraBatchMoveSource)
+                        tracker.movedDestinationInodes.removeValue(forKey: displacedIntraBatchMoveSource)
+                    }
+                }
+            }
         }
 
         for (origSrc, movedDst) in descendantMovedEntries {
@@ -1412,7 +1433,8 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
 
             // If `stagedChildURL` itself is our identity-verified moved directory with restrictive permissions (e.g. `0o555`),
             // temporarily relax it so cross-parent APFS `fm.moveItem` staging & backup relocation succeeds without `EACCES`.
-            if (rawStat.st_mode & S_IFMT) == S_IFDIR {
+            let isMovedChildDirectory = (rawStat.st_mode & S_IFMT) == S_IFDIR
+            if isMovedChildDirectory {
                 _ = inspectAndRelaxDirectoryNode(stagedChildURL)
             }
 
@@ -1425,11 +1447,17 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 rollbackRescuedChildrenAndStage(&tracker)
                 throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: stagedChildURL)
             }
-            let movedChildPrefix = stagedChildURL.path.hasSuffix("/") ? stagedChildURL.path : stagedChildURL.path + "/"
-            prefixCache = prefixCache.filter { key, _ in
-                key != stagedChildURL.path && !key.hasPrefix(movedChildPrefix)
+            if isMovedChildDirectory {
+                let movedChildPrefix = stagedChildURL.path.hasSuffix("/") ? stagedChildURL.path : stagedChildURL.path + "/"
+                prefixCache.removeValue(forKey: stagedChildURL.path)
+                if !prefixCache.isEmpty {
+                    let subtreeKeys = prefixCache.keys.filter { $0.hasPrefix(movedChildPrefix) }
+                    for key in subtreeKeys {
+                        prefixCache.removeValue(forKey: key)
+                    }
+                }
+                remapRestoredModes(from: stagedChildURL, to: siblingStageURL)
             }
-            remapRestoredModes(from: stagedChildURL, to: siblingStageURL)
             rescuedChildren.append(RescuedMovedChild(
                 origSrc: origSrc,
                 relativeComponents: comps,
@@ -1454,14 +1482,94 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             }
         } catch {
             if tracker.createdManifest.count > manifestCountBeforeInstall {
-                for entry in tracker.createdManifest[manifestCountBeforeInstall..<tracker.createdManifest.count] where entry.isDirectory {
-                    if let st = POSIXFileHelpers.lstatInfo(at: entry.url), st.isDirectory && !st.isSymlink {
-                        _ = Darwin.chmod(entry.url.path, mode_t(0o700))
+                let phaseCCreated = Array(tracker.createdManifest[manifestCountBeforeInstall..<tracker.createdManifest.count])
+                tracker.createdManifest.removeSubrange(manifestCountBeforeInstall..<tracker.createdManifest.count)
+
+                var ownedDirByPath: [String: CreatedArtifactManifestEntry] = [:]
+                ownedDirByPath.reserveCapacity(phaseCCreated.count)
+                for entry in phaseCCreated where entry.isDirectory {
+                    ownedDirByPath[entry.url.standardizedFileURL.path] = entry
+                }
+
+                func verifyOwnedPhaseCDirectoryChain(_ targetDirURL: URL) -> POSIXFileHelpers.StatMetadata? {
+                    guard let rootEntry = ownedDirByPath[cleanDst.path],
+                          let rootStat = POSIXFileHelpers.lstatInfo(at: cleanDst),
+                          !rootStat.isSymlink && rootStat.isDirectory,
+                          Int32(rootStat.device) == rootEntry.device && UInt64(rootStat.inode) == rootEntry.inode else {
+                        return nil
+                    }
+                    let comps = relativeComponentsInCleanDst(targetDirURL)
+                    if comps.isEmpty {
+                        return targetDirURL.standardizedFileURL.path == cleanDst.path ? rootStat : nil
+                    }
+                    var cur = cleanDst
+                    var lastStat = rootStat
+                    for comp in comps {
+                        cur = cur.appendingPathComponent(comp, isDirectory: false).standardizedFileURL
+                        guard let stepEntry = ownedDirByPath[cur.path],
+                              let st = POSIXFileHelpers.lstatInfo(at: cur),
+                              !st.isSymlink && st.isDirectory,
+                              Int32(st.device) == stepEntry.device && UInt64(st.inode) == stepEntry.inode else {
+                            return nil
+                        }
+                        lastStat = st
+                    }
+                    return lastStat
+                }
+
+                // 1. Relax restrictive modes (`0o700`) shallowest-first ONLY on symlink-free, `(dev, inode)`-verified owned directories!
+                let ownedDirsShallowFirst = phaseCCreated
+                    .filter(\.isDirectory)
+                    .sorted { $0.url.pathComponents.count < $1.url.pathComponents.count }
+                var relaxedPhaseCDirs: [(entry: CreatedArtifactManifestEntry, origMode: mode_t)] = []
+                for dirEntry in ownedDirsShallowFirst {
+                    let cleanDirURL = dirEntry.url.standardizedFileURL
+                    guard let st = verifyOwnedPhaseCDirectoryChain(cleanDirURL) else {
+                        continue
+                    }
+                    let origMode = st.mode & 0o7777
+                    if (origMode & 0o700) != 0o700 {
+                        if Darwin.chmod(cleanDirURL.path, origMode | 0o700) == 0 {
+                            relaxedPhaseCDirs.append((dirEntry, origMode))
+                        }
                     }
                 }
-                tracker.createdManifest.removeSubrange(manifestCountBeforeInstall..<tracker.createdManifest.count)
+
+                // 2. Unwind owned Phase-C artifacts deepest-first via identity-verified `unlink` / `rmdir` (never `fm.removeItem`!).
+                let phaseCDeepestFirst = phaseCCreated.sorted { lhs, rhs in
+                    let ld = lhs.url.pathComponents.count
+                    let rd = rhs.url.pathComponents.count
+                    if ld != rd { return ld > rd }
+                    if lhs.isDirectory != rhs.isDirectory { return !lhs.isDirectory }
+                    return lhs.url.path > rhs.url.path
+                }
+                for entry in phaseCDeepestFirst {
+                    let cleanEntryURL = entry.url.standardizedFileURL
+                    if entry.isDirectory {
+                        guard verifyOwnedPhaseCDirectoryChain(cleanEntryURL) != nil else { continue }
+                        _ = Darwin.rmdir(cleanEntryURL.path)
+                    } else {
+                        if cleanEntryURL.path != cleanDst.path {
+                            let parentURL = cleanEntryURL.deletingLastPathComponent().standardizedFileURL
+                            guard verifyOwnedPhaseCDirectoryChain(parentURL) != nil else { continue }
+                        }
+                        guard let st = POSIXFileHelpers.lstatInfo(at: cleanEntryURL),
+                              (!st.isDirectory || st.isSymlink),
+                              Int32(st.device) == entry.device && UInt64(st.inode) == entry.inode else {
+                            continue
+                        }
+                        _ = Darwin.unlink(cleanEntryURL.path)
+                    }
+                }
+
+                // 3. Restore original modes on any owned directory that survived (`ENOTEMPTY` due to external files).
+                for item in relaxedPhaseCDirs.reversed() {
+                    let cleanDirURL = item.entry.url.standardizedFileURL
+                    if verifyOwnedPhaseCDirectoryChain(cleanDirURL) != nil {
+                        _ = Darwin.chmod(cleanDirURL.path, item.origMode)
+                    }
+                }
             }
-            try? fm.removeItem(at: cleanDst)
             if !detachedManifestEntries.isEmpty {
                 tracker.createdManifest.append(contentsOf: detachedManifestEntries)
             }

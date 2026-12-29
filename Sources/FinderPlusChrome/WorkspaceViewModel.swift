@@ -185,8 +185,8 @@ public final class WorkspaceViewModel {
                 recomputeAllVisiblePanes()
             }
 
-            let folderSizeExclusionsChanged = settings.excludedDirectoryNames != oldValue.excludedDirectoryNames
-                || settings.excludeDirectoriesInFolderSizes != oldValue.excludeDirectoriesInFolderSizes
+            let folderSizeExclusionsChanged = settings.effectiveFolderSizeExcludedDirectories
+                != oldValue.effectiveFolderSizeExcludedDirectories
             if folderSizeExclusionsChanged {
                 syncExcludedDirectoriesToEngine(recalculateVisiblePanes: true)
             } else if settings.calculateFolderSizesAutomatically && !oldValue.calculateFolderSizesAutomatically {
@@ -198,8 +198,7 @@ public final class WorkspaceViewModel {
             if settings.excludeDirectoriesInSearch != oldValue.excludeDirectoriesInSearch {
                 includeExcludedDirectoriesInCurrentSearch = false
             }
-            if (settings.excludedDirectoryNames != oldValue.excludedDirectoryNames
-                || settings.excludeDirectoriesInSearch != oldValue.excludeDirectoriesInSearch),
+            if settings.effectiveSearchExcludedDirectories != oldValue.effectiveSearchExcludedDirectories,
                isCommandPalettePresented,
                commandPaletteTab == .search,
                !commandPaletteQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -325,6 +324,7 @@ public final class WorkspaceViewModel {
     @ObservationIgnored private var watchDebounceTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var pendingRevealTable: [PendingRevealKey: Set<URL>] = [:]
     @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var activeSearchGeneration: UInt64 = 0
     @ObservationIgnored private var volumeStreamTask: Task<Void, Never>?
     @ObservationIgnored private var shelfStreamTask: Task<Void, Never>?
     @ObservationIgnored private var memorySamplerTask: Task<Void, Never>?
@@ -1100,6 +1100,7 @@ public final class WorkspaceViewModel {
         scanTasks[targetSlot]?.cancel()
         folderSizeTasks[targetSlot]?.cancel()
         folderSizeFlushTasks[targetSlot]?.cancel()
+        folderSizeFlushTasks.removeValue(forKey: targetSlot)
         pendingFolderSizesBySlot.removeValue(forKey: targetSlot)
         gitTasks[targetSlot]?.cancel()
 
@@ -1384,6 +1385,7 @@ public final class WorkspaceViewModel {
         let targetSlot = slot ?? activeSlot
         folderSizeTasks[targetSlot]?.cancel()
         folderSizeFlushTasks[targetSlot]?.cancel()
+        folderSizeFlushTasks.removeValue(forKey: targetSlot)
         pendingFolderSizesBySlot.removeValue(forKey: targetSlot)
 
         guard let state = paneStates[targetSlot] else { return }
@@ -1526,7 +1528,9 @@ public final class WorkspaceViewModel {
         if recalculateVisiblePanes {
             for slot in PaneSlot.allCases {
                 folderSizeTasks[slot]?.cancel()
+                folderSizeTasks.removeValue(forKey: slot)
                 folderSizeFlushTasks[slot]?.cancel()
+                folderSizeFlushTasks.removeValue(forKey: slot)
                 pendingFolderSizesBySlot.removeValue(forKey: slot)
                 if var state = paneStates[slot] {
                     state.folderSizes = [:]
@@ -2875,6 +2879,7 @@ public final class WorkspaceViewModel {
     }
 
     public func dismissCommandPalette() {
+        activeSearchGeneration &+= 1
         searchTask?.cancel()
         isSearching = false
         var transaction = Transaction()
@@ -2889,6 +2894,8 @@ public final class WorkspaceViewModel {
     }
 
     public func triggerLiveSearch() {
+        activeSearchGeneration &+= 1
+        let generation = activeSearchGeneration
         searchTask?.cancel()
         let raw = commandPaletteQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard commandPaletteTab == .search, !raw.isEmpty else {
@@ -2928,110 +2935,228 @@ public final class WorkspaceViewModel {
         searchResults = []
         let searchRef = services.search
 
-        searchTask = Task { [weak self] in
+        searchTask = Task.detached(priority: .userInitiated) { [weak self] in
             await searchRef.cancelActiveSearches()
             try? await Task.sleep(for: .milliseconds(15))
             guard !Task.isCancelled else { return }
 
+            var ranker = IncrementalSearchRanker(rootURL: root, maxResults: parsed.maxResults)
+            var publishedBatchCount = 0
+            var lastPublishNanos: UInt64 = 0
+            var hasUnpublishedChanges = false
+
             do {
-                var accumulated: [SearchResult] = []
                 for try await batch in searchRef.search(parsed) {
-                    guard let self, !Task.isCancelled else { break }
-                    accumulated.append(contentsOf: batch)
-                    accumulated = Self.deduplicateAndRankSearchResults(
-                        accumulated,
-                        rootURL: root,
-                        maxResults: parsed.maxResults
-                    )
-                    self.searchResults = accumulated
-                    if accumulated.count >= parsed.maxResults {
+                    guard !Task.isCancelled else { break }
+                    guard !batch.isEmpty else { continue }
+
+                    let changed = ranker.ingest(batch)
+                    if changed {
+                        hasUnpublishedChanges = true
+                    }
+
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    let shouldPublishNow = publishedBatchCount == 0
+                        || (hasUnpublishedChanges && (now - lastPublishNanos) >= 28_000_000)
+
+                    if shouldPublishNow {
+                        let snapshot = ranker.currentResults()
+                        publishedBatchCount += 1
+                        lastPublishNanos = now
+                        hasUnpublishedChanges = false
+
+                        let keepGoing = await MainActor.run { [weak self] () -> Bool in
+                            guard let self,
+                                  !Task.isCancelled,
+                                  self.activeSearchGeneration == generation else {
+                                return false
+                            }
+                            self.searchResults = snapshot
+                            return true
+                        }
+                        if !keepGoing {
+                            break
+                        }
+                    }
+
+                    if ranker.count >= parsed.maxResults {
                         break
                     }
                 }
-                if let self, !Task.isCancelled {
+
+                let finalSnapshot = hasUnpublishedChanges ? ranker.currentResults() : nil
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          !Task.isCancelled,
+                          self.activeSearchGeneration == generation else {
+                        return
+                    }
+                    if let finalSnapshot {
+                        self.searchResults = finalSnapshot
+                    }
                     self.isSearching = false
                 }
             } catch {
-                if let self, !Task.isCancelled {
+                let partialSnapshot = hasUnpublishedChanges ? ranker.currentResults() : nil
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          !Task.isCancelled,
+                          self.activeSearchGeneration == generation else {
+                        return
+                    }
+                    if let partialSnapshot {
+                        self.searchResults = partialSnapshot
+                    }
                     self.isSearching = false
                 }
             }
         }
     }
 
-    private struct SearchDedupeKey: Hashable {
-        let standardizedURL: URL
-        let matchedLineNumber: Int?
-    }
-
-    private static func relativeComponentDepth(of url: URL, under root: URL) -> Int {
-        let rootPath = root.standardizedFileURL.path
-        let itemPath = url.standardizedFileURL.path
-        if rootPath == "/" {
-            return itemPath.dropFirst().split(separator: "/").count
+    /// Off-`@MainActor` incremental top-K search ranker with precomputed `(standardizedPath, relativeDepth)` keys
+    /// and binary-search insertion ($O(\log N)$ comparisons per item, zero repeated URL standardization or path splitting).
+    nonisolated private struct IncrementalSearchRanker: Sendable {
+        struct DedupeKey: Hashable, Sendable {
+            let standardizedPath: String
+            let matchedLineNumber: Int?
         }
-        if itemPath == rootPath {
-            return 0
-        }
-        if itemPath.hasPrefix(rootPath + "/") {
-            let suffix = itemPath.dropFirst(rootPath.count + 1)
-            return suffix.split(separator: "/").count
-        }
-        return url.standardizedFileURL.pathComponents.count
-    }
 
-    private static func deduplicateAndRankSearchResults(
-        _ results: [SearchResult],
-        rootURL: URL,
-        maxResults: Int
-    ) -> [SearchResult] {
-        guard !results.isEmpty else { return [] }
-        var bestByKey: [SearchDedupeKey: SearchResult] = [:]
-        bestByKey.reserveCapacity(results.count)
+        struct Entry: Sendable {
+            let key: DedupeKey
+            let result: SearchResult
+            let score: Double
+            let relativeDepth: Int
+            let isDirectory: Bool
+            let name: String
+            let lineNumber: Int
 
-        for result in results {
-            let key = SearchDedupeKey(
-                standardizedURL: result.item.url.standardizedFileURL,
-                matchedLineNumber: result.matchedLineNumber
-            )
-            if let existing = bestByKey[key] {
-                if result.score > existing.score {
-                    bestByKey[key] = result
+            @inline(__always)
+            static func ranksBefore(_ a: Entry, _ b: Entry) -> Bool {
+                if a.score != b.score {
+                    return a.score > b.score
                 }
-            } else {
-                bestByKey[key] = result
+                if a.relativeDepth != b.relativeDepth {
+                    return a.relativeDepth < b.relativeDepth
+                }
+                if a.isDirectory != b.isDirectory {
+                    return a.isDirectory && !b.isDirectory
+                }
+                let nameOrder = NaturalStringComparator.compare(a.name, b.name)
+                if nameOrder != .orderedSame {
+                    return nameOrder == .orderedAscending
+                }
+                if a.lineNumber != b.lineNumber {
+                    return a.lineNumber < b.lineNumber
+                }
+                return a.key.standardizedPath < b.key.standardizedPath
             }
         }
 
-        var sorted = Array(bestByKey.values)
-        sorted.sort { a, b in
-            if a.score != b.score {
-                return a.score > b.score
-            }
-            let depthA = relativeComponentDepth(of: a.item.url, under: rootURL)
-            let depthB = relativeComponentDepth(of: b.item.url, under: rootURL)
-            if depthA != depthB {
-                return depthA < depthB
-            }
-            if a.item.isDirectory != b.item.isDirectory {
-                return a.item.isDirectory
-            }
-            let nameOrder = NaturalStringComparator.compare(a.item.name, b.item.name)
-            if nameOrder != .orderedSame {
-                return nameOrder == .orderedAscending
-            }
-            let lineA = a.matchedLineNumber ?? 0
-            let lineB = b.matchedLineNumber ?? 0
-            if lineA != lineB {
-                return lineA < lineB
-            }
-            return a.item.url.path < b.item.url.path
+        let rootPath: String
+        let rootPrefix: String
+        let maxResults: Int
+        private var sorted: [Entry] = []
+        private var byKey: [DedupeKey: Entry] = [:]
+
+        init(rootURL: URL, maxResults: Int) {
+            let stdRoot = Self.cleanPath(rootURL.standardizedFileURL.path)
+            self.rootPath = stdRoot
+            self.rootPrefix = stdRoot == "/" ? "/" : (stdRoot + "/")
+            self.maxResults = max(1, maxResults)
+            let cap = min(256, self.maxResults)
+            self.sorted.reserveCapacity(cap)
+            self.byKey.reserveCapacity(cap)
         }
 
-        if sorted.count > maxResults {
-            return Array(sorted.prefix(maxResults))
+        var count: Int { sorted.count }
+
+        private static func cleanPath(_ raw: String) -> String {
+            if raw.count > 1 && raw.hasSuffix("/") {
+                return String(raw.dropLast())
+            }
+            return raw
         }
-        return sorted
+
+        private func computeDepth(for stdPath: String) -> Int {
+            if stdPath == rootPath {
+                return 0
+            }
+            if stdPath.hasPrefix(rootPrefix) {
+                let sub = stdPath.dropFirst(rootPrefix.count)
+                guard !sub.isEmpty else { return 0 }
+                var slashes = 0
+                for b in sub.utf8 where b == 0x2F {
+                    slashes += 1
+                }
+                return slashes + 1
+            }
+            var slashes = 0
+            for b in stdPath.dropFirst().utf8 where b == 0x2F {
+                slashes += 1
+            }
+            return slashes + 1
+        }
+
+        private func lowerBoundIndex(for entry: Entry) -> Int {
+            var lo = 0
+            var hi = sorted.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if Entry.ranksBefore(entry, sorted[mid]) {
+                    hi = mid
+                } else {
+                    lo = mid + 1
+                }
+            }
+            return lo
+        }
+
+        mutating func ingest(_ batch: [SearchResult]) -> Bool {
+            var mutated = false
+            for res in batch {
+                let stdPath = Self.cleanPath(res.item.url.standardizedFileURL.path)
+                let key = DedupeKey(standardizedPath: stdPath, matchedLineNumber: res.matchedLineNumber)
+                let entry = Entry(
+                    key: key,
+                    result: res,
+                    score: res.score,
+                    relativeDepth: computeDepth(for: stdPath),
+                    isDirectory: res.item.isDirectory,
+                    name: res.item.name,
+                    lineNumber: res.matchedLineNumber ?? 0
+                )
+
+                if let existing = byKey[key] {
+                    guard Entry.ranksBefore(entry, existing) else { continue }
+                    if let oldIdx = sorted.firstIndex(where: { $0.key == key }) {
+                        sorted.remove(at: oldIdx)
+                    }
+                    let insertIdx = lowerBoundIndex(for: entry)
+                    sorted.insert(entry, at: insertIdx)
+                    byKey[key] = entry
+                    mutated = true
+                    continue
+                }
+
+                if sorted.count >= maxResults {
+                    guard let worst = sorted.last, Entry.ranksBefore(entry, worst) else {
+                        continue
+                    }
+                    let evicted = sorted.removeLast()
+                    byKey.removeValue(forKey: evicted.key)
+                }
+
+                let insertIdx = lowerBoundIndex(for: entry)
+                sorted.insert(entry, at: insertIdx)
+                byKey[key] = entry
+                mutated = true
+            }
+            return mutated
+        }
+
+        func currentResults() -> [SearchResult] {
+            sorted.map(\.result)
+        }
     }
 
     public func executeShortcutAction(_ action: ShortcutActionID) {

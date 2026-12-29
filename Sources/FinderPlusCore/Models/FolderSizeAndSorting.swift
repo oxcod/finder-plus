@@ -8,19 +8,22 @@ public struct FolderSizeInfo: Sendable, Hashable, Codable {
     public let fileCount: Int
     public let directoryCount: Int
     public let calculatedAt: Date
+    public let isSkipped: Bool
 
     public init(
         logicalBytes: Int64,
         allocatedBytes: Int64? = nil,
         fileCount: Int = 0,
         directoryCount: Int = 0,
-        calculatedAt: Date = Date()
+        calculatedAt: Date = Date(),
+        isSkipped: Bool = false
     ) {
         self.logicalBytes = logicalBytes
         self.allocatedBytes = allocatedBytes ?? logicalBytes
         self.fileCount = fileCount
         self.directoryCount = directoryCount
         self.calculatedAt = calculatedAt
+        self.isSkipped = isSkipped
     }
 }
 
@@ -40,6 +43,9 @@ public enum FolderSizeState: Sendable, Hashable, Codable {
     public static var unknown: FolderSizeState { .uncalculated }
 
     public static func ready(from info: FolderSizeInfo, maxSiblingBytes: Int64 = 0) -> FolderSizeState {
+        if info.isSkipped {
+            return .uncalculated
+        }
         let prop = Self.computeProportion(bytes: info.logicalBytes, maxBytes: maxSiblingBytes)
         return .ready(
             logicalBytes: info.logicalBytes,

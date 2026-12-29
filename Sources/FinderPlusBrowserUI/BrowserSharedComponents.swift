@@ -1280,7 +1280,8 @@ enum BrowserContextMenuBuilder {
                         if shouldRemove {
                             perItemTags.removeAll { $0.color == color }
                         } else if !perItemTags.contains(where: { $0.color == color }) {
-                            perItemTags.append(FinderTag(name: localizedColorTitle, color: color))
+                            // Store canonical `color.displayName` in xattr metadata; presentation localizes dynamically!
+                            perItemTags.append(FinderTag(name: color.displayName, color: color))
                         }
                         callbacks.onRequestSetTags([item.url], perItemTags)
                     }

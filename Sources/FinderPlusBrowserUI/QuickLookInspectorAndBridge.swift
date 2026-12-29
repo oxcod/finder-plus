@@ -421,11 +421,17 @@ public struct QuickLookInspectorView: View {
 
     @ViewBuilder
     private func folderMetadataRows(for item: FileItem) -> some View {
+        let isSkippedByExclusion = folderSizeState == nil
+            && inspectorState.fallbackFolderInfo?.url == item.url
+            && inspectorState.fallbackFolderInfo?.info.isSkipped == true
+
         let resolvedState: FolderSizeState = {
             if let folderSizeState {
                 return folderSizeState
             }
-            if let fallbackFolderInfo = inspectorState.fallbackFolderInfo, fallbackFolderInfo.url == item.url {
+            if let fallbackFolderInfo = inspectorState.fallbackFolderInfo,
+               fallbackFolderInfo.url == item.url,
+               !fallbackFolderInfo.info.isSkipped {
                 return .ready(from: fallbackFolderInfo.info)
             }
             return .uncalculated
@@ -463,7 +469,29 @@ public struct QuickLookInspectorView: View {
             )
 
         case .uncalculated, .failed:
-            if let immediate = item.childCount {
+            if isSkippedByExclusion {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(L10n.tr(lang, zh: "逻辑大小", en: "Logical Size"))
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(theme.textTertiary.swiftUIColor)
+                    Spacer(minLength: 6)
+                    Text(L10n.tr(lang, zh: "已跳过", en: "Skipped"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.textTertiary.swiftUIColor)
+                    Button(L10n.tr(lang, zh: "计算", en: "Calculate")) {
+                        let targetURL = item.url
+                        Task {
+                            if let info = try? await services.folderSizes.calculateFolderSize(at: targetURL, forceRefresh: true),
+                               singleDirectoryURLForSizing == targetURL {
+                                inspectorState.fallbackFolderInfo = (targetURL, info)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(theme.accentPrimary.swiftUIColor)
+                }
+            } else if let immediate = item.childCount {
                 metadataRow(
                     label: L10n.tr(lang, zh: "包含项数", en: "Items"),
                     value: L10n.tr(lang, zh: "\(immediate) 项", en: "\(immediate) items")
@@ -646,7 +674,7 @@ public struct QuickLookInspectorView: View {
                             if isAppliedToAll {
                                 itemTags.removeAll { $0.color == color }
                             } else if !itemTags.contains(where: { $0.color == color }) {
-                                itemTags.append(FinderTag(name: colorLabel, color: color))
+                                itemTags.append(FinderTag(name: color.displayName, color: color))
                             }
                             nextMap[url] = itemTags
                         }

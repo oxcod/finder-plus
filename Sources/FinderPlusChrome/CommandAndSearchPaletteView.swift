@@ -7,6 +7,7 @@ import FinderPlusCore
 public struct CommandAndSearchPaletteView: View {
     @Bindable var viewModel: WorkspaceViewModel
     @ViewState private var selectedIndex: Int = 0
+    @ViewState private var pinnedSearchResultID: String?
     @ViewState private var focusGeneration: UInt64 = 1
 
     public init(viewModel: WorkspaceViewModel) {
@@ -79,6 +80,7 @@ public struct CommandAndSearchPaletteView: View {
         }
         .onAppear {
             selectedIndex = 0
+            pinnedSearchResultID = nil
             focusGeneration &+= 1
             if viewModel.commandPaletteTab == .search && !viewModel.commandPaletteQuery.isEmpty {
                 viewModel.triggerLiveSearch()
@@ -86,9 +88,26 @@ public struct CommandAndSearchPaletteView: View {
         }
         .onChange(of: viewModel.commandPaletteTab) { _, newTab in
             selectedIndex = 0
+            pinnedSearchResultID = nil
             focusGeneration &+= 1
             if newTab == .search {
                 viewModel.triggerLiveSearch()
+            }
+        }
+        .onChange(of: viewModel.searchResults) { _, newResults in
+            guard viewModel.commandPaletteTab == .search,
+                  let pinnedID = pinnedSearchResultID else {
+                return
+            }
+            if let newIdx = newResults.firstIndex(where: { $0.id == pinnedID }) {
+                if selectedIndex != newIdx {
+                    selectedIndex = newIdx
+                }
+            } else if newResults.isEmpty {
+                selectedIndex = 0
+            } else {
+                selectedIndex = min(selectedIndex, newResults.count - 1)
+                pinnedSearchResultID = newResults[selectedIndex].id
             }
         }
     }
@@ -122,6 +141,7 @@ public struct CommandAndSearchPaletteView: View {
                 placeholderColor: theme.textTertiary.nsColor,
                 onTextChanged: { _ in
                     selectedIndex = 0
+                    pinnedSearchResultID = nil
                     if viewModel.commandPaletteTab == .search {
                         viewModel.triggerLiveSearch()
                     }
@@ -129,12 +149,26 @@ public struct CommandAndSearchPaletteView: View {
                 onMoveUp: {
                     let count = currentListCount(commandEntries: commandEntries)
                     guard count > 0 else { return }
-                    selectedIndex = (selectedIndex - 1 + count) % count
+                    let baseIdx = viewModel.commandPaletteTab == .search
+                        ? resolvedSearchSelectionIndex(in: viewModel.searchResults)
+                        : min(max(0, selectedIndex), count - 1)
+                    let nextIdx = (baseIdx - 1 + count) % count
+                    selectedIndex = nextIdx
+                    if viewModel.commandPaletteTab == .search {
+                        pinnedSearchResultID = viewModel.searchResults[nextIdx].id
+                    }
                 },
                 onMoveDown: {
                     let count = currentListCount(commandEntries: commandEntries)
                     guard count > 0 else { return }
-                    selectedIndex = (selectedIndex + 1) % count
+                    let baseIdx = viewModel.commandPaletteTab == .search
+                        ? resolvedSearchSelectionIndex(in: viewModel.searchResults)
+                        : min(max(0, selectedIndex), count - 1)
+                    let nextIdx = (baseIdx + 1) % count
+                    selectedIndex = nextIdx
+                    if viewModel.commandPaletteTab == .search {
+                        pinnedSearchResultID = viewModel.searchResults[nextIdx].id
+                    }
                 },
                 onTabSwitch: {
                     var tx = Transaction()
@@ -231,6 +265,7 @@ public struct CommandAndSearchPaletteView: View {
                         Button {
                             viewModel.searchScopeSelection = scope
                             selectedIndex = 0
+                            pinnedSearchResultID = nil
                             viewModel.triggerLiveSearch()
                         } label: {
                             Text(scope.localizedTitle(lang))
@@ -309,6 +344,7 @@ public struct CommandAndSearchPaletteView: View {
                     Button {
                         viewModel.includeExcludedDirectoriesInCurrentSearch.toggle()
                         selectedIndex = 0
+                        pinnedSearchResultID = nil
                         viewModel.triggerLiveSearch()
                     } label: {
                         HStack(spacing: 4) {
@@ -385,6 +421,7 @@ public struct CommandAndSearchPaletteView: View {
         Button {
             viewModel.searchMode = mode
             selectedIndex = 0
+            pinnedSearchResultID = nil
             viewModel.triggerLiveSearch()
         } label: {
             Text(title)
@@ -547,13 +584,15 @@ public struct CommandAndSearchPaletteView: View {
             .frame(maxWidth: .infinity)
             .frame(height: 180)
         } else {
+            let activeSearchIdx = resolvedSearchSelectionIndex(in: results)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(results.enumerated()), id: \.element.id) { idx, result in
-                            let selected = idx == min(selectedIndex, max(0, results.count - 1))
+                            let selected = idx == activeSearchIdx
                             Button {
                                 selectedIndex = idx
+                                pinnedSearchResultID = result.id
                                 activateSearchResult(result, revealInPane: NSEvent.modifierFlags.contains(.command))
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -675,6 +714,15 @@ public struct CommandAndSearchPaletteView: View {
         viewModel.commandPaletteTab == .commands ? commandEntries.count : viewModel.searchResults.count
     }
 
+    private func resolvedSearchSelectionIndex(in results: [SearchResult]) -> Int {
+        guard !results.isEmpty else { return 0 }
+        if let pinnedID = pinnedSearchResultID,
+           let pinnedIdx = results.firstIndex(where: { $0.id == pinnedID }) {
+            return pinnedIdx
+        }
+        return min(max(0, selectedIndex), results.count - 1)
+    }
+
     private func handleReturnKey(commandHeld: Bool, commandEntries: [CommandEntry]) {
         if viewModel.commandPaletteTab == .commands {
             guard !commandEntries.isEmpty else { return }
@@ -682,7 +730,7 @@ public struct CommandAndSearchPaletteView: View {
             commandEntries[idx].perform()
         } else {
             guard !viewModel.searchResults.isEmpty else { return }
-            let idx = min(max(0, selectedIndex), viewModel.searchResults.count - 1)
+            let idx = resolvedSearchSelectionIndex(in: viewModel.searchResults)
             activateSearchResult(viewModel.searchResults[idx], revealInPane: commandHeld)
         }
     }
@@ -690,7 +738,7 @@ public struct CommandAndSearchPaletteView: View {
     private func handleOpenSearchResultInEditor() {
         guard viewModel.commandPaletteTab == .search,
               !viewModel.searchResults.isEmpty else { return }
-        let idx = min(max(0, selectedIndex), viewModel.searchResults.count - 1)
+        let idx = resolvedSearchSelectionIndex(in: viewModel.searchResults)
         let res = viewModel.searchResults[idx]
         viewModel.dismissCommandPalette()
         viewModel.openInEditor(targetURL: res.item.url, line: res.matchedLineNumber)
@@ -1089,6 +1137,8 @@ public struct CommandAndSearchPaletteView: View {
                 var tx = Transaction()
                 tx.disablesAnimations = true
                 withTransaction(tx) {
+                    viewModel.searchScopeSelection = .currentFolder
+                    viewModel.searchMode = .filename
                     viewModel.commandPaletteTab = .search
                 }
                 viewModel.triggerLiveSearch()

@@ -105,17 +105,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     }
 
     private static func normalizeExcludedDirectoryNames(_ names: Set<String>) -> Set<String> {
-        var cleaned = Set<String>()
-        cleaned.reserveCapacity(names.count)
-        for raw in names {
-            let trimmed = raw
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            if !trimmed.isEmpty && trimmed != "." && trimmed != ".." {
-                cleaned.insert(trimmed)
-            }
-        }
-        return cleaned
+        AppSettings.normalizeExcludedDirectorySet(names)
     }
 
     public func setExcludedDirectories(_ names: Set<String>) async {
@@ -391,10 +381,16 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         progressHandler: (@Sendable (Int64, Int) -> Void)?
     ) async throws -> FolderSizeInfo {
         let key = normalizeKey(url)
-        let rootIsExcluded = excludedDirectoryNames.contains(key.lastPathComponent)
+        let rootIsExcluded = AppSettings.isExcludedDirectoryName(key.lastPathComponent, in: excludedDirectoryNames)
 
         if !forceRefresh && rootIsExcluded {
-            return FolderSizeInfo(logicalBytes: 0, allocatedBytes: 0, fileCount: 0, directoryCount: 0)
+            return FolderSizeInfo(
+                logicalBytes: 0,
+                allocatedBytes: 0,
+                fileCount: 0,
+                directoryCount: 0,
+                isSkipped: true
+            )
         }
 
         if !forceRefresh, var hit = cache[key] {

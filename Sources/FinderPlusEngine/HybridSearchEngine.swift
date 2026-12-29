@@ -74,6 +74,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
     private static let batchTimeLimitNanos: UInt64 = 25_000_000 // 25ms
     private static let maxNativeContentFileBytes: Int64 = 32 * 1_024 * 1_024
     private static let maxPhase0Depth2Directories = 512
+    private static let maxPhase0ScannedEntries = 20_000
     private static let executionQueue = DispatchQueue(
         label: "com.finderplus.engine.search",
         qos: .userInitiated,
@@ -224,7 +225,6 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         let normalizedExtensions: Set<String>
         let normalizedExcludedList: [String]
         let excludedExactSet: Set<String>
-        let excludedLowerSet: Set<String>
         let regex: NSRegularExpression?
         let tokens: [String]
         let loweredTokens: [String]
@@ -239,21 +239,8 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 }.filter { !$0.isEmpty }
             )
 
-            var exactExcluded = Set<String>()
-            var lowerExcluded = Set<String>()
-            exactExcluded.reserveCapacity(query.excludedDirectoryNames.count)
-            lowerExcluded.reserveCapacity(query.excludedDirectoryNames.count)
-            for raw in query.excludedDirectoryNames {
-                let cleaned = raw
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                if !cleaned.isEmpty && cleaned != "." && cleaned != ".." {
-                    exactExcluded.insert(cleaned)
-                    lowerExcluded.insert(cleaned.lowercased())
-                }
-            }
+            let exactExcluded = AppSettings.normalizeExcludedDirectorySet(query.excludedDirectoryNames)
             self.excludedExactSet = exactExcluded
-            self.excludedLowerSet = lowerExcluded
             self.normalizedExcludedList = exactExcluded.sorted()
 
             if query.useRegex && !query.text.isEmpty {
@@ -274,9 +261,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
 
         @inline(__always)
         func isExcludedDirectoryName(_ name: String) -> Bool {
-            guard !excludedExactSet.isEmpty else { return false }
-            if excludedExactSet.contains(name) { return true }
-            return excludedLowerSet.contains(name.lowercased())
+            AppSettings.isExcludedDirectoryName(name, in: excludedExactSet)
         }
     }
 
@@ -402,19 +387,42 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 if let maxDepth, maxDepth <= coveredDepth {
                     break
                 }
+                if coveredDepth >= 1 && initialFrontier.isEmpty {
+                    break
+                }
 
                 if !preferNativeFallbacks, let fdURL = fdExecutableURL {
-                    try runFdFilenameSearch(
-                        fdURL: fdURL,
-                        roots: existingRoots,
-                        rootPrefixes: rootPrefixes,
-                        minDepth: coveredDepth > 0 ? (coveredDepth + 1) : nil,
-                        maxDepth: maxDepth,
-                        matcher: matcher,
-                        emittedPaths: &emittedPaths,
-                        searchID: searchID,
-                        emitter: &emitter
-                    )
+                    do {
+                        try runFdFilenameSearch(
+                            fdURL: fdURL,
+                            roots: existingRoots,
+                            rootPrefixes: rootPrefixes,
+                            minDepth: coveredDepth > 0 ? (coveredDepth + 1) : nil,
+                            maxDepth: maxDepth,
+                            matcher: matcher,
+                            emittedPaths: &emittedPaths,
+                            searchID: searchID,
+                            emitter: &emitter
+                        )
+                    } catch {
+                        // `fd` exits 1 on PCRE lookaround/backreference regexes that `NSRegularExpression` supports.
+                        // Seamlessly resume from `initialFrontier` via native BFS with `emittedPaths` dedup!
+                        if !registry.isCancelled(searchID) && !emitter.hasReachedLimit {
+                            if !initialFrontier.isEmpty {
+                                try runNativeFilenameBFS(
+                                    initialQueue: initialFrontier,
+                                    initialVisitedDirectories: initialVisitedDirectories,
+                                    maxDepth: maxDepth,
+                                    matcher: matcher,
+                                    emittedPaths: &emittedPaths,
+                                    searchID: searchID,
+                                    emitter: &emitter
+                                )
+                            } else {
+                                throw error
+                            }
+                        }
+                    }
                 } else if !initialFrontier.isEmpty {
                     try runNativeFilenameBFS(
                         initialQueue: initialFrontier,
@@ -525,6 +533,78 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             let standardizedPath: String
             let relativeDepth: Int
             let score: Double
+
+            @inline(__always)
+            static func ranksBefore(_ lhs: Candidate, _ rhs: Candidate) -> Bool {
+                if lhs.score != rhs.score {
+                    return lhs.score > rhs.score
+                }
+                if lhs.relativeDepth != rhs.relativeDepth {
+                    return lhs.relativeDepth < rhs.relativeDepth
+                }
+                if lhs.item.isDirectory != rhs.item.isDirectory {
+                    return lhs.item.isDirectory && !rhs.item.isDirectory
+                }
+                let cmp = NaturalStringComparator.compare(lhs.item.name, rhs.item.name)
+                if cmp != .orderedSame {
+                    return cmp == .orderedAscending
+                }
+                return lhs.standardizedPath < rhs.standardizedPath
+            }
+        }
+
+        /// Strictly bounded top-K collector (`O(min(matches, maxResults))` memory) so even `maxResults: 1`
+        /// over huge directories retains at most `maxResults` matching `FileItem`s in memory.
+        struct BoundedTopKCollector {
+            let limit: Int
+            private(set) var ordered: [Candidate] = []
+            private var byPath: [String: Candidate] = [:]
+
+            init(limit: Int) {
+                self.limit = max(1, limit)
+                let initialCap = min(256, max(1, limit))
+                self.ordered.reserveCapacity(initialCap)
+                self.byPath.reserveCapacity(initialCap)
+            }
+
+            private func lowerBoundIndex(for candidate: Candidate) -> Int {
+                var lo = 0
+                var hi = ordered.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if Candidate.ranksBefore(candidate, ordered[mid]) {
+                        hi = mid
+                    } else {
+                        lo = mid + 1
+                    }
+                }
+                return lo
+            }
+
+            mutating func offer(_ candidate: Candidate) {
+                if let prev = byPath[candidate.standardizedPath] {
+                    guard Candidate.ranksBefore(candidate, prev) else { return }
+                    if let oldIdx = ordered.firstIndex(where: { $0.standardizedPath == prev.standardizedPath }) {
+                        ordered.remove(at: oldIdx)
+                    }
+                    let insertIdx = lowerBoundIndex(for: candidate)
+                    ordered.insert(candidate, at: insertIdx)
+                    byPath[candidate.standardizedPath] = candidate
+                    return
+                }
+
+                if ordered.count >= limit {
+                    guard let worst = ordered.last, Candidate.ranksBefore(candidate, worst) else {
+                        return
+                    }
+                    let evicted = ordered.removeLast()
+                    byPath.removeValue(forKey: evicted.standardizedPath)
+                }
+
+                let insertIdx = lowerBoundIndex(for: candidate)
+                ordered.insert(candidate, at: insertIdx)
+                byPath[candidate.standardizedPath] = candidate
+            }
         }
 
         let query = matcher.query
@@ -533,8 +613,11 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         let needTags = (query.tagFilter != nil)
 
         var visitedDirectories = Set<VisitedDirKey>()
-        var candidatesByPath: [String: Candidate] = [:]
+        var topK = BoundedTopKCollector(limit: query.maxResults)
         var depth1Dirs: [QueueNode] = []
+        var incompleteRootFrontier: [QueueNode] = []
+        var allRootsCompleted = true
+        var scannedEntries = 0
 
         // Depth 1 pass across all roots:
         // Evaluates EVERY Depth-1 item (even if its name is in `excludedDirectoryNames`, so searching
@@ -542,15 +625,22 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         // Depth 2 for any directory in `excludedDirectoryNames`.
         let allowDescendToDepth2 = (maxDepth == nil || maxDepth! >= 2)
 
-        for root in roots {
-            if registry.isCancelled(searchID) { break }
+        for (rootIdx, root) in roots.enumerated() {
+            if registry.isCancelled(searchID) {
+                allRootsCompleted = false
+                break
+            }
+            if scannedEntries >= Self.maxPhase0ScannedEntries {
+                allRootsCompleted = false
+                for remRoot in roots[rootIdx...] {
+                    incompleteRootFrontier.append(QueueNode(url: remRoot, depth: 0))
+                }
+                break
+            }
+
             let rootPath = root.path
             if rootPath == "/dev" || rootPath == "/System/Volumes/Data" {
                 continue
-            }
-            var rootStat = Darwin.stat()
-            if rootPath.withCString({ fstatat(AT_FDCWD, $0, &rootStat, 0) == 0 }), rootStat.st_ino != 0 {
-                visitedDirectories.insert(VisitedDirKey(dev: rootStat.st_dev, ino: rootStat.st_ino))
             }
 
             guard let snapshot = try? DarwinDirectoryScanner.scanDirectorySync(
@@ -560,31 +650,37 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 currentUID: uid,
                 currentGID: gid
             ) else {
+                // Do NOT mark Depth 1 as covered when a root scan fails; preserve root in frontier for retry.
+                allRootsCompleted = false
+                incompleteRootFrontier.append(QueueNode(url: root, depth: 0))
                 continue
             }
 
+            var rootStat = Darwin.stat()
+            if rootPath.withCString({ fstatat(AT_FDCWD, $0, &rootStat, 0) == 0 }), rootStat.st_ino != 0 {
+                visitedDirectories.insert(VisitedDirKey(dev: rootStat.st_dev, ino: rootStat.st_ino))
+            }
+
+            var finishedThisRoot = true
             for item in snapshot.items {
-                if registry.isCancelled(searchID) { break }
+                if registry.isCancelled(searchID) {
+                    finishedThisRoot = false
+                    break
+                }
+                if scannedEntries >= Self.maxPhase0ScannedEntries {
+                    finishedThisRoot = false
+                    break
+                }
+                scannedEntries += 1
 
                 if let score = Self.evaluateFilenameMatch(item: item, relativeDepth: 1, matcher: matcher) {
                     let stdPath = Self.stripTrailingSlash(item.url.standardizedFileURL.path)
-                    if let existing = candidatesByPath[stdPath] {
-                        if score > existing.score || (score == existing.score && 1 < existing.relativeDepth) {
-                            candidatesByPath[stdPath] = Candidate(
-                                item: item,
-                                standardizedPath: stdPath,
-                                relativeDepth: 1,
-                                score: score
-                            )
-                        }
-                    } else {
-                        candidatesByPath[stdPath] = Candidate(
-                            item: item,
-                            standardizedPath: stdPath,
-                            relativeDepth: 1,
-                            score: score
-                        )
-                    }
+                    topK.offer(Candidate(
+                        item: item,
+                        standardizedPath: stdPath,
+                        relativeDepth: 1,
+                        score: score
+                    ))
                 }
 
                 if allowDescendToDepth2,
@@ -603,24 +699,38 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                     }
                 }
             }
+
+            if !finishedThisRoot {
+                allRootsCompleted = false
+                incompleteRootFrontier.append(QueueNode(url: root, depth: 0))
+            }
         }
 
-        var coveredThroughDepth = 1
-        var nextBFSFrontier: [QueueNode] = allowDescendToDepth2 ? depth1Dirs : []
+        var coveredThroughDepth = allRootsCompleted ? 1 : 0
+        var nextBFSFrontier: [QueueNode] = incompleteRootFrontier + (allowDescendToDepth2 ? depth1Dirs : [])
 
-        // Depth 2 pass when eligible Depth-1 directories fit within the instant Phase-0 budget:
-        if allowDescendToDepth2,
+        // Depth 2 pass when all roots completed and eligible Depth-1 directories fit within the instant Phase-0 budget:
+        if allRootsCompleted,
+           allowDescendToDepth2,
            !registry.isCancelled(searchID),
-           depth1Dirs.count <= Self.maxPhase0Depth2Directories {
+           depth1Dirs.count <= Self.maxPhase0Depth2Directories,
+           scannedEntries < Self.maxPhase0ScannedEntries {
             let allowDescendToDepth3 = (maxDepth == nil || maxDepth! >= 3)
             var depth2Dirs: [QueueNode] = []
+            var unscannedOrFailedDepth1Dirs: [QueueNode] = []
             var completedAllDepth2 = true
 
-            for d1Node in depth1Dirs {
+            for (d1Idx, d1Node) in depth1Dirs.enumerated() {
                 if registry.isCancelled(searchID) {
                     completedAllDepth2 = false
                     break
                 }
+                if scannedEntries >= Self.maxPhase0ScannedEntries {
+                    completedAllDepth2 = false
+                    unscannedOrFailedDepth1Dirs.append(contentsOf: depth1Dirs[d1Idx...])
+                    break
+                }
+
                 guard let snapshot2 = try? DarwinDirectoryScanner.scanDirectorySync(
                     at: d1Node.url,
                     includeHidden: query.includeHidden,
@@ -628,14 +738,24 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                     currentUID: uid,
                     currentGID: gid
                 ) else {
+                    // Never mark Depth 2 as covered when a Depth-1 directory scan fails!
+                    completedAllDepth2 = false
+                    unscannedOrFailedDepth1Dirs.append(d1Node)
                     continue
                 }
 
+                var finishedThisD1 = true
                 for item in snapshot2.items {
                     if registry.isCancelled(searchID) {
-                        completedAllDepth2 = false
+                        finishedThisD1 = false
                         break
                     }
+                    if scannedEntries >= Self.maxPhase0ScannedEntries {
+                        finishedThisD1 = false
+                        break
+                    }
+                    scannedEntries += 1
+
                     // At Depth >= 2, skip directories whose name is in `excludedDirectoryNames`
                     if item.isDirectory && matcher.isExcludedDirectoryName(item.name) {
                         continue
@@ -643,23 +763,12 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
 
                     if let score = Self.evaluateFilenameMatch(item: item, relativeDepth: 2, matcher: matcher) {
                         let stdPath = Self.stripTrailingSlash(item.url.standardizedFileURL.path)
-                        if let existing = candidatesByPath[stdPath] {
-                            if score > existing.score || (score == existing.score && 2 < existing.relativeDepth) {
-                                candidatesByPath[stdPath] = Candidate(
-                                    item: item,
-                                    standardizedPath: stdPath,
-                                    relativeDepth: 2,
-                                    score: score
-                                )
-                            }
-                        } else {
-                            candidatesByPath[stdPath] = Candidate(
-                                item: item,
-                                standardizedPath: stdPath,
-                                relativeDepth: 2,
-                                score: score
-                            )
-                        }
+                        topK.offer(Candidate(
+                            item: item,
+                            standardizedPath: stdPath,
+                            relativeDepth: 2,
+                            score: score
+                        ))
                     }
 
                     if allowDescendToDepth3 && item.isDirectory && !item.isSymlink {
@@ -675,11 +784,19 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                         }
                     }
                 }
+
+                if !finishedThisD1 {
+                    completedAllDepth2 = false
+                    unscannedOrFailedDepth1Dirs.append(d1Node)
+                }
             }
 
             if completedAllDepth2 {
                 coveredThroughDepth = 2
                 nextBFSFrontier = depth2Dirs
+            } else {
+                coveredThroughDepth = 1
+                nextBFSFrontier = unscannedOrFailedDepth1Dirs + depth2Dirs
             }
         }
 
@@ -692,28 +809,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             )
         }
 
-        var sortedCandidates = Array(candidatesByPath.values)
-        sortedCandidates.sort { lhs, rhs in
-            if lhs.score != rhs.score {
-                return lhs.score > rhs.score
-            }
-            if lhs.relativeDepth != rhs.relativeDepth {
-                return lhs.relativeDepth < rhs.relativeDepth
-            }
-            if lhs.item.isDirectory != rhs.item.isDirectory {
-                return lhs.item.isDirectory && !rhs.item.isDirectory
-            }
-            let cmp = NaturalStringComparator.compare(lhs.item.name, rhs.item.name)
-            if cmp != .orderedSame {
-                return cmp == .orderedAscending
-            }
-            return lhs.standardizedPath < rhs.standardizedPath
-        }
-
-        let limited = sortedCandidates.count <= query.maxResults
-            ? sortedCandidates
-            : Array(sortedCandidates.prefix(query.maxResults))
-
+        let limited = topK.ordered
         var emittedPaths = Set<String>()
         emittedPaths.reserveCapacity(limited.count)
         var initialBatch: [SearchResult] = []
@@ -806,7 +902,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         try streamNullDelimitedProcessOutput(
             executableURL: fdURL,
             arguments: args,
-            allowedExitCodes: [0, 1],
+            allowedExitCodes: [0],
             searchID: searchID
         ) { rawToken in
             if self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
@@ -818,7 +914,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             if emittedPaths.contains(stdPath) {
                 return true
             }
-            if !query.includeHidden && Self.hasHiddenRelativeComponent(path: stdPath, roots: roots) {
+            if !query.includeHidden && Self.hasHiddenRelativeComponent(path: stdPath, rootPrefixes: rootPrefixes) {
                 return true
             }
             if Self.hasExcludedAncestorDirectory(path: stdPath, rootPrefixes: rootPrefixes, matcher: matcher) {
@@ -994,10 +1090,34 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                     deferredError = deferredError ?? err
                     continue
                 }
+            } else {
+                let canRead = stdRootPath.withCString { Darwin.access($0, R_OK) == 0 }
+                if !canRead {
+                    let err = DarwinDirectoryScanner.mapErrno(Darwin.errno, for: root)
+                    deferredError = deferredError ?? err
+                    continue
+                }
             }
 
-            let invocationArgs = isDirRoot ? (baseArgs + ["."]) : (baseArgs + [stdRootPath])
-            let workingDir: URL? = isDirRoot ? URL(fileURLWithPath: stdRootPath, isDirectory: true) : nil
+            let fileRootURL = URL(fileURLWithPath: stdRootPath, isDirectory: false)
+            let parentDirPath = Self.stripTrailingSlash(fileRootURL.deletingLastPathComponent().path)
+            let canEnterParent = !isDirRoot && parentDirPath.withCString { Darwin.access($0, X_OK) == 0 }
+            let invocationArgs: [String]
+            let workingDir: URL?
+            let resolveBaseDirPath: String
+            if isDirRoot {
+                invocationArgs = baseArgs + ["."]
+                workingDir = URL(fileURLWithPath: stdRootPath, isDirectory: true)
+                resolveBaseDirPath = stdRootPath
+            } else if canEnterParent {
+                invocationArgs = baseArgs + ["./\(fileRootURL.lastPathComponent)"]
+                workingDir = URL(fileURLWithPath: parentDirPath, isDirectory: true)
+                resolveBaseDirPath = parentDirPath
+            } else {
+                invocationArgs = baseArgs + [stdRootPath]
+                workingDir = nil
+                resolveBaseDirPath = stdRootPath
+            }
 
             do {
                 try streamNewlineDelimitedProcessOutput(
@@ -1035,11 +1155,11 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                             ? String(rawFilePath.dropFirst(2))
                             : (rawFilePath == "." ? "" : rawFilePath)
                         if rel.isEmpty {
-                            filePath = stdRootPath
-                        } else if stdRootPath == "/" {
+                            filePath = resolveBaseDirPath
+                        } else if resolveBaseDirPath == "/" {
                             filePath = "/\(rel)"
                         } else {
-                            filePath = "\(stdRootPath)/\(rel)"
+                            filePath = "\(resolveBaseDirPath)/\(rel)"
                         }
                     }
 
@@ -1108,7 +1228,9 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         var visitedDirectories = Set<VisitedDirKey>()
         for root in roots {
             var rootStat = Darwin.stat()
-            if root.path.withCString({ fstatat(AT_FDCWD, $0, &rootStat, 0) == 0 }), rootStat.st_ino != 0 {
+            if root.path.withCString({ fstatat(AT_FDCWD, $0, &rootStat, 0) == 0 }),
+               (rootStat.st_mode & S_IFMT) == S_IFDIR,
+               rootStat.st_ino != 0 {
                 visitedDirectories.insert(VisitedDirKey(dev: rootStat.st_dev, ino: rootStat.st_ino))
             }
         }
@@ -1122,6 +1244,43 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
 
             let snapshot: DirectorySnapshot
             if node.depth == 0 {
+                var rootSt = Darwin.stat()
+                let statOK = node.url.path.withCString { fstatat(AT_FDCWD, $0, &rootSt, 0) == 0 }
+                guard statOK else {
+                    let err = DarwinDirectoryScanner.mapErrno(Darwin.errno, for: node.url)
+                    deferredError = deferredError ?? err
+                    continue
+                }
+                let rootMode = rootSt.st_mode & S_IFMT
+                if rootMode == S_IFREG {
+                    let canRead = node.url.path.withCString { Darwin.access($0, R_OK) == 0 }
+                    if !canRead {
+                        let err = DarwinDirectoryScanner.mapErrno(Darwin.errno, for: node.url)
+                        deferredError = deferredError ?? err
+                        continue
+                    }
+                    do {
+                        let fileItem = try DarwinDirectoryScanner.statItemSync(
+                            at: node.url,
+                            currentUID: uid,
+                            currentGID: gid
+                        )
+                        if !scanNativeRegularFileContent(
+                            item: fileItem,
+                            matcher: matcher,
+                            searchID: searchID,
+                            emitter: &emitter
+                        ) {
+                            return
+                        }
+                    } catch {
+                        deferredError = deferredError ?? error
+                    }
+                    continue
+                }
+                guard rootMode == S_IFDIR else {
+                    continue
+                }
                 do {
                     let canTraverse = node.url.path.withCString { Darwin.access($0, R_OK | X_OK) == 0 }
                     if !canTraverse {
@@ -1169,44 +1328,16 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                     }
                     continue
                 }
-                guard !item.isSymlink,
-                      item.logicalSize > 0,
-                      item.logicalSize <= Self.maxNativeContentFileBytes,
-                      Self.passesAttributeFilters(item: item, matcher: matcher, requireRegularFile: true) else {
+                guard !item.isSymlink else {
                     continue
                 }
-
-                guard let data = try? Data(contentsOf: item.url, options: [.mappedIfSafe]) else {
-                    continue
-                }
-                let probeCount = min(4_096, data.count)
-                if data.prefix(probeCount).contains(0) {
-                    continue
-                }
-                guard let content = String(data: data, encoding: .utf8) else {
-                    continue
-                }
-
-                var lineNumber = 0
-                for lineSub in content.split(separator: "\n", omittingEmptySubsequences: false) {
-                    lineNumber += 1
-                    if registry.isCancelled(searchID) || emitter.hasReachedLimit {
-                        return
-                    }
-                    let line = lineSub.hasSuffix("\r") ? String(lineSub.dropLast()) : String(lineSub)
-                    if Self.matchesContentLine(line, matcher: matcher) {
-                        let preview = line.count > 240 ? String(line.prefix(240)) : line
-                        let score = Self.scoreContentMatch(item: item, preview: preview, matcher: matcher)
-                        let res = SearchResult(
-                            item: item,
-                            matchedLineNumber: lineNumber,
-                            matchedLinePreview: preview,
-                            score: score
-                        )
-                        if !emitter.push(res) {
-                            return
-                        }
-                    }
+                if !scanNativeRegularFileContent(
+                    item: item,
+                    matcher: matcher,
+                    searchID: searchID,
+                    emitter: &emitter
+                ) {
+                    return
                 }
             }
         }
@@ -1215,6 +1346,55 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             emitter.flush()
             throw deferredError
         }
+    }
+
+    /// Scans a single regular `FileItem` for content line matches; returns `false` when cancelled or `maxResults` reached.
+    private func scanNativeRegularFileContent(
+        item: FileItem,
+        matcher: PreparedMatcher,
+        searchID: UUID,
+        emitter: inout BatchEmitter
+    ) -> Bool {
+        guard !item.isDirectory,
+              item.logicalSize > 0,
+              item.logicalSize <= Self.maxNativeContentFileBytes,
+              Self.passesAttributeFilters(item: item, matcher: matcher, requireRegularFile: true) else {
+            return true
+        }
+
+        guard let data = try? Data(contentsOf: item.url, options: [.mappedIfSafe]) else {
+            return true
+        }
+        let probeCount = min(4_096, data.count)
+        if data.prefix(probeCount).contains(0) {
+            return true
+        }
+        guard let content = String(data: data, encoding: .utf8) else {
+            return true
+        }
+
+        var lineNumber = 0
+        for lineSub in content.split(separator: "\n", omittingEmptySubsequences: false) {
+            lineNumber += 1
+            if registry.isCancelled(searchID) || emitter.hasReachedLimit {
+                return false
+            }
+            let line = lineSub.hasSuffix("\r") ? String(lineSub.dropLast()) : String(lineSub)
+            if Self.matchesContentLine(line, matcher: matcher) {
+                let preview = line.count > 240 ? String(line.prefix(240)) : line
+                let score = Self.scoreContentMatch(item: item, preview: preview, matcher: matcher)
+                let res = SearchResult(
+                    item: item,
+                    matchedLineNumber: lineNumber,
+                    matchedLinePreview: preview,
+                    score: score
+                )
+                if !emitter.push(res) {
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     // MARK: - 3. `.spotlight` via `/usr/bin/mdfind -onlyin <root>`
@@ -1736,10 +1916,6 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             return true
         }
         return false
-    }
-
-    private static func hasHiddenRelativeComponent(path: String, roots: [URL]) -> Bool {
-        hasHiddenRelativeComponent(path: path, rootPrefixes: buildRootPrefixes(for: roots))
     }
 
     private static func hasHiddenRelativeComponent(path: String, rootPrefixes: [String]) -> Bool {

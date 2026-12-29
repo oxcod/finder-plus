@@ -212,18 +212,30 @@ public struct AppSettings: Sendable, Hashable, Codable, Equatable {
     public static let `default` = AppSettings()
 
     /// Trimmed, non-empty directory names configured for exclusion.
-    public var normalizedExcludedDirectorySet: Set<String> {
+    /// Centralized directory-name normalization & exact case-sensitive exclusion matching shared
+    /// across `HybridSearchEngine` (`fd`, `rg`, `Spotlight`, native BFS), `DarwinFolderSizeService`,
+    /// and all Browser UI `已跳过 / Skipped` badges.
+    public static func normalizeExcludedDirectorySet<S: Sequence>(_ names: S) -> Set<String> where S.Element == String {
         var result = Set<String>()
-        result.reserveCapacity(excludedDirectoryNames.count)
-        for raw in excludedDirectoryNames {
+        for raw in names {
             let trimmed = raw
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty && trimmed != "." && trimmed != ".." {
                 result.insert(trimmed)
             }
         }
         return result
+    }
+
+    @inline(__always)
+    public static func isExcludedDirectoryName(_ name: String, in normalizedSet: Set<String>) -> Bool {
+        !normalizedSet.isEmpty && normalizedSet.contains(name)
+    }
+
+    public var normalizedExcludedDirectorySet: Set<String> {
+        Self.normalizeExcludedDirectorySet(excludedDirectoryNames)
     }
 
     /// Active search directory exclusion set respecting `excludeDirectoriesInSearch`.

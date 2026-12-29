@@ -875,6 +875,10 @@ public struct FileInfoSheetView: View {
     @ViewState private var isComputingChecksum: Bool = false
     @ViewState private var archiveEntries: [ArchiveEntry] = []
     @ViewState private var isPeekingArchive: Bool = false
+    @ViewState private var resolvedLogicalBytes: Int64?
+    @ViewState private var resolvedAllocatedBytes: Int64?
+    @ViewState private var resolvedFolderItemCounts: (files: Int, dirs: Int)?
+    @ViewState private var isCalculatingFolderSize: Bool = false
 
     public init(request: FileInfoRequest, viewModel: WorkspaceViewModel) {
         self.request = request
@@ -886,8 +890,9 @@ public struct FileInfoSheetView: View {
         let theme = viewModel.theme
         let lang = viewModel.settings.language
         let primary = request.items[0]
-        let totalLogical = request.items.reduce(Int64(0)) { $0 + $1.size }
-        let totalAllocated = request.items.reduce(Int64(0)) { $0 + $1.allocatedSize }
+        let hasUnsizedDirectory = request.items.contains { $0.isDirectory && !$0.isPackage }
+        let totalLogical = resolvedLogicalBytes ?? request.items.reduce(Int64(0)) { $0 + $1.size }
+        let totalAllocated = resolvedAllocatedBytes ?? request.items.reduce(Int64(0)) { $0 + $1.allocatedSize }
 
         VStack(alignment: .leading, spacing: 14) {
             // Header
@@ -938,26 +943,43 @@ public struct FileInfoSheetView: View {
                         }
                         infoRow(
                             L10n.tr(lang, zh: "逻辑大小", en: "Logical Size"),
-                            value: L10n.tr(
-                                lang,
-                                zh: "\(ByteSizeFormatter.format(totalLogical)) (\(totalLogical) 字节)",
-                                en: "\(ByteSizeFormatter.format(totalLogical)) (\(totalLogical) bytes)"
-                            ),
+                            value: (isCalculatingFolderSize && resolvedLogicalBytes == nil && hasUnsizedDirectory)
+                                ? L10n.tr(lang, zh: "计算中…", en: "Computing…")
+                                : L10n.tr(
+                                    lang,
+                                    zh: "\(ByteSizeFormatter.format(totalLogical)) (\(totalLogical) 字节)",
+                                    en: "\(ByteSizeFormatter.format(totalLogical)) (\(totalLogical) bytes)"
+                                ),
                             mono: true,
                             theme: theme,
                             lang: lang
                         )
                         infoRow(
                             L10n.tr(lang, zh: "磁盘分配大小", en: "Allocated Disk"),
-                            value: L10n.tr(
-                                lang,
-                                zh: "\(ByteSizeFormatter.format(totalAllocated)) (\(totalAllocated) 字节)",
-                                en: "\(ByteSizeFormatter.format(totalAllocated)) (\(totalAllocated) bytes)"
-                            ),
+                            value: (isCalculatingFolderSize && resolvedAllocatedBytes == nil && hasUnsizedDirectory)
+                                ? L10n.tr(lang, zh: "计算中…", en: "Computing…")
+                                : L10n.tr(
+                                    lang,
+                                    zh: "\(ByteSizeFormatter.format(totalAllocated)) (\(totalAllocated) 字节)",
+                                    en: "\(ByteSizeFormatter.format(totalAllocated)) (\(totalAllocated) bytes)"
+                                ),
                             mono: true,
                             theme: theme,
                             lang: lang
                         )
+                        if let counts = resolvedFolderItemCounts {
+                            infoRow(
+                                L10n.tr(lang, zh: "包含项数", en: "Contains"),
+                                value: L10n.tr(
+                                    lang,
+                                    zh: "\(counts.files) 个文件，\(counts.dirs) 个文件夹",
+                                    en: "\(counts.files) files, \(counts.dirs) folders"
+                                ),
+                                mono: false,
+                                theme: theme,
+                                lang: lang
+                            )
+                        }
                         if request.items.count == 1 {
                             infoRow(
                                 L10n.tr(lang, zh: "修改时间", en: "Modified"),
@@ -1177,6 +1199,49 @@ public struct FileInfoSheetView: View {
         .background(theme.surfaceElevated.swiftUIColor)
         .onAppear {
             posixOctalDraft = primary.permissions.octalString
+        }
+        .task(id: request.id) {
+            let itemsSnapshot = request.items
+            guard itemsSnapshot.contains(where: { $0.isDirectory && !$0.isPackage }) else {
+                return
+            }
+            isCalculatingFolderSize = true
+            var sumLogical: Int64 = 0
+            var sumAllocated: Int64 = 0
+            var sumFiles = 0
+            var sumDirs = 0
+            let paneSizes = viewModel.currentPaneState.folderSizes
+
+            for item in itemsSnapshot {
+                if Task.isCancelled { return }
+                if item.isDirectory && !item.isPackage {
+                    if case .ready(let logical, let allocated, let files, let dirs, _) = paneSizes[item.url] {
+                        sumLogical += logical
+                        sumAllocated += allocated
+                        sumFiles += files
+                        sumDirs += dirs
+                    } else if let info = try? await viewModel.services.folderSizes.calculateFolderSize(
+                        at: item.url,
+                        forceRefresh: true
+                    ) {
+                        sumLogical += info.logicalBytes
+                        sumAllocated += info.allocatedBytes
+                        sumFiles += info.fileCount
+                        sumDirs += info.directoryCount
+                    }
+                } else {
+                    sumLogical += item.logicalSize
+                    sumAllocated += item.allocatedSize
+                    sumFiles += 1
+                }
+            }
+
+            if !Task.isCancelled {
+                resolvedLogicalBytes = sumLogical
+                resolvedAllocatedBytes = sumAllocated
+                resolvedFolderItemCounts = (sumFiles, sumDirs)
+                isCalculatingFolderSize = false
+            }
         }
     }
 

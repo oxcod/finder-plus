@@ -318,7 +318,7 @@ public struct SearchResult: Sendable, Hashable, Codable, Identifiable {
         matchedLinePreview: String? = nil,
         score: Double = 1.0
     ) {
-        self.id = id ?? "\(item.url.path):\(matchedLineNumber ?? 0)"
+        self.id = id ?? "\(item.url.standardizedFileURL.path):\(matchedLineNumber ?? 0)"
         self.item = item
         self.matchedLineNumber = matchedLineNumber
         self.matchedLinePreview = matchedLinePreview

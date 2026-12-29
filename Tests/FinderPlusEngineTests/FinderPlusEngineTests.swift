@@ -87,7 +87,7 @@ private func writeFinderTagsXattr(_ rawLabels: [String], to fileURL: URL) throws
 
 // MARK: - FinderPlusEngine Test Suites
 
-@Suite("FinderPlusEngine Complete Verification Suite")
+@Suite("FinderPlusEngine Complete Verification Suite", .serialized)
 struct FinderPlusEngineTests {
 
     // MARK: 0. Factory Wiring
@@ -1119,6 +1119,20 @@ struct FinderPlusEngineTests {
         )
         #expect(Set(try await cliEngine.searchAll(rootedContentQuery).map(\.item.url)) == expectedRootedURLs)
         #expect(Set(try await nativeEngine.searchAll(rootedContentQuery).map(\.item.url)) == expectedRootedURLs)
+
+        // Direct regular-file root (`0o644`, no `+x` bit, situated inside `rust_workspace/target/src/`)
+        let singleFileRootContentQuery = SearchQuery(
+            text: "ANCESTOR_ROOT_NEEDLE",
+            mode: .content,
+            scope: .customRoots([insideRootEngine]),
+            rootURL: rootedInsideExcludedAncestor,
+            includeHidden: true,
+            excludedDirectoryNames: customExclusions
+        )
+        #expect(try await nativeEngine.searchAll(singleFileRootContentQuery).map(\.item.url) == [insideRootEngine])
+        if cliEngine.rgExecutableURL != nil {
+            #expect(try await cliEngine.searchAll(singleFileRootContentQuery).map(\.item.url) == [insideRootEngine])
+        }
 
         // 4. Multi-root `.content` search with an inaccessible root (`0o000` direct root AND child under `0o000` parent)
         //    continues searching remaining healthy roots, flushes their matches, and surfaces `FinderPlusError.permissionDenied`
