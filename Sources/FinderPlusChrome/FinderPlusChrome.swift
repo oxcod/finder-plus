@@ -77,7 +77,7 @@ public struct FinderPlusRootView: View {
 
         ZStack {
             VStack(spacing: 0) {
-                // 1. Precision `38pt` Unified Toolbar
+                // 1. True Single-Row `38pt` Unified Top Chrome (`y = 0..38`, inline traffic lights at `midY = 19`)
                 FinderPlusToolbarView(
                     viewModel: vm,
                     leadingTrafficLightInset: usesInlineTrafficLights ? 74 : 0
@@ -166,6 +166,7 @@ public struct FinderPlusRootView: View {
                     .zIndex(100)
             }
         }
+        .ignoresSafeArea(.container, edges: .top)
         .background(
             WindowChromeAndShortcutBridge(
                 viewModel: vm,
@@ -262,6 +263,37 @@ public struct FinderPlusRootView: View {
     }
 }
 
+// MARK: - Unified Single-Row `38pt` Window Traffic-Light Alignment Helper
+
+public enum UnifiedWindowChromeLayout {
+    /// Vertically centers the 3 standard macOS window traffic-light buttons at `midY = 19pt`
+    /// (`ThemeTokens.unifiedToolbarHeight / 2`) inside the `74pt` leading toolbar inset.
+    @MainActor
+    public static func alignTrafficLights(in window: NSWindow) {
+        guard window.styleMask.contains(.fullSizeContentView),
+              !window.styleMask.contains(.fullScreen) else {
+            return
+        }
+        let targetMidFromTop = ThemeTokens.unifiedToolbarHeight / 2.0 // 19.0pt
+        let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+
+        for (index, type) in buttonTypes.enumerated() {
+            guard let button = window.standardWindowButton(type),
+                  let superview = button.superview else { continue }
+            let winRect = button.convert(button.bounds, to: nil)
+            let desiredWinMinY = window.frame.height - targetMidFromTop - (winRect.height / 2.0)
+            let desiredWinX = CGFloat(14 + index * 20)
+            if abs(winRect.minY - desiredWinMinY) > 0.25 || abs(winRect.minX - desiredWinX) > 0.25 {
+                let convertedOrigin = superview.convert(
+                    NSPoint(x: desiredWinX, y: desiredWinMinY),
+                    from: nil
+                )
+                button.setFrameOrigin(convertedOrigin)
+            }
+        }
+    }
+}
+
 // MARK: - AppKit Window Chrome & Non-Menu Key Equivalent Bridge (`Tab` Pane Switch, `Ctrl+Tab`, `Esc`)
 
 struct WindowChromeAndShortcutBridge: NSViewRepresentable {
@@ -282,19 +314,29 @@ struct WindowChromeAndShortcutBridge: NSViewRepresentable {
                 }
             }
         }
+        view.onLayoutPass = { [weak coordinator = context.coordinator] in
+            coordinator?.realignTrafficLightsIfNeeded()
+        }
         return view
     }
 
     func updateNSView(_ nsView: BridgeNSView, context: Context) {
         context.coordinator.viewModel = viewModel
+        context.coordinator.realignTrafficLightsIfNeeded()
     }
 
     final class BridgeNSView: NSView {
         var onWindowAttached: ((NSWindow?) -> Void)?
+        var onLayoutPass: (() -> Void)?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             onWindowAttached?(window)
+        }
+
+        override func layout() {
+            super.layout()
+            onLayoutPass?()
         }
     }
 
@@ -303,8 +345,7 @@ struct WindowChromeAndShortcutBridge: NSViewRepresentable {
         var viewModel: WorkspaceViewModel
         private weak var observedWindow: NSWindow?
         private nonisolated(unsafe) var keyMonitor: Any?
-        private nonisolated(unsafe) var fsObserver: NSObjectProtocol?
-        private nonisolated(unsafe) var exitFsObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
 
         init(viewModel: WorkspaceViewModel) {
             self.viewModel = viewModel
@@ -315,20 +356,28 @@ struct WindowChromeAndShortcutBridge: NSViewRepresentable {
             if let keyMonitor {
                 NSEvent.removeMonitor(keyMonitor)
             }
-            if let fsObserver {
-                NotificationCenter.default.removeObserver(fsObserver)
+            for obs in windowObservers {
+                NotificationCenter.default.removeObserver(obs)
             }
-            if let exitFsObserver {
-                NotificationCenter.default.removeObserver(exitFsObserver)
-            }
+        }
+
+        func realignTrafficLightsIfNeeded() {
+            guard let window = observedWindow else { return }
+            UnifiedWindowChromeLayout.alignTrafficLights(in: window)
         }
 
         func attach(to window: NSWindow?, updateTrafficLights: @escaping @MainActor @Sendable (Bool) -> Void) {
             observedWindow = window
+            for obs in windowObservers {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            windowObservers.removeAll()
+
             guard let window else {
                 updateTrafficLights(false)
                 return
             }
+
             configureUnifiedWindow(window)
             let computeInline: @MainActor @Sendable () -> Bool = { [weak window] in
                 guard let window else { return false }
@@ -336,39 +385,54 @@ struct WindowChromeAndShortcutBridge: NSViewRepresentable {
                     && !window.styleMask.contains(.fullScreen)
             }
             updateTrafficLights(computeInline())
-
-            if let fsObserver { NotificationCenter.default.removeObserver(fsObserver) }
-            if let exitFsObserver { NotificationCenter.default.removeObserver(exitFsObserver) }
-
-            fsObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.didEnterFullScreenNotification,
-                object: window,
-                queue: .main
-            ) { _ in
-                Task { @MainActor in
-                    updateTrafficLights(false)
+            UnifiedWindowChromeLayout.alignTrafficLights(in: window)
+            DispatchQueue.main.async { [weak window] in
+                if let window {
+                    UnifiedWindowChromeLayout.alignTrafficLights(in: window)
                 }
             }
-            exitFsObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.didExitFullScreenNotification,
-                object: window,
-                queue: .main
-            ) { _ in
-                Task { @MainActor in
-                    updateTrafficLights(computeInline())
+
+            let nc = NotificationCenter.default
+            windowObservers.append(
+                nc.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { _ in
+                    Task { @MainActor in
+                        updateTrafficLights(false)
+                    }
                 }
+            )
+            windowObservers.append(
+                nc.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak window] _ in
+                    Task { @MainActor in
+                        updateTrafficLights(computeInline())
+                        if let window {
+                            UnifiedWindowChromeLayout.alignTrafficLights(in: window)
+                        }
+                    }
+                }
+            )
+            for name in [
+                NSWindow.didResizeNotification,
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didDeminiaturizeNotification
+            ] {
+                windowObservers.append(
+                    nc.addObserver(forName: name, object: window, queue: .main) { [weak window] _ in
+                        Task { @MainActor in
+                            if let window {
+                                UnifiedWindowChromeLayout.alignTrafficLights(in: window)
+                            }
+                        }
+                    }
+                )
             }
         }
 
         private func configureUnifiedWindow(_ window: NSWindow) {
+            window.toolbar = nil
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)
             window.isMovableByWindowBackground = false
-            if window.toolbar == nil {
-                window.toolbar = NSToolbar(identifier: NSToolbar.Identifier("FinderPlusUnifiedToolbar"))
-            }
-            window.toolbarStyle = .unifiedCompact
         }
 
         private func installKeyMonitor() {
@@ -398,7 +462,7 @@ struct WindowChromeAndShortcutBridge: NSViewRepresentable {
                         viewModel.isEditingInlineFilter = false
                         return nil
                     }
-                    if viewModel.clipboardOperation?.isCut == true {
+                    if viewModel.hasActiveAuthorizedCut {
                         viewModel.cancelCut()
                         return nil
                     }

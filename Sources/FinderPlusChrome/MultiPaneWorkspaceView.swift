@@ -185,13 +185,48 @@ struct BrowserPaneSlotContainerView: View {
                 theme: theme
             )
 
-            // 120Hz Virtualized File Browser Engine (`FinderPlusBrowserUI`)
-            FileBrowserPaneView(
-                configuration: config,
-                services: viewModel.services,
-                callbacks: callbacks
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 120Hz Virtualized File Browser Engine (`FinderPlusBrowserUI`) + Inline Error Guard
+            ZStack {
+                FileBrowserPaneView(
+                    configuration: config,
+                    services: viewModel.services,
+                    callbacks: callbacks
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if let errorMsg = viewModel.paneStates[slot]?.errorMessage {
+                    VStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 24))
+                            .foregroundStyle(theme.statusDestructive.swiftUIColor)
+                        Text("Cannot Open Folder")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary.swiftUIColor)
+                        Text(errorMsg)
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.textSecondary.swiftUIColor)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 360)
+                        HStack(spacing: 8) {
+                            if activeTab.directoryURL.standardizedFileURL.path != "/" {
+                                Button("Go to Enclosing Folder") {
+                                    viewModel.navigateUp(in: slot)
+                                }
+                            }
+                            Button("Retry") {
+                                viewModel.reloadDirectory(in: slot, preserveSelection: false)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.accentPrimary.swiftUIColor)
+                        }
+                    }
+                    .padding(20)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(
+                        (isActive ? theme.surfacePaneActive : theme.surfacePaneInactive).swiftUIColor
+                    )
+                }
+            }
         }
         .background(
             (isActive ? theme.surfacePaneActive : theme.surfacePaneInactive).swiftUIColor

@@ -1,4 +1,5 @@
 import Darwin
+import Dispatch
 import Foundation
 import Synchronization
 import UniformTypeIdentifiers
@@ -124,9 +125,11 @@ final class ContentTypeCache: Sendable {
 
 // MARK: - DarwinDirectoryScanner
 
-/// High-throughput Darwin `getattrlistbulk` directory scanner (<2ms for 10,000+ items on Apple Silicon).
+/// High-throughput Darwin `getattrlistbulk` directory scanner with strict record/NUL bounds safety
+/// and full Finder-tag enrichment across arbitrary directory sizes.
 public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
     public static let finderTagsXattrName = "com.apple.metadata:_kMDItemUserTags"
+    private static let parallelTagProbeThreshold = 256
 
     public static let packageExtensions: Set<String> = [
         "app",
@@ -142,15 +145,10 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
         "numbers"
     ]
 
-    /// Maximum entry count in a single directory for eager `getxattr` tag probing.
-    /// Above this limit, bulk scans avoid 10,000+ per-file `getxattr` syscalls on untagged directories.
-    public let eagerTagLookupLimit: Int
-
     private let currentUID: uid_t
     private let currentGID: gid_t
 
-    public init(eagerTagLookupLimit: Int = 512) {
-        self.eagerTagLookupLimit = eagerTagLookupLimit
+    public init() {
         self.currentUID = Darwin.getuid()
         self.currentGID = Darwin.getgid()
     }
@@ -159,7 +157,7 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
         try Self.scanDirectorySync(
             at: url,
             includeHidden: includeHidden,
-            eagerTagLookupLimit: eagerTagLookupLimit,
+            readTags: true,
             currentUID: currentUID,
             currentGID: currentGID
         )
@@ -178,7 +176,7 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
     static func scanDirectorySync(
         at url: URL,
         includeHidden: Bool,
-        eagerTagLookupLimit: Int = 512,
+        readTags: Bool = true,
         currentUID: uid_t = Darwin.getuid(),
         currentGID: gid_t = Darwin.getgid()
     ) throws -> DirectorySnapshot {
@@ -224,7 +222,7 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
         let prefixString = dirPath.hasSuffix("/") ? dirPath : (dirPath + "/")
         let prefixUTF8 = Array(prefixString.utf8CString.dropLast())
         let prefixLen = prefixUTF8.count
-        let scratchCapacity = max(Int(PATH_MAX) + 4, prefixLen + 1028)
+        let scratchCapacity = max(Int(PATH_MAX) + 4, prefixLen + 1_028)
         let scratchBase = UnsafeMutablePointer<CChar>.allocate(capacity: scratchCapacity)
         defer {
             scratchBase.deallocate()
@@ -236,22 +234,8 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
         var items: [FileItem] = []
         items.reserveCapacity(128)
 
-        let ctiCache = ContentTypeCache.shared
         var localCTI: [String: String] = [:]
         let options = UInt64(FSOPT_PACK_INVAL_ATTRS)
-
-        let returnedErrorBit = attrgroup_t(ATTR_CMN_ERROR)
-        let returnedCrTimeBit = attrgroup_t(ATTR_CMN_CRTIME)
-        let returnedModTimeBit = attrgroup_t(ATTR_CMN_MODTIME)
-        let returnedOwnerBit = attrgroup_t(ATTR_CMN_OWNERID)
-        let returnedGroupBit = attrgroup_t(ATTR_CMN_GRPID)
-        let returnedAccessBit = attrgroup_t(ATTR_CMN_ACCESSMASK)
-        let returnedFlagsBit = attrgroup_t(ATTR_CMN_FLAGS)
-        let returnedFileIDBit = attrgroup_t(ATTR_CMN_FILEID)
-        let returnedDirCountBit = attrgroup_t(ATTR_DIR_ENTRYCOUNT)
-        let returnedTotalSizeBit = attrgroup_t(ATTR_FILE_TOTALSIZE)
-        let returnedAllocSizeBit = attrgroup_t(ATTR_FILE_ALLOCSIZE)
-        let ufHiddenMask = UInt32(UF_HIDDEN)
 
         while true {
             let entryCount = Darwin.getattrlistbulk(fd, &attrList, buffer, bufferSize, options)
@@ -268,236 +252,26 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
                 items.reserveCapacity(max(items.capacity * 2, items.count + Int(entryCount)))
             }
 
-            var recordOffset = 0
-            for _ in 0..<Int(entryCount) {
-                let recordLength = Int(buffer.loadUnaligned(fromByteOffset: recordOffset, as: UInt32.self))
-                guard recordLength >= 36, recordOffset + recordLength <= bufferSize else {
-                    break
-                }
-                let recordEnd = recordOffset + recordLength
-                defer { recordOffset = recordEnd }
-
-                // Strict Darwin `attribute_set_t` field order:
-                // 1. uint32_t length (4B)
-                // 2. attribute_set_t returned (20B)
-                // 3. uint32_t error (4B)
-                // 4. attrreference_t name (8B)
-                // 5. fsobj_type_t objtype (4B)
-                // 6. timespec crtime (16B)
-                // 7. timespec modtime (16B)
-                // 8. uid_t ownerid (4B)
-                // 9. gid_t grpid (4B)
-                // 10. uint32_t accessmask (4B)
-                // 11. uint32_t flags (4B)
-                // 12. uint64_t fileid (8B)
-                // Total fixed common header = 96 bytes
-                var cursor = recordOffset + 4
-                let returned = buffer.loadUnaligned(fromByteOffset: cursor, as: attribute_set_t.self)
-                cursor += MemoryLayout<attribute_set_t>.size
-
-                let entryError = buffer.loadUnaligned(fromByteOffset: cursor, as: UInt32.self)
-                cursor += 4
-
-                let nameRefOffset = cursor
-                let nameRef = buffer.loadUnaligned(fromByteOffset: cursor, as: attrreference_t.self)
-                cursor += MemoryLayout<attrreference_t>.size
-
-                if (returned.commonattr & returnedErrorBit) != 0 && entryError != 0 {
-                    continue
-                }
-
-                let nameStartOffset = nameRefOffset + Int(nameRef.attr_dataoffset)
-                guard nameStartOffset >= cursor, nameStartOffset < recordEnd else {
-                    continue
-                }
-
-                let namePtr = buffer.advanced(by: nameStartOffset).assumingMemoryBound(to: CChar.self)
-                let firstChar = UInt8(bitPattern: namePtr[0])
-                if firstChar == 0 {
-                    continue
-                }
-                // Skip "." and ".." defensively
-                if firstChar == 0x2E {
-                    let secondChar = UInt8(bitPattern: namePtr[1])
-                    if secondChar == 0 || (secondChar == 0x2E && namePtr[2] == 0) {
-                        continue
-                    }
-                }
-
-                guard cursor + 60 <= nameStartOffset else {
-                    continue
-                }
-
-                let objType = buffer.loadUnaligned(fromByteOffset: cursor, as: fsobj_type_t.self)
-                cursor += 4
-
-                let rawCrTime = buffer.loadUnaligned(fromByteOffset: cursor, as: timespec.self)
-                cursor += MemoryLayout<timespec>.size
-
-                let rawModTime = buffer.loadUnaligned(fromByteOffset: cursor, as: timespec.self)
-                cursor += MemoryLayout<timespec>.size
-
-                let rawOwnerID = buffer.loadUnaligned(fromByteOffset: cursor, as: uid_t.self)
-                cursor += 4
-
-                let rawGroupID = buffer.loadUnaligned(fromByteOffset: cursor, as: gid_t.self)
-                cursor += 4
-
-                let rawAccessMask = buffer.loadUnaligned(fromByteOffset: cursor, as: UInt32.self)
-                cursor += 4
-
-                let rawFlags = buffer.loadUnaligned(fromByteOffset: cursor, as: UInt32.self)
-                cursor += 4
-
-                let rawFileID = buffer.loadUnaligned(fromByteOffset: cursor, as: UInt64.self)
-                cursor += 8
-
-                let flags = (returned.commonattr & returnedFlagsBit) != 0 ? rawFlags : 0
-                let isHidden = (firstChar == 0x2E) || ((flags & ufHiddenMask) != 0)
-                if !includeHidden && isHidden {
-                    continue
-                }
-
-                var isDirectory = (objType == VDIR.rawValue)
-                let isSymlink = (objType == VLNK.rawValue)
-                var childCount: Int?
-                var logicalSize: Int64 = 0
-                var allocatedSize: Int64 = 0
-
-                if objType == VDIR.rawValue {
-                    if cursor + 4 <= nameStartOffset,
-                       (returned.dirattr & returnedDirCountBit) != 0 {
-                        childCount = Int(buffer.loadUnaligned(fromByteOffset: cursor, as: UInt32.self))
-                    }
-                } else {
-                    if cursor + 16 <= nameStartOffset {
-                        if (returned.fileattr & returnedTotalSizeBit) != 0 {
-                            logicalSize = buffer.loadUnaligned(fromByteOffset: cursor, as: Int64.self)
-                        }
-                        if (returned.fileattr & returnedAllocSizeBit) != 0 {
-                            allocatedSize = buffer.loadUnaligned(fromByteOffset: cursor + 8, as: Int64.self)
-                        } else {
-                            allocatedSize = logicalSize
-                        }
-                    }
-                }
-
-                let name = String(cString: namePtr)
-                let lowerExt = extractLowercaseExtensionCString(namePtr)
-
-                // Build null-terminated C path in pre-allocated scratch buffer without closure or heap overhead
-                let rawAttrLen = Int(nameRef.attr_length)
-                let copyCount = min(
-                    rawAttrLen > 0 ? rawAttrLen : (name.utf8.count + 1),
-                    scratchCapacity - prefixLen - 1
-                )
-                _ = memcpy(scratchBase + prefixLen, namePtr, copyCount)
-                scratchBase[prefixLen + copyCount] = 0
-
-                // Resolve symlink target directory check using `fstatat` only when `objType == VLNK`
-                if isSymlink {
-                    var targetSt = Darwin.stat()
-                    if fstatat(AT_FDCWD, scratchBase, &targetSt, 0) == 0 {
-                        if (targetSt.st_mode & S_IFMT) == S_IFDIR {
-                            isDirectory = true
-                        }
-                    }
-                }
-                let itemURL = URL(
-                    fileURLWithFileSystemRepresentation: scratchBase,
-                    isDirectory: isDirectory,
-                    relativeTo: nil
-                )
-
-                let isPackage = isDirectory && !lowerExt.isEmpty && packageExtensions.contains(lowerExt)
-
-                let cti: String
-                if isPackage {
-                    cti = lowerExt == "app" ? UTType.applicationBundle.identifier : UTType.package.identifier
-                } else if isDirectory {
-                    cti = isSymlink ? UTType.folder.identifier : UTType.folder.identifier
-                } else if isSymlink {
-                    cti = UTType.symbolicLink.identifier
-                } else if lowerExt.isEmpty {
-                    cti = UTType.data.identifier
-                } else if let cached = localCTI[lowerExt] {
-                    cti = cached
-                } else {
-                    let resolved = ctiCache.resolve(
-                        lowercaseExtension: lowerExt,
-                        isDirectory: false,
-                        isPackage: false,
-                        isSymlink: false
-                    )
-                    localCTI[lowerExt] = resolved
-                    cti = resolved
-                }
-
-                let modDate: Date
-                if (returned.commonattr & returnedModTimeBit) != 0 {
-                    modDate = dateFromTimespec(rawModTime)
-                } else {
-                    modDate = .distantPast
-                }
-
-                let crDate: Date
-                if (returned.commonattr & returnedCrTimeBit) != 0 {
-                    crDate = dateFromTimespec(rawCrTime)
-                } else {
-                    crDate = modDate
-                }
-
-                let ownerID = (returned.commonattr & returnedOwnerBit) != 0 ? rawOwnerID : 0
-                let groupID = (returned.commonattr & returnedGroupBit) != 0 ? rawGroupID : 0
-                let posixMode: UInt16
-                if (returned.commonattr & returnedAccessBit) != 0 {
-                    posixMode = UInt16(rawAccessMask & 0o7777)
-                } else {
-                    posixMode = isDirectory ? 0o755 : 0o644
-                }
-
-                let permissions = makePermissions(
-                    posixMode: posixMode,
-                    ownerID: ownerID,
-                    groupID: groupID,
-                    currentUID: currentUID,
-                    currentGID: currentGID
-                )
-
-                let inode = (returned.commonattr & returnedFileIDBit) != 0 ? rawFileID : 0
-
-                items.append(FileItem(
-                    url: itemURL,
-                    name: name,
-                    size: logicalSize,
-                    logicalSize: logicalSize,
-                    allocatedSize: allocatedSize,
-                    modificationDate: modDate,
-                    creationDate: crDate,
-                    isDirectory: isDirectory,
-                    isPackage: isPackage,
-                    isSymlink: isSymlink,
-                    isAlias: false,
-                    isHidden: isHidden,
-                    permissions: permissions,
-                    finderTags: [],
-                    gitStatus: .unmodified,
-                    contentTypeIdentifier: cti,
-                    cutState: .normal,
-                    inode: inode,
-                    childCount: childCount
-                ))
-            }
+            parseRecordsFromBuffer(
+                buffer: UnsafeRawPointer(buffer),
+                bufferByteLength: bufferSize,
+                entryCount: Int(entryCount),
+                includeHidden: includeHidden,
+                scratchBase: scratchBase,
+                scratchCapacity: scratchCapacity,
+                prefixLen: prefixLen,
+                currentUID: currentUID,
+                currentGID: currentGID,
+                localCTI: &localCTI,
+                into: &items
+            )
         }
 
-        // Enrich Finder tags via stack-allocated `getxattr` when directory item count is within fast threshold.
-        if !items.isEmpty && items.count <= eagerTagLookupLimit {
-            for idx in items.indices {
-                let tags = readFinderTags(atPath: items[idx].url.path)
-                if !tags.isEmpty {
-                    items[idx].finderTags = tags
-                }
-            }
+        // Enrich Finder tags across ALL entries (no 512-entry cutoff!):
+        // - Small/medium directories (< 256 items): single reusable stack buffer, zero GCD dispatch overhead.
+        // - Large directories (>= 256 items, e.g. 650..50,000+ items): parallel multi-core `getxattr` probe.
+        if readTags && !items.isEmpty {
+            enrichFinderTagsForAllItems(&items, prefixUTF8: prefixUTF8)
         }
 
         let elapsedMicros = (DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000
@@ -508,7 +282,405 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
         )
     }
 
-    // MARK: - Single-Item `lstat` / `stat`
+    // MARK: - Bounds-Hardened Packed `getattrlistbulk` Record Parser
+
+    /// Strictly bounds-checked binary decoder for `getattrlistbulk(..., FSOPT_PACK_INVAL_ATTRS)` buffers.
+    /// Verifies every record length, field offset/size, and `ATTR_CMN_NAME` NUL-termination inside `[recordOffset, recordEnd)`.
+    static func parseRecordsFromBuffer(
+        buffer: UnsafeRawPointer,
+        bufferByteLength: Int,
+        entryCount: Int,
+        includeHidden: Bool,
+        scratchBase: UnsafeMutablePointer<CChar>,
+        scratchCapacity: Int,
+        prefixLen: Int,
+        currentUID: uid_t,
+        currentGID: gid_t,
+        localCTI: inout [String: String],
+        into items: inout [FileItem]
+    ) {
+        guard entryCount > 0, bufferByteLength >= 4 else { return }
+
+        let ctiCache = ContentTypeCache.shared
+        let returnedErrorBit = attrgroup_t(ATTR_CMN_ERROR)
+        let returnedCrTimeBit = attrgroup_t(ATTR_CMN_CRTIME)
+        let returnedModTimeBit = attrgroup_t(ATTR_CMN_MODTIME)
+        let returnedOwnerBit = attrgroup_t(ATTR_CMN_OWNERID)
+        let returnedGroupBit = attrgroup_t(ATTR_CMN_GRPID)
+        let returnedAccessBit = attrgroup_t(ATTR_CMN_ACCESSMASK)
+        let returnedFlagsBit = attrgroup_t(ATTR_CMN_FLAGS)
+        let returnedFileIDBit = attrgroup_t(ATTR_CMN_FILEID)
+        let returnedDirCountBit = attrgroup_t(ATTR_DIR_ENTRYCOUNT)
+        let returnedTotalSizeBit = attrgroup_t(ATTR_FILE_TOTALSIZE)
+        let returnedAllocSizeBit = attrgroup_t(ATTR_FILE_ALLOCSIZE)
+        let ufHiddenMask = UInt32(UF_HIDDEN)
+
+        let attrSetSize = MemoryLayout<attribute_set_t>.size // 20B
+        let attrRefSize = MemoryLayout<attrreference_t>.size // 8B
+        let timespecSize = MemoryLayout<timespec>.size       // 16B
+        // Common fixed attributes after `nameRef`:
+        // objtype(4) + crtime(16) + modtime(16) + ownerid(4) + grpid(4) + accessmask(4) + flags(4) + fileid(8) = 60B
+        let trailingCommonFixedBytes = 4 + timespecSize + timespecSize + 4 + 4 + 4 + 4 + 8
+
+        var recordOffset = 0
+        for _ in 0..<entryCount {
+            let remaining = bufferByteLength - recordOffset
+            guard remaining >= 4 else {
+                break
+            }
+
+            let rawRecordLength = buffer.loadUnaligned(fromByteOffset: recordOffset, as: UInt32.self)
+            guard rawRecordLength >= 4, Int(rawRecordLength) <= remaining else {
+                break
+            }
+
+            let recordLength = Int(rawRecordLength)
+            let recordEnd = recordOffset + recordLength
+            defer { recordOffset = recordEnd }
+
+            // Minimum fixed header: length(4) + returned(20) + error(4) + nameRef(8) = 36 bytes
+            var cursor = recordOffset + 4
+            guard cursor + attrSetSize <= recordEnd else { continue }
+            let returned = buffer.loadUnaligned(fromByteOffset: cursor, as: attribute_set_t.self)
+            cursor += attrSetSize
+
+            guard cursor + 4 <= recordEnd else { continue }
+            let entryError = buffer.loadUnaligned(fromByteOffset: cursor, as: UInt32.self)
+            cursor += 4
+
+            if (returned.commonattr & returnedErrorBit) != 0 && entryError != 0 {
+                continue
+            }
+
+            guard cursor + attrRefSize <= recordEnd else { continue }
+            let nameRefOffset = cursor
+            let nameRef = buffer.loadUnaligned(fromByteOffset: cursor, as: attrreference_t.self)
+            cursor += attrRefSize
+
+            // Validate `attr_dataoffset` and `attr_length` strictly inside `[cursor, recordEnd]` without overflow
+            let dataOffset = Int(nameRef.attr_dataoffset)
+            let nameByteLimit = Int(nameRef.attr_length)
+            guard dataOffset >= attrRefSize,
+                  nameByteLimit >= 1,
+                  dataOffset <= recordEnd - nameRefOffset else {
+                continue
+            }
+            let nameStartOffset = nameRefOffset + dataOffset
+            guard nameStartOffset >= cursor,
+                  nameByteLimit <= recordEnd - nameStartOffset else {
+                continue
+            }
+
+            // Require an explicit terminating NUL (`0`) byte inside `[nameStartOffset, nameStartOffset + nameByteLimit)`
+            let nameBytesPtr = buffer.advanced(by: nameStartOffset).assumingMemoryBound(to: UInt8.self)
+            guard let nulIndex = UnsafeBufferPointer(start: nameBytesPtr, count: nameByteLimit).firstIndex(of: 0),
+                  nulIndex > 0 else {
+                continue
+            }
+
+            // Bounds-safe "." and ".." check (indexing strictly `< nulIndex`)
+            let firstChar = nameBytesPtr[0]
+            if firstChar == 0x2E {
+                if nulIndex == 1 || (nulIndex == 2 && nameBytesPtr[1] == 0x2E) {
+                    continue
+                }
+            }
+
+            // Ensure all 60 bytes of fixed common attributes fit cleanly before variable data (`nameStartOffset`) and `recordEnd`
+            guard cursor + trailingCommonFixedBytes <= nameStartOffset,
+                  cursor + trailingCommonFixedBytes <= recordEnd else {
+                continue
+            }
+
+            let objType = buffer.loadUnaligned(fromByteOffset: cursor, as: fsobj_type_t.self)
+            cursor += 4
+
+            let rawCrTime = buffer.loadUnaligned(fromByteOffset: cursor, as: timespec.self)
+            cursor += timespecSize
+
+            let rawModTime = buffer.loadUnaligned(fromByteOffset: cursor, as: timespec.self)
+            cursor += timespecSize
+
+            let rawOwnerID = buffer.loadUnaligned(fromByteOffset: cursor, as: uid_t.self)
+            cursor += 4
+
+            let rawGroupID = buffer.loadUnaligned(fromByteOffset: cursor, as: gid_t.self)
+            cursor += 4
+
+            let rawAccessMask = buffer.loadUnaligned(fromByteOffset: cursor, as: UInt32.self)
+            cursor += 4
+
+            let rawFlags = buffer.loadUnaligned(fromByteOffset: cursor, as: UInt32.self)
+            cursor += 4
+
+            let rawFileID = buffer.loadUnaligned(fromByteOffset: cursor, as: UInt64.self)
+            cursor += 8
+
+            let flags = (returned.commonattr & returnedFlagsBit) != 0 ? rawFlags : 0
+            let isHidden = (firstChar == 0x2E) || ((flags & ufHiddenMask) != 0)
+            if !includeHidden && isHidden {
+                continue
+            }
+
+            var isDirectory = (objType == VDIR.rawValue)
+            let isSymlink = (objType == VLNK.rawValue)
+            var childCount: Int?
+            var logicalSize: Int64 = 0
+            var allocatedSize: Int64 = 0
+
+            if objType == VDIR.rawValue {
+                if cursor + 4 <= nameStartOffset,
+                   cursor + 4 <= recordEnd,
+                   (returned.dirattr & returnedDirCountBit) != 0 {
+                    childCount = Int(buffer.loadUnaligned(fromByteOffset: cursor, as: UInt32.self))
+                }
+            } else {
+                if cursor + 16 <= nameStartOffset,
+                   cursor + 16 <= recordEnd {
+                    if (returned.fileattr & returnedTotalSizeBit) != 0 {
+                        logicalSize = buffer.loadUnaligned(fromByteOffset: cursor, as: Int64.self)
+                    }
+                    if (returned.fileattr & returnedAllocSizeBit) != 0 {
+                        allocatedSize = buffer.loadUnaligned(fromByteOffset: cursor + 8, as: Int64.self)
+                    } else {
+                        allocatedSize = logicalSize
+                    }
+                }
+            }
+
+            let validNameSlice = UnsafeBufferPointer(start: nameBytesPtr, count: nulIndex)
+            let name = String(decoding: validNameSlice, as: UTF8.self)
+            let lowerExt = extractLowercaseExtensionBytes(validNameSlice)
+
+            // Copy validated `nulIndex` name bytes into scratch path buffer + explicit NUL terminator
+            guard prefixLen + nulIndex + 1 <= scratchCapacity else {
+                continue
+            }
+            _ = memcpy(scratchBase + prefixLen, nameBytesPtr, nulIndex)
+            scratchBase[prefixLen + nulIndex] = 0
+
+            if isSymlink {
+                var targetSt = Darwin.stat()
+                if fstatat(AT_FDCWD, scratchBase, &targetSt, 0) == 0,
+                   (targetSt.st_mode & S_IFMT) == S_IFDIR {
+                    isDirectory = true
+                }
+            }
+
+            let itemURL = URL(
+                fileURLWithFileSystemRepresentation: scratchBase,
+                isDirectory: isDirectory,
+                relativeTo: nil
+            )
+
+            let isPackage = isDirectory && !lowerExt.isEmpty && packageExtensions.contains(lowerExt)
+
+            let cti: String
+            if isPackage {
+                cti = lowerExt == "app" ? UTType.applicationBundle.identifier : UTType.package.identifier
+            } else if isDirectory {
+                cti = UTType.folder.identifier
+            } else if isSymlink {
+                cti = UTType.symbolicLink.identifier
+            } else if lowerExt.isEmpty {
+                cti = UTType.data.identifier
+            } else if let cached = localCTI[lowerExt] {
+                cti = cached
+            } else {
+                let resolved = ctiCache.resolve(
+                    lowercaseExtension: lowerExt,
+                    isDirectory: false,
+                    isPackage: false,
+                    isSymlink: false
+                )
+                localCTI[lowerExt] = resolved
+                cti = resolved
+            }
+
+            let modDate: Date
+            if (returned.commonattr & returnedModTimeBit) != 0 {
+                modDate = dateFromTimespec(rawModTime)
+            } else {
+                modDate = .distantPast
+            }
+
+            let crDate: Date
+            if (returned.commonattr & returnedCrTimeBit) != 0 {
+                crDate = dateFromTimespec(rawCrTime)
+            } else {
+                crDate = modDate
+            }
+
+            let ownerID = (returned.commonattr & returnedOwnerBit) != 0 ? rawOwnerID : 0
+            let groupID = (returned.commonattr & returnedGroupBit) != 0 ? rawGroupID : 0
+            let posixMode: UInt16
+            if (returned.commonattr & returnedAccessBit) != 0 {
+                posixMode = UInt16(rawAccessMask & 0o7777)
+            } else {
+                posixMode = isDirectory ? 0o755 : 0o644
+            }
+
+            let permissions = makePermissions(
+                posixMode: posixMode,
+                ownerID: ownerID,
+                groupID: groupID,
+                currentUID: currentUID,
+                currentGID: currentGID
+            )
+
+            let inode = (returned.commonattr & returnedFileIDBit) != 0 ? rawFileID : 0
+
+            items.append(FileItem(
+                url: itemURL,
+                name: name,
+                size: logicalSize,
+                logicalSize: logicalSize,
+                allocatedSize: allocatedSize,
+                modificationDate: modDate,
+                creationDate: crDate,
+                isDirectory: isDirectory,
+                isPackage: isPackage,
+                isSymlink: isSymlink,
+                isAlias: false,
+                isHidden: isHidden,
+                permissions: permissions,
+                finderTags: [],
+                gitStatus: .unmodified,
+                contentTypeIdentifier: cti,
+                cutState: .normal,
+                inode: inode,
+                childCount: childCount
+            ))
+        }
+    }
+
+    // MARK: - Full-Directory Finder Tag Enrichment (Zero Cutoff, Parallelized for Large Folders)
+
+    private static func enrichFinderTagsForAllItems(
+        _ items: inout [FileItem],
+        prefixUTF8: [CChar]
+    ) {
+        let count = items.count
+        let prefixLen = prefixUTF8.count
+        let pathCapacity = max(Int(PATH_MAX) + 4, prefixLen + 1_028)
+
+        if count < parallelTagProbeThreshold {
+            withUnsafeTemporaryAllocation(of: CChar.self, capacity: pathCapacity) { pathBuf in
+                withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 1_024) { tagBuf in
+                    guard let pathBase = pathBuf.baseAddress,
+                          let tagBase = tagBuf.baseAddress else { return }
+                    _ = prefixUTF8.withUnsafeBufferPointer { src in
+                        memcpy(pathBase, src.baseAddress!, prefixLen)
+                    }
+                    for idx in 0..<count {
+                        let tags = readFinderTagsJoiningName(
+                            items[idx].name,
+                            pathBase: pathBase,
+                            pathCapacity: pathCapacity,
+                            prefixLen: prefixLen,
+                            scratchBase: tagBase,
+                            scratchCount: tagBuf.count
+                        )
+                        if !tags.isEmpty {
+                            items[idx].finderTags = tags
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // Extract lightweight Swift names (zero `URL.path` Objective-C bridging!)
+        let names = items.map(\.name)
+        let workerCount = min(16, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        let chunkSize = (count + workerCount - 1) / workerCount
+        let discovered = Mutex<[(Int, [FinderTag])]>([])
+
+        DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+            let start = worker * chunkSize
+            let end = min(count, start + chunkSize)
+            guard start < end else { return }
+
+            var localMatches: [(Int, [FinderTag])] = []
+            withUnsafeTemporaryAllocation(of: CChar.self, capacity: pathCapacity) { pathBuf in
+                withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 1_024) { tagBuf in
+                    guard let pathBase = pathBuf.baseAddress,
+                          let tagBase = tagBuf.baseAddress else { return }
+                    _ = prefixUTF8.withUnsafeBufferPointer { src in
+                        memcpy(pathBase, src.baseAddress!, prefixLen)
+                    }
+                    for idx in start..<end {
+                        let tags = readFinderTagsJoiningName(
+                            names[idx],
+                            pathBase: pathBase,
+                            pathCapacity: pathCapacity,
+                            prefixLen: prefixLen,
+                            scratchBase: tagBase,
+                            scratchCount: tagBuf.count
+                        )
+                        if !tags.isEmpty {
+                            localMatches.append((idx, tags))
+                        }
+                    }
+                }
+            }
+            if !localMatches.isEmpty {
+                discovered.withLock { $0.append(contentsOf: localMatches) }
+            }
+        }
+
+        let hits = discovered.withLock { $0 }
+        for (idx, tags) in hits {
+            items[idx].finderTags = tags
+        }
+    }
+
+    private static func readFinderTagsJoiningName(
+        _ name: String,
+        pathBase: UnsafeMutablePointer<CChar>,
+        pathCapacity: Int,
+        prefixLen: Int,
+        scratchBase: UnsafeMutablePointer<UInt8>,
+        scratchCount: Int
+    ) -> [FinderTag] {
+        var copied = false
+        name.utf8.withContiguousStorageIfAvailable { utf8Buf in
+            guard prefixLen + utf8Buf.count + 1 <= pathCapacity,
+                  let src = utf8Buf.baseAddress else { return }
+            _ = memcpy(pathBase + prefixLen, src, utf8Buf.count)
+            pathBase[prefixLen + utf8Buf.count] = 0
+            copied = true
+        }
+        if !copied {
+            let cBytes = Array(name.utf8CString)
+            guard prefixLen + cBytes.count <= pathCapacity else { return [] }
+            _ = cBytes.withUnsafeBufferPointer { src in
+                memcpy(pathBase + prefixLen, src.baseAddress!, cBytes.count)
+            }
+        }
+        let size = Darwin.getxattr(
+            pathBase,
+            finderTagsXattrName,
+            scratchBase,
+            scratchCount,
+            0,
+            XATTR_NOFOLLOW
+        )
+        if size > 0 {
+            return decodeFinderTagsPlist(Data(bytes: scratchBase, count: size))
+        }
+        if size < 0 && Darwin.errno == ERANGE {
+            let exactLen = Darwin.getxattr(pathBase, finderTagsXattrName, nil, 0, 0, XATTR_NOFOLLOW)
+            guard exactLen > 0, exactLen <= 64 * 1_024 else { return [] }
+            var heapBuf = [UInt8](repeating: 0, count: exactLen)
+            let retrySize = Darwin.getxattr(pathBase, finderTagsXattrName, &heapBuf, exactLen, 0, XATTR_NOFOLLOW)
+            guard retrySize > 0 else { return [] }
+            return decodeFinderTagsPlist(Data(heapBuf.prefix(retrySize)))
+        }
+        return []
+    }
+
+    // MARK: - Single-Item `lstat` / `fstatat`
 
     static func statItemSync(
         at url: URL,
@@ -601,33 +773,45 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
     public static func readFinderTags(atPath path: String) -> [FinderTag] {
         withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 1_024) { stackBuf in
             guard let base = stackBuf.baseAddress else { return [] }
-            let size = path.withCString { cPath in
-                Darwin.getxattr(
-                    cPath,
-                    finderTagsXattrName,
-                    base,
-                    stackBuf.count,
-                    0,
-                    XATTR_NOFOLLOW
-                )
-            }
-            if size > 0 {
-                return decodeFinderTagsPlist(Data(bytes: base, count: size))
-            }
-            if size < 0 && Darwin.errno == ERANGE {
-                let exactLen = path.withCString { cPath in
-                    Darwin.getxattr(cPath, finderTagsXattrName, nil, 0, 0, XATTR_NOFOLLOW)
-                }
-                guard exactLen > 0, exactLen <= 64 * 1024 else { return [] }
-                var heapBuf = [UInt8](repeating: 0, count: exactLen)
-                let retrySize = path.withCString { cPath in
-                    Darwin.getxattr(cPath, finderTagsXattrName, &heapBuf, exactLen, 0, XATTR_NOFOLLOW)
-                }
-                guard retrySize > 0 else { return [] }
-                return decodeFinderTagsPlist(Data(heapBuf.prefix(retrySize)))
-            }
-            return []
+            return readFinderTagsWithScratch(
+                atPath: path,
+                scratchBase: base,
+                scratchCount: stackBuf.count
+            )
         }
+    }
+
+    private static func readFinderTagsWithScratch(
+        atPath path: String,
+        scratchBase: UnsafeMutablePointer<UInt8>,
+        scratchCount: Int
+    ) -> [FinderTag] {
+        let size = path.withCString { cPath in
+            Darwin.getxattr(
+                cPath,
+                finderTagsXattrName,
+                scratchBase,
+                scratchCount,
+                0,
+                XATTR_NOFOLLOW
+            )
+        }
+        if size > 0 {
+            return decodeFinderTagsPlist(Data(bytes: scratchBase, count: size))
+        }
+        if size < 0 && Darwin.errno == ERANGE {
+            let exactLen = path.withCString { cPath in
+                Darwin.getxattr(cPath, finderTagsXattrName, nil, 0, 0, XATTR_NOFOLLOW)
+            }
+            guard exactLen > 0, exactLen <= 64 * 1_024 else { return [] }
+            var heapBuf = [UInt8](repeating: 0, count: exactLen)
+            let retrySize = path.withCString { cPath in
+                Darwin.getxattr(cPath, finderTagsXattrName, &heapBuf, exactLen, 0, XATTR_NOFOLLOW)
+            }
+            guard retrySize > 0 else { return [] }
+            return decodeFinderTagsPlist(Data(heapBuf.prefix(retrySize)))
+        }
+        return []
     }
 
     private static func decodeFinderTagsPlist(_ data: Data) -> [FinderTag] {
@@ -652,40 +836,52 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
     private static func queryDirectoryEntryCount(atPath path: String) -> Int? {
         struct DirCountAttrBuf {
             var length: UInt32 = 0
+            var returned: attribute_set_t = attribute_set_t()
             var entryCount: UInt32 = 0
         }
         var al = attrlist()
         al.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        al.commonattr = ATTR_CMN_RETURNED_ATTRS
         al.dirattr = attrgroup_t(ATTR_DIR_ENTRYCOUNT)
         var out = DirCountAttrBuf()
+        let bufSize = MemoryLayout<DirCountAttrBuf>.size
         let rc = path.withCString { cPath in
-            Darwin.getattrlist(cPath, &al, &out, MemoryLayout<DirCountAttrBuf>.size, UInt32(FSOPT_NOFOLLOW))
+            Darwin.getattrlist(cPath, &al, &out, bufSize, UInt32(FSOPT_NOFOLLOW | FSOPT_PACK_INVAL_ATTRS))
         }
-        guard rc == 0 else { return nil }
+        guard rc == 0,
+              Int(out.length) >= bufSize,
+              (out.returned.dirattr & attrgroup_t(ATTR_DIR_ENTRYCOUNT)) != 0 else {
+            return nil
+        }
         return Int(out.entryCount)
     }
 
     @inline(__always)
-    static func extractLowercaseExtensionCString(_ cName: UnsafePointer<CChar>) -> String {
-        guard cName[0] != 0,
-              let lastDot = Darwin.strrchr(cName, Int32(0x2E)),
-              lastDot != UnsafeMutablePointer(mutating: cName) else {
-            return ""
+    static func extractLowercaseExtensionBytes(_ utf8Bytes: UnsafeBufferPointer<UInt8>) -> String {
+        let count = utf8Bytes.count
+        guard count > 1 else { return "" }
+        var dotPos = -1
+        var idx = count - 1
+        while idx > 0 {
+            if utf8Bytes[idx] == 0x2E {
+                dotPos = idx
+                break
+            }
+            idx -= 1
         }
-        let extStart = UnsafePointer<CChar>(lastDot).advanced(by: 1)
-        if extStart[0] == 0 {
-            return ""
-        }
+        guard dotPos > 0, dotPos + 1 < count else { return "" }
+
+        let extStart = dotPos + 1
+        let extLen = count - extStart
         var lowered: [UInt8] = []
-        var idx = 0
-        while true {
-            let b = UInt8(bitPattern: extStart[idx])
-            if b == 0 { break }
+        lowered.reserveCapacity(extLen)
+        for pos in extStart..<count {
+            let b = utf8Bytes[pos]
             if b >= 0x80 {
-                return String(cString: extStart).lowercased()
+                let rawExt = String(decoding: UnsafeBufferPointer(start: utf8Bytes.baseAddress! + extStart, count: extLen), as: UTF8.self)
+                return rawExt.lowercased()
             }
             lowered.append((b >= 0x41 && b <= 0x5A) ? (b + 32) : b)
-            idx += 1
         }
         return String(decoding: lowered, as: UTF8.self)
     }

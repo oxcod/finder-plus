@@ -108,7 +108,7 @@ final class GridFileCollectionViewItem: NSCollectionViewItem {
     private let renameEditor = InlineRenameEditorView(frame: .zero)
 
     private var thumbnailToken: ThumbnailRequestToken?
-    private var boundItemURL: URL?
+    private var boundSignature: ThumbnailBindingSignature?
 
     override func loadView() {
         tileView.frame = NSRect(origin: .zero, size: Self.tileSize)
@@ -162,7 +162,7 @@ final class GridFileCollectionViewItem: NSCollectionViewItem {
         super.prepareForReuse()
         ThumbnailCacheManager.shared.cancelRequest(thumbnailToken)
         thumbnailToken = nil
-        boundItemURL = nil
+        boundSignature = nil
         tileView.isHovered = false
         tileView.isDropTargetHighlighted = false
         if !renameEditor.isHidden {
@@ -180,8 +180,9 @@ final class GridFileCollectionViewItem: NSCollectionViewItem {
         onRenameCommit: @escaping (URL, String) -> Void,
         onRenameCancel: @escaping () -> Void
     ) {
-        let urlChanged = (boundItemURL != item.url)
-        boundItemURL = item.url
+        let nextSignature = ThumbnailBindingSignature(item: item, pointSize: Self.thumbnailPointSize)
+        let signatureChanged = (boundSignature != nextSignature)
+        boundSignature = nextSignature
 
         tileView.theme = theme
         tileView.isPaneActive = isPaneActive
@@ -211,7 +212,7 @@ final class GridFileCollectionViewItem: NSCollectionViewItem {
         tagDotsView.tags = item.finderTags
         tagDotsView.isHidden = item.finderTags.isEmpty
 
-        if urlChanged {
+        if signatureChanged {
             ThumbnailCacheManager.shared.cancelRequest(thumbnailToken)
             thumbnailToken = nil
 
@@ -225,13 +226,12 @@ final class GridFileCollectionViewItem: NSCollectionViewItem {
                 iconView.image = cached
             } else {
                 iconView.image = ThumbnailCacheManager.shared.genericIcon(for: item)
-                let expectedURL = item.url
                 thumbnailToken = ThumbnailCacheManager.shared.requestThumbnail(
                     for: item,
                     pointSize: thumbSize,
                     scale: scale
                 ) { [weak self] upgraded in
-                    guard let self, self.boundItemURL == expectedURL else { return }
+                    guard let self, self.boundSignature == nextSignature else { return }
                     self.thumbnailToken = nil
                     self.iconView.image = upgraded
                 }

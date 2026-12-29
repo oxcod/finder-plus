@@ -252,7 +252,7 @@ public struct AddressBarView: View {
     }
 
     private func handleBreadcrumbDrop(providers: [NSItemProvider], into targetDirectory: URL) -> Bool {
-        let copyInsteadOfMove = NSEvent.modifierFlags.contains(.option)
+        let modifiers = NSEvent.modifierFlags
         Task {
             var dropped: [URL] = []
             for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -265,6 +265,11 @@ public struct AddressBarView: View {
                 }
             }
             if !dropped.isEmpty {
+                let copyInsteadOfMove = WorkspaceViewModel.shouldCopyForDrop(
+                    urls: dropped,
+                    into: targetDirectory,
+                    modifierFlags: modifiers
+                )
                 await MainActor.run {
                     viewModel.handleDrop(urls: dropped, into: targetDirectory, copyInsteadOfMove: copyInsteadOfMove)
                 }

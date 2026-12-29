@@ -241,7 +241,7 @@ final class NameTableCellView: NSTableCellView {
     let renameEditor = InlineRenameEditorView(frame: .zero)
 
     private var thumbnailToken: ThumbnailRequestToken?
-    private var boundItemURL: URL?
+    private var boundSignature: ThumbnailBindingSignature?
     private var currentIconSize: CGFloat = 16.0
 
     override init(frame frameRect: NSRect) {
@@ -332,7 +332,7 @@ final class NameTableCellView: NSTableCellView {
         super.prepareForReuse()
         ThumbnailCacheManager.shared.cancelRequest(thumbnailToken)
         thumbnailToken = nil
-        boundItemURL = nil
+        boundSignature = nil
         if !renameEditor.isHidden {
             renameEditor.cancelEditing(notify: false)
         }
@@ -347,8 +347,9 @@ final class NameTableCellView: NSTableCellView {
         onRenameCommit: @escaping (URL, String) -> Void,
         onRenameCancel: @escaping () -> Void
     ) {
-        let iconChanged = (boundItemURL != item.url) || (currentIconSize != density.iconSize)
-        boundItemURL = item.url
+        let nextSignature = ThumbnailBindingSignature(item: item, pointSize: density.iconSize)
+        let iconChanged = (boundSignature != nextSignature)
+        boundSignature = nextSignature
         if currentIconSize != density.iconSize {
             currentIconSize = density.iconSize
             needsLayout = true
@@ -389,13 +390,12 @@ final class NameTableCellView: NSTableCellView {
             } else {
                 // Layer-0 synchronous generic icon (zero disk I/O)
                 iconView.image = ThumbnailCacheManager.shared.genericIcon(for: item)
-                let expectedURL = item.url
                 thumbnailToken = ThumbnailCacheManager.shared.requestThumbnail(
                     for: item,
                     pointSize: density.iconSize,
                     scale: scale
                 ) { [weak self] upgraded in
-                    guard let self, self.boundItemURL == expectedURL else { return }
+                    guard let self, self.boundSignature == nextSignature else { return }
                     self.thumbnailToken = nil
                     self.iconView.image = upgraded
                 }

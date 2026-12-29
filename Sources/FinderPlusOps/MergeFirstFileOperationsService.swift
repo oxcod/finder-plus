@@ -4,8 +4,8 @@ import CryptoKit
 import FinderPlusCore
 
 /// Safe non-destructive Merge-First file operations engine with APFS Copy-on-Write instant clones
-/// (`COPYFILE_ALL | COPYFILE_CLONE`), Footprints undo history, streaming 256 KB checksums,
-/// Finder tags xattr sync, and `.DS_Store` stripping.
+/// (`COPYFILE_ALL | COPYFILE_CLONE`), data-loss-proof Footprints undo manifests & `.replace` backup
+/// restoration, streaming 256 KB checksums, Finder tags xattr sync, and `.DS_Store` stripping.
 public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Sendable {
     public let journal: FootprintsJournal
 
@@ -40,11 +40,15 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: targetURL)
         }
 
-        await journal.record(OperationRecord(
-            kind: .createFolder,
-            summary: "Created folder \"\(name)\"",
-            resultURLs: [targetURL]
-        ))
+        let manifest = POSIXFileHelpers.captureManifestEntry(at: targetURL).map { [$0] } ?? []
+        await journal.record(
+            OperationRecord(
+                kind: .createFolder,
+                summary: "Created folder \"\(name)\"",
+                resultURLs: [targetURL]
+            ),
+            createdManifest: manifest
+        )
         return targetURL
     }
 
@@ -74,11 +78,15 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             }
         }
 
-        await journal.record(OperationRecord(
-            kind: .createFile,
-            summary: "Created file \"\(name)\"",
-            resultURLs: [targetURL]
-        ))
+        let manifest = POSIXFileHelpers.captureManifestEntry(at: targetURL).map { [$0] } ?? []
+        await journal.record(
+            OperationRecord(
+                kind: .createFile,
+                summary: "Created file \"\(name)\"",
+                resultURLs: [targetURL]
+            ),
+            createdManifest: manifest
+        )
         return targetURL
     }
 
@@ -181,32 +189,53 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             }
         }
 
+        let opID = UUID()
         let workload = estimateWorkload(for: standardized)
         var tracker = TransferTracker(
+            id: opID,
             kind: .duplicate,
             totalFiles: workload.fileCount,
             totalBytes: workload.byteCount,
+            backupDirectory: journal.undoBackupDirectory(for: opID),
             progressHandler: nil
         )
 
         var duplicatedTopURLs: [URL] = []
-        var createdArtifacts: [URL] = []
-
-        for src in standardized {
-            let parent = src.deletingLastPathComponent()
-            let dst = POSIXFileHelpers.disambiguatedDuplicateURL(for: src, in: parent)
-            try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
-            duplicatedTopURLs.append(dst)
-            createdArtifacts.append(dst)
+        do {
+            for src in standardized {
+                let parent = src.deletingLastPathComponent()
+                let dst = POSIXFileHelpers.disambiguatedDuplicateURL(for: src, in: parent)
+                try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
+                duplicatedTopURLs.append(dst)
+                tracker.createdTopArtifacts.append(dst)
+            }
+        } catch {
+            if tracker.hasCommittedMutations {
+                await journal.record(
+                    OperationRecord(
+                        id: opID,
+                        kind: .duplicate,
+                        summary: "Duplicated \(duplicatedTopURLs.count) item(s) (partial)",
+                        sourceURLs: standardized,
+                        resultURLs: tracker.createdTopArtifacts
+                    ),
+                    createdManifest: tracker.createdManifest
+                )
+            }
+            throw error
         }
 
-        if !createdArtifacts.isEmpty {
-            await journal.record(OperationRecord(
-                kind: .duplicate,
-                summary: "Duplicated \(duplicatedTopURLs.count) item(s)",
-                sourceURLs: standardized,
-                resultURLs: createdArtifacts
-            ))
+        if tracker.hasCommittedMutations {
+            await journal.record(
+                OperationRecord(
+                    id: opID,
+                    kind: .duplicate,
+                    summary: "Duplicated \(duplicatedTopURLs.count) item(s)",
+                    sourceURLs: standardized,
+                    resultURLs: tracker.createdTopArtifacts
+                ),
+                createdManifest: tracker.createdManifest
+            )
         }
         return duplicatedTopURLs
     }
@@ -226,15 +255,28 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
 
         var records: [TrashRecord] = []
         records.reserveCapacity(standardized.count)
-        for url in standardized {
-            var resultingNSURL: NSURL?
-            do {
-                try fm.trashItem(at: url, resultingItemURL: &resultingNSURL)
-            } catch {
-                throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: url)
+        do {
+            for url in standardized {
+                var resultingNSURL: NSURL?
+                do {
+                    try fm.trashItem(at: url, resultingItemURL: &resultingNSURL)
+                } catch {
+                    throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: url)
+                }
+                let trashedURL = (resultingNSURL as URL?)?.standardizedFileURL ?? url
+                records.append(TrashRecord(originalURL: url, trashedURL: trashedURL))
             }
-            let trashedURL = (resultingNSURL as URL?)?.standardizedFileURL ?? url
-            records.append(TrashRecord(originalURL: url, trashedURL: trashedURL))
+        } catch {
+            if !records.isEmpty {
+                await journal.record(OperationRecord(
+                    kind: .trash,
+                    summary: "Moved \(records.count) item(s) to Trash (partial)",
+                    sourceURLs: records.map(\.originalURL),
+                    resultURLs: records.map(\.trashedURL),
+                    trashRecords: records
+                ))
+            }
+            throw error
         }
 
         await journal.record(OperationRecord(
@@ -284,15 +326,19 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: link)
         }
 
-        await journal.record(OperationRecord(
-            kind: .createSymlink,
-            summary: "Created symlink \"\(link.lastPathComponent)\"",
-            sourceURLs: [destinationURL],
-            resultURLs: [link]
-        ))
+        let manifest = POSIXFileHelpers.captureManifestEntry(at: link).map { [$0] } ?? []
+        await journal.record(
+            OperationRecord(
+                kind: .createSymlink,
+                summary: "Created symlink \"\(link.lastPathComponent)\"",
+                sourceURLs: [destinationURL],
+                resultURLs: [link]
+            ),
+            createdManifest: manifest
+        )
     }
 
-    // MARK: - Finder Tags & Permissions
+    // MARK: - Finder Tags & Symlink-Safe Permissions
 
     public func setFinderTags(_ tags: [FinderTag], for urls: [URL]) async throws {
         let xattrName = "com.apple.metadata:_kMDItemUserTags"
@@ -313,12 +359,10 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 throw FinderPlusError.itemNotFound(url)
             }
 
-            // 1. Update NSURLTagNamesKey for regular files/folders (skipping symlinks so target is not mutated).
             if !stat.isSymlink {
                 try? (url as NSURL).setResourceValue(tags.map(\.name), forKey: .tagNamesKey)
             }
 
-            // 2. Write authoritative `com.apple.metadata:_kMDItemUserTags` binary plist xattr (including color code `\n0..7`).
             if let plistData {
                 let writeResult = plistData.withUnsafeBytes { rawBuf -> Int32 in
                     Darwin.setxattr(
@@ -351,11 +395,15 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
 
     public func setPermissions(_ posixMode: UInt16, for url: URL) async throws {
         let target = url.standardizedFileURL
-        guard POSIXFileHelpers.existsNoFollow(at: target) else {
+        guard let st = POSIXFileHelpers.lstatInfo(at: target) else {
             throw FinderPlusError.itemNotFound(target)
         }
         let masked = mode_t(posixMode & 0o7777)
-        if Darwin.chmod(target.path, masked) != 0 {
+        // Use `lchmod` on symlinks so symlink targets outside the folder are NEVER mutated!
+        let rc = st.isSymlink
+            ? Darwin.lchmod(target.path, masked)
+            : Darwin.chmod(target.path, masked)
+        if rc != 0 {
             let err = errno
             switch err {
             case ENOENT:
@@ -548,22 +596,32 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
     // MARK: - Private Merge-First Transfer Engine
 
     private struct TransferTracker {
-        let id = UUID()
+        let id: UUID
         let kind: FileOperationKind
         var completedFiles: Int = 0
         let totalFiles: Int
         var completedBytes: Int64 = 0
         let totalBytes: Int64
         let startNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+        let backupDirectory: URL
+        var nextBackupSlot: Int = 0
         let progressHandler: (@Sendable (FileOperationProgress) -> Void)?
 
         var stickyDirectoryResolution: ConflictResolution?
         var stickyFileResolution: ConflictResolution?
 
-        /// Newly created files or newly created directories (for safe undo of copies & cleanup of merged moves).
-        var createdArtifacts: [URL] = []
+        /// Top-level newly created items (for `OperationRecord.resultURLs` display; NEVER contains pre-existing merge target folders!).
+        var createdTopArtifacts: [URL] = []
+        /// Exact `(dev, inode, size, mtime)` manifest of every newly created file, symlink, and directory.
+        var createdManifest: [CreatedArtifactManifestEntry] = []
+        /// Displaced destination originals preserved inside `UndoBackups/<opID>/...` on `.replace`.
+        var replacedBackups: [ReplacedItemBackupEntry] = []
         /// `originalSourceURL -> finalDestinationURL` pairs for safe undo of moves / cut-pastes.
         var movedPairs: [URL: URL] = [:]
+
+        var hasCommittedMutations: Bool {
+            !createdManifest.isEmpty || !movedPairs.isEmpty || !replacedBackups.isEmpty
+        }
 
         mutating func report(currentItemURL: URL?) {
             guard let progressHandler else { return }
@@ -616,11 +674,14 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             }
         }
 
+        let opID = UUID()
         let workload = estimateWorkload(for: standardizedSources)
         var tracker = TransferTracker(
+            id: opID,
             kind: operationKind,
             totalFiles: workload.fileCount,
             totalBytes: workload.byteCount,
+            backupDirectory: journal.undoBackupDirectory(for: opID),
             progressHandler: progressHandler
         )
         tracker.report(currentItemURL: standardizedSources.first)
@@ -628,67 +689,71 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         var topLevelResults: [URL] = []
         topLevelResults.reserveCapacity(standardizedSources.count)
 
-        for (idx, src) in standardizedSources.enumerated() {
-            try Task.checkCancellation()
-            let srcParent = src.deletingLastPathComponent().standardizedFileURL
+        func commitJournalIfNeeded(partial: Bool) async {
+            guard tracker.hasCommittedMutations else { return }
+            let suffix = partial ? " (partial)" : ""
+            let count = max(1, topLevelResults.count)
+            let summary: String = if isMove {
+                "\(operationKind == .cutPaste ? "Cut & pasted" : "Moved") \(count) item(s) to \"\(dstDir.lastPathComponent)\"\(suffix)"
+            } else {
+                "Copied \(count) item(s) to \"\(dstDir.lastPathComponent)\"\(suffix)"
+            }
+            await journal.record(
+                OperationRecord(
+                    id: opID,
+                    kind: operationKind,
+                    summary: summary,
+                    sourceURLs: standardizedSources,
+                    resultURLs: tracker.createdTopArtifacts,
+                    urlPairs: tracker.movedPairs
+                ),
+                createdManifest: tracker.createdManifest,
+                replacedBackups: tracker.replacedBackups
+            )
+        }
 
-            // Same-folder Paste / Move / Copy handling:
-            if srcParent.resolvingSymlinksInPath().path == canonicalDstDir.path {
-                if isMove {
-                    // Same-folder cut/move is a safe no-op!
-                    topLevelResults.append(src)
-                    continue
-                } else {
-                    // Same-folder copy auto-disambiguates (`name copy.ext` / `name (2).ext`).
-                    let disambiguatedDst = POSIXFileHelpers.disambiguatedDuplicateURL(for: src, in: dstDir)
-                    try cloneTreeNonColliding(from: src, to: disambiguatedDst, tracker: &tracker)
-                    tracker.createdArtifacts.append(disambiguatedDst)
-                    topLevelResults.append(disambiguatedDst)
-                    continue
+        do {
+            for (idx, src) in standardizedSources.enumerated() {
+                try Task.checkCancellation()
+                let srcParent = src.deletingLastPathComponent().standardizedFileURL
+
+                // Same-folder Paste / Move / Copy handling:
+                if srcParent.resolvingSymlinksInPath().path == canonicalDstDir.path {
+                    if isMove {
+                        topLevelResults.append(src)
+                        continue
+                    } else {
+                        let disambiguatedDst = POSIXFileHelpers.disambiguatedDuplicateURL(for: src, in: dstDir)
+                        try cloneTreeNonColliding(from: src, to: disambiguatedDst, tracker: &tracker)
+                        tracker.createdTopArtifacts.append(disambiguatedDst)
+                        topLevelResults.append(disambiguatedDst)
+                        continue
+                    }
+                }
+
+                let srcStat = POSIXFileHelpers.lstatInfo(at: src)
+                let isDir = (srcStat?.isDirectory ?? false) && !(srcStat?.isSymlink ?? false)
+                let targetURL = dstDir.appendingPathComponent(src.lastPathComponent, isDirectory: isDir).standardizedFileURL
+                let remainingHint = max(0, standardizedSources.count - idx - 1)
+
+                if let finalURL = try await transferNode(
+                    from: src,
+                    to: targetURL,
+                    isMove: isMove,
+                    remainingHint: remainingHint,
+                    conflictHandler: conflictHandler,
+                    tracker: &tracker
+                ) {
+                    topLevelResults.append(finalURL)
                 }
             }
-
-            let srcStat = POSIXFileHelpers.lstatInfo(at: src)
-            let isDir = (srcStat?.isDirectory ?? false) && !(srcStat?.isSymlink ?? false)
-            let targetURL = dstDir.appendingPathComponent(src.lastPathComponent, isDirectory: isDir).standardizedFileURL
-            let remainingHint = max(0, standardizedSources.count - idx - 1)
-
-            if let finalURL = try await transferNode(
-                from: src,
-                to: targetURL,
-                isMove: isMove,
-                isTopLevel: true,
-                remainingHint: remainingHint,
-                conflictHandler: conflictHandler,
-                tracker: &tracker
-            ) {
-                topLevelResults.append(finalURL)
-            }
+        } catch {
+            await commitJournalIfNeeded(partial: true)
+            throw error
         }
 
         tracker.report(currentItemURL: nil)
-
-        // Record Footprints undo entry if disk mutations occurred.
-        if isMove {
-            if !tracker.movedPairs.isEmpty {
-                await journal.record(OperationRecord(
-                    kind: operationKind,
-                    summary: "\(operationKind == .cutPaste ? "Cut & pasted" : "Moved") \(topLevelResults.count) item(s) to \"\(dstDir.lastPathComponent)\"",
-                    sourceURLs: standardizedSources,
-                    resultURLs: tracker.createdArtifacts.isEmpty ? topLevelResults : tracker.createdArtifacts,
-                    urlPairs: tracker.movedPairs
-                ))
-            }
-        } else {
-            if !tracker.createdArtifacts.isEmpty {
-                await journal.record(OperationRecord(
-                    kind: operationKind,
-                    summary: "Copied \(topLevelResults.count) item(s) to \"\(dstDir.lastPathComponent)\"",
-                    sourceURLs: standardizedSources,
-                    resultURLs: tracker.createdArtifacts
-                ))
-            }
-        }
+        await commitJournalIfNeeded(partial: false)
 
         return topLevelResults
     }
@@ -697,80 +762,114 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         from src: URL,
         to dst: URL,
         isMove: Bool,
-        isTopLevel: Bool,
         remainingHint: Int,
         conflictHandler: ConflictHandler?,
         tracker: inout TransferTracker
     ) async throws -> URL? {
         try Task.checkCancellation()
-        guard let srcStat = POSIXFileHelpers.lstatInfo(at: src) else {
+        guard let initialSrcStat = POSIXFileHelpers.lstatInfo(at: src) else {
             throw FinderPlusError.itemNotFound(src)
         }
 
-        let srcIsRealDir = srcStat.isDirectory && !srcStat.isSymlink && !POSIXFileHelpers.isPackageURL(src, isDirectory: true)
-
         // Fast path: No collision at `dst`!
-        guard let dstStat = POSIXFileHelpers.lstatInfo(at: dst) else {
+        guard let initialDstStat = POSIXFileHelpers.lstatInfo(at: dst) else {
             if isMove {
-                try moveNonColliding(from: src, to: dst, srcStat: srcStat, tracker: &tracker)
+                try moveNonColliding(from: src, to: dst, tracker: &tracker)
                 tracker.movedPairs[src] = dst
             } else {
                 try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
-                tracker.createdArtifacts.append(dst)
+                tracker.createdTopArtifacts.append(dst)
             }
             return dst
         }
 
-        // Collision exists at `dst`!
-        let dstIsRealDir = dstStat.isDirectory && !dstStat.isSymlink && !POSIXFileHelpers.isPackageURL(dst, isDirectory: true)
-        let isDirectoryConflict = srcIsRealDir && dstIsRealDir
+        let initialSrcIsRealDir = initialSrcStat.isDirectory && !initialSrcStat.isSymlink
+            && !POSIXFileHelpers.isPackageURL(src, isDirectory: true)
+        let initialDstIsRealDir = initialDstStat.isDirectory && !initialDstStat.isSymlink
+            && !POSIXFileHelpers.isPackageURL(dst, isDirectory: true)
+        let initialIsDirConflict = initialSrcIsRealDir && initialDstIsRealDir
 
-        let resolution = await resolveConflict(
+        let chosenResolution = await resolveConflict(
             src: src,
-            srcStat: srcStat,
+            srcStat: initialSrcStat,
             dst: dst,
-            dstStat: dstStat,
-            isDirectoryConflict: isDirectoryConflict,
+            dstStat: initialDstStat,
+            isDirectoryConflict: initialIsDirConflict,
             remainingHint: remainingHint,
             conflictHandler: conflictHandler,
             tracker: &tracker
         )
 
-        switch resolution {
+        // TOCTOU re-verification after `await conflictHandler` suspension:
+        guard let srcStat = POSIXFileHelpers.lstatInfo(at: src) else {
+            throw FinderPlusError.itemNotFound(src)
+        }
+        guard srcStat.isSameInode(as: initialSrcStat) else {
+            throw FinderPlusError.ioFailure("Source item \"\(src.lastPathComponent)\" changed while resolving conflict.")
+        }
+
+        guard let dstStat = POSIXFileHelpers.lstatInfo(at: dst) else {
+            // Destination was removed while awaiting user decision — proceed safely without collision!
+            if isMove {
+                try moveNonColliding(from: src, to: dst, tracker: &tracker)
+                tracker.movedPairs[src] = dst
+            } else {
+                try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
+                tracker.createdTopArtifacts.append(dst)
+            }
+            return dst
+        }
+
+        if !dstStat.isSameInode(as: initialDstStat) && chosenResolution == .replace {
+            throw FinderPlusError.ioFailure("Destination item \"\(dst.lastPathComponent)\" changed while resolving conflict.")
+        }
+
+        let srcIsRealDir = srcStat.isDirectory && !srcStat.isSymlink
+            && !POSIXFileHelpers.isPackageURL(src, isDirectory: true)
+        let dstIsRealDir = dstStat.isDirectory && !dstStat.isSymlink
+            && !POSIXFileHelpers.isPackageURL(dst, isDirectory: true)
+        let isDirectoryConflict = srcIsRealDir && dstIsRealDir
+
+        switch chosenResolution {
         case .skip:
             return nil
 
         case .keepBoth:
             let disambiguated = POSIXFileHelpers.disambiguatedKeepBothURL(for: dst)
             if isMove {
-                try moveNonColliding(from: src, to: disambiguated, srcStat: srcStat, tracker: &tracker)
+                try moveNonColliding(from: src, to: disambiguated, tracker: &tracker)
                 tracker.movedPairs[src] = disambiguated
             } else {
                 try cloneTreeNonColliding(from: src, to: disambiguated, tracker: &tracker)
-                tracker.createdArtifacts.append(disambiguated)
+                tracker.createdTopArtifacts.append(disambiguated)
             }
             return disambiguated
 
         case .replace:
-            try replaceDestination(from: src, srcStat: srcStat, at: dst, isMove: isMove, tracker: &tracker)
+            try replaceDestinationJournaled(from: src, at: dst, isMove: isMove, tracker: &tracker)
+            if isMove {
+                tracker.movedPairs[src] = dst
+            } else {
+                tracker.createdTopArtifacts.append(dst)
+            }
             return dst
 
         case .merge:
             guard isDirectoryConflict else {
-                // Safety fallback: if `.merge` was returned for a leaf file collision, never overwrite — keep both!
+                // Safety fallback: never overwrite a non-directory with `.merge` — disambiguate instead.
                 let disambiguated = POSIXFileHelpers.disambiguatedKeepBothURL(for: dst)
                 if isMove {
-                    try moveNonColliding(from: src, to: disambiguated, srcStat: srcStat, tracker: &tracker)
+                    try moveNonColliding(from: src, to: disambiguated, tracker: &tracker)
                     tracker.movedPairs[src] = disambiguated
                 } else {
                     try cloneTreeNonColliding(from: src, to: disambiguated, tracker: &tracker)
-                    tracker.createdArtifacts.append(disambiguated)
+                    tracker.createdTopArtifacts.append(disambiguated)
                 }
                 return disambiguated
             }
 
             // NON-DESTRUCTIVE RECURSIVE FOLDER MERGE:
-            // NEVER delete `dst`! Preserve all pre-existing files/folders in `dst` and merge `src`'s children.
+            // NEVER delete `dst` and NEVER record pre-existing `dst` in `createdManifest`!
             let fm = FileManager.default
             let children: [URL]
             do {
@@ -790,18 +889,15 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                     from: srcChild,
                     to: dstChild,
                     isMove: isMove,
-                    isTopLevel: false,
                     remainingHint: childRemaining,
                     conflictHandler: conflictHandler,
                     tracker: &tracker
                 )
             }
 
-            // If moving, clean up `src` directory ONLY if all children were moved out (i.e. none were `.skip`ped!).
+            // If moving, atomically `rmdir` `src` — succeeds ONLY when completely empty (`ENOTEMPTY` safely leaves skipped files!).
             if isMove {
-                if let remaining = try? fm.contentsOfDirectory(atPath: src.path), remaining.isEmpty {
-                    try? fm.removeItem(at: src)
-                }
+                _ = Darwin.rmdir(src.path)
             }
 
             return dst
@@ -826,7 +922,6 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         }
 
         guard let conflictHandler else {
-            // Crucial Merge-First Guarantee: Folder collisions default to `.merge` when `conflictHandler == nil`!
             return isDirectoryConflict ? .merge : .keepBoth
         }
 
@@ -871,37 +966,66 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             if Darwin.symlink(linkTarget, dst.path) != 0 {
                 throw FinderPlusError.ioFailure("symlink failed: \(String(cString: strerror(errno)))")
             }
+            if let entry = POSIXFileHelpers.captureManifestEntry(at: dst) {
+                tracker.createdManifest.append(entry)
+            }
             tracker.completedFiles += 1
             tracker.report(currentItemURL: src)
             return
         }
 
         if srcStat.isDirectory {
-            do {
-                try fm.createDirectory(at: dst, withIntermediateDirectories: false)
-            } catch {
-                throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: dst)
+            // Create destination directory with `0o700` first so restrictive source modes (e.g. `0o555`)
+            // never block populating child entries, then restore `srcStat.mode & 0o7777` afterward!
+            if Darwin.mkdir(dst.path, mode_t(0o700)) != 0 {
+                let err = errno
+                switch err {
+                case EEXIST:
+                    throw FinderPlusError.destinationAlreadyExists(dst)
+                case EACCES, EPERM:
+                    throw FinderPlusError.permissionDenied(dst)
+                default:
+                    throw FinderPlusError.ioFailure("mkdir failed for \(dst.lastPathComponent): \(String(cString: strerror(err)))")
+                }
             }
-            _ = Darwin.chmod(dst.path, srcStat.mode & 0o7777)
 
             let children: [URL]
             do {
                 children = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil, options: [])
                     .map(\.standardizedFileURL)
             } catch {
+                // Record the created dir before throwing so mid-batch partial undo can still `rmdir` it.
+                if let entry = POSIXFileHelpers.captureManifestEntry(at: dst) {
+                    tracker.createdManifest.append(entry)
+                }
                 throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: src)
             }
 
-            for child in children {
-                let childStat = POSIXFileHelpers.lstatInfo(at: child)
-                let childIsDir = (childStat?.isDirectory ?? false) && !(childStat?.isSymlink ?? false)
-                let dstChild = dst.appendingPathComponent(child.lastPathComponent, isDirectory: childIsDir).standardizedFileURL
-                try cloneTreeNonColliding(from: child, to: dstChild, tracker: &tracker)
+            do {
+                for child in children {
+                    let childStat = POSIXFileHelpers.lstatInfo(at: child)
+                    let childIsDir = (childStat?.isDirectory ?? false) && !(childStat?.isSymlink ?? false)
+                    let dstChild = dst.appendingPathComponent(child.lastPathComponent, isDirectory: childIsDir).standardizedFileURL
+                    try cloneTreeNonColliding(from: child, to: dstChild, tracker: &tracker)
+                }
+            } catch {
+                if let entry = POSIXFileHelpers.captureManifestEntry(at: dst) {
+                    tracker.createdManifest.append(entry)
+                }
+                throw error
+            }
+
+            _ = Darwin.chmod(dst.path, srcStat.mode & 0o7777)
+            if let entry = POSIXFileHelpers.captureManifestEntry(at: dst) {
+                tracker.createdManifest.append(entry)
             }
             return
         }
 
         try cloneSingleFile(from: src, to: dst, fileSize: srcStat.size, tracker: &tracker)
+        if let entry = POSIXFileHelpers.captureManifestEntry(at: dst) {
+            tracker.createdManifest.append(entry)
+        }
     }
 
     private func cloneSingleFile(
@@ -1003,7 +1127,6 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
     private func moveNonColliding(
         from src: URL,
         to dst: URL,
-        srcStat: POSIXFileHelpers.StatMetadata,
         tracker: inout TransferTracker
     ) throws {
         let subtreeStats = estimateWorkload(for: [src])
@@ -1017,32 +1140,51 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         tracker.report(currentItemURL: src)
     }
 
-    private func replaceDestination(
+    private func replaceDestinationJournaled(
         from src: URL,
-        srcStat: POSIXFileHelpers.StatMetadata,
         at dst: URL,
         isMove: Bool,
         tracker: inout TransferTracker
     ) throws {
         let fm = FileManager.default
-        let backupURL = dst.deletingLastPathComponent().appendingPathComponent(".fp-replace-bak-\(UUID().uuidString)")
+        let stageBackupURL = dst.deletingLastPathComponent()
+            .appendingPathComponent(".fp-replace-bak-\(UUID().uuidString)")
         do {
-            try fm.moveItem(at: dst, to: backupURL)
+            try fm.moveItem(at: dst, to: stageBackupURL)
         } catch {
             throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: dst)
         }
 
         do {
             if isMove {
-                try moveNonColliding(from: src, to: dst, srcStat: srcStat, tracker: &tracker)
+                try moveNonColliding(from: src, to: dst, tracker: &tracker)
             } else {
                 try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
             }
-            try? fm.removeItem(at: backupURL)
         } catch {
             try? fm.removeItem(at: dst)
-            try? fm.moveItem(at: backupURL, to: dst)
+            try? fm.moveItem(at: stageBackupURL, to: dst)
             throw error
+        }
+
+        // Preserve the displaced original inside `UndoBackups/<opID>/...` so `Cmd+Z` restores it cleanly!
+        tracker.nextBackupSlot += 1
+        let persistentBackupDir = tracker.backupDirectory
+        let persistentBackupURL = persistentBackupDir
+            .appendingPathComponent("\(tracker.nextBackupSlot)-\(dst.lastPathComponent)")
+        do {
+            try fm.createDirectory(at: persistentBackupDir, withIntermediateDirectories: true)
+            try fm.moveItem(at: stageBackupURL, to: persistentBackupURL)
+            tracker.replacedBackups.append(ReplacedItemBackupEntry(
+                destinationURL: dst,
+                backupURL: persistentBackupURL
+            ))
+        } catch {
+            // If moving to Application Support fails (e.g. read-only test env), keep the stage backup tracked where it sits.
+            tracker.replacedBackups.append(ReplacedItemBackupEntry(
+                destinationURL: dst,
+                backupURL: stageBackupURL
+            ))
         }
     }
 

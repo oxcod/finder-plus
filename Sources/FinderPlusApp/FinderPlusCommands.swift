@@ -168,12 +168,20 @@ struct FinderPlusCommands: Commands {
             Divider()
 
             Button("Move to Trash") {
-                viewModel.moveToTrash()
+                if Self.isEditingTextInKeyWindow {
+                    NSApp.sendAction(#selector(NSTextView.deleteToBeginningOfLine(_:)), to: nil, from: nil)
+                } else if !viewModel.isModalOrPalettePresented {
+                    viewModel.moveToTrash()
+                }
             }
             .keyboardShortcut(.delete, modifiers: [.command])
 
             Button("Delete Permanently…") {
-                viewModel.requestPermanentDelete()
+                if Self.isEditingTextInKeyWindow {
+                    NSApp.sendAction(#selector(NSTextView.deleteWordBackward(_:)), to: nil, from: nil)
+                } else if !viewModel.isModalOrPalettePresented {
+                    viewModel.requestPermanentDelete()
+                }
             }
             .keyboardShortcut(.delete, modifiers: [.command, .option])
         }

@@ -3,7 +3,7 @@
 # FinderPlus — Release .app Bundle Builder, CoreGraphics Icon Renderer & Installer
 # Usage:
 #   ./scripts/build-app-bundle.sh            # Builds signed build/FinderPlus.app
-#   ./scripts/build-app-bundle.sh --install  # Installs to /Applications & links `fp` CLI
+#   ./scripts/build-app-bundle.sh --install  # Installs to /Applications & installs `fp` CLI
 # ==============================================================================
 set -euo pipefail
 
@@ -20,7 +20,7 @@ for arg in "$@"; do
       echo "Usage: $(basename "$0") [--install]"
       echo "  Builds release FinderPlus binary, renders AppIcon.icns via CoreGraphics,"
       echo "  packages build/FinderPlus.app, signs with ad-hoc codesign, and optionally"
-      echo "  installs to /Applications/FinderPlus.app + symlinks 'fp' CLI."
+      echo "  installs to /Applications/FinderPlus.app + installs 'fp' CLI launcher."
       exit 0
       ;;
     *)
@@ -88,7 +88,6 @@ func renderIcon(pixelSize: Int) -> Data? {
     ctx.setAllowsAntialiasing(true)
     ctx.setShouldAntialias(true)
 
-    // macOS icon canvas inset (~9.4% padding around squircle)
     let pad = size * 0.092
     let cardRect = CGRect(x: pad, y: pad, width: size - pad * 2.0, height: size - pad * 2.0)
     let cornerRadius = cardRect.width * 0.225
@@ -117,7 +116,6 @@ func renderIcon(pixelSize: Int) -> Data? {
         )
     }
 
-    // Top radial indigo ambient glow (#6E78FF at 28% alpha)
     let glowColors = [
         CGColor(srgbRed: 0.431, green: 0.471, blue: 1.0, alpha: 0.30),
         CGColor(srgbRed: 0.431, green: 0.471, blue: 1.0, alpha: 0.0)
@@ -189,7 +187,6 @@ func renderIcon(pixelSize: Int) -> Data? {
         )
     }
 
-    // Left Active Pane Highlight (#6E78FF tint + horizontal file rows)
     let splitGap = max(1.0, size * 0.012)
     let panePad = size * 0.028
     let leftPaneWidth = (bodyRect.width - panePad * 2.0 - splitGap) * 0.54
@@ -224,7 +221,6 @@ func renderIcon(pixelSize: Int) -> Data? {
     ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.045))
     ctx.fillPath()
 
-    // Crisp horizontal size/row bars inside both panes
     let barFactorsLeft: [CGFloat] = [0.76, 0.54, 0.86]
     let rowHeight = max(1.5, leftPaneRect.height * 0.115)
     for (idx, factor) in barFactorsLeft.enumerated() {
@@ -243,7 +239,6 @@ func renderIcon(pixelSize: Int) -> Data? {
         ctx.fillPath()
     }
 
-    // "+" precision emblem inside right pane
     let plusCenter = CGPoint(x: rightPaneRect.midX, y: rightPaneRect.midY)
     let armLength = rightPaneRect.width * 0.42
     let armThickness = max(1.5, size * 0.026)
@@ -256,7 +251,6 @@ func renderIcon(pixelSize: Int) -> Data? {
 
     ctx.restoreGState()
 
-    // Outer folder specular border
     ctx.addPath(bodyPath)
     ctx.setStrokeColor(CGColor(srgbRed: 0.56, green: 0.60, blue: 1.0, alpha: 0.42))
     ctx.setLineWidth(max(1.0, size * 0.011))
@@ -264,7 +258,6 @@ func renderIcon(pixelSize: Int) -> Data? {
 
     ctx.restoreGState()
 
-    // Outer squircle 1pt specular rim
     ctx.addPath(squircle)
     ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.14))
     ctx.setLineWidth(max(1.0, size * 0.010))
@@ -340,6 +333,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>FinderPlus uses AppleEvents to reveal files in Apple Finder and open terminal sessions.</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -395,18 +390,52 @@ if [[ "$INSTALL_APP" -eq 1 ]]; then
   fi
 
   INSTALLED_BIN="${DEST_APP}/Contents/MacOS/${APP_NAME}"
+  SINGLE_QUOTED_BIN="'${INSTALLED_BIN//\'/\'\\\'\'}'"
+
+  is_managed_fp_launcher() {
+    local candidate="$1"
+    if [[ -L "$candidate" ]]; then
+      local link_target
+      link_target="$(readlink "$candidate" 2>/dev/null || true)"
+      case "$link_target" in
+        *FinderPlus.app*|*/FinderPlus)
+          return 0
+          ;;
+        *)
+          return 1
+          ;;
+      esac
+    elif [[ -f "$candidate" ]]; then
+      if head -c 512 "$candidate" 2>/dev/null | grep -q "# FinderPlus CLI Launcher"; then
+        return 0
+      fi
+      return 1
+    fi
+    return 1
+  }
 
   write_fp_launcher() {
     local dest_path="$1"
-    # Always unlink any pre-existing symlink before writing so we never overwrite the target binary!
-    rm -f "$dest_path"
-    cat > "$dest_path" <<EOF
+    if [[ -e "$dest_path" || -L "$dest_path" ]]; then
+      if ! is_managed_fp_launcher "$dest_path"; then
+        echo "    Warning: Skipping ${dest_path} (unrelated third-party binary detected)" >&2
+        return 0
+      fi
+      rm -f "$dest_path"
+    fi
+
+    local tmp_path="${dest_path}.tmp.$$"
+    cat > "$tmp_path" <<EOF
 #!/bin/bash
+# FinderPlus CLI Launcher (managed by com.finderplus.app)
 set -euo pipefail
 
-TARGET_EXEC="${INSTALLED_BIN}"
+TARGET_EXEC=${SINGLE_QUOTED_BIN}
 
 for arg in "\$@"; do
+  if [[ "\$arg" == "--" ]]; then
+    break
+  fi
   case "\$arg" in
     -h|--help|-v|--version|--activate-default|--restore-finder)
       exec "\$TARGET_EXEC" "\$@"
@@ -490,16 +519,16 @@ else
   exec /usr/bin/open -a "\$APP_BUNDLE" "\${RESOLVED_PATHS[@]}"
 fi
 EOF
-    chmod 755 "$dest_path"
+    chmod 755 "$tmp_path"
+    mv -f "$tmp_path" "$dest_path"
+    echo "    Installed CLI launcher: ${dest_path} -> ${DEST_APP}"
   }
 
   mkdir -p "${HOME}/.local/bin"
   write_fp_launcher "${HOME}/.local/bin/fp"
-  echo "    Installed CLI launcher: ${HOME}/.local/bin/fp -> ${DEST_APP}"
 
   if [[ -d "/opt/homebrew/bin" && -w "/opt/homebrew/bin" ]]; then
     write_fp_launcher "/opt/homebrew/bin/fp"
-    echo "    Installed CLI launcher: /opt/homebrew/bin/fp -> ${DEST_APP}"
   fi
 
   echo "==> Installed successfully at ${DEST_APP}"

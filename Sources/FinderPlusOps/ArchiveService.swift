@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 import FinderPlusCore
 
-/// Archive browsing, smart anti-tarbomb extraction, and zero-`.DS_Store` compression service.
+/// Archive browsing, smart anti-tarbomb & zip-slip-hardened extraction, and atomic zero-`.DS_Store` compression service.
 /// Supports `.zip`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.zst`, `.tar.bz2`/`.tbz2`, `.tar`, `.7z`, and `.rar`.
 public struct ArchiveService: ArchiveServiceProtocol, Sendable {
     public enum DetectedKind: String, Sendable, Equatable {
@@ -74,7 +74,7 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
         case .zip:
             let output = try await ProcessRunner.run(
                 executableURL: URL(fileURLWithPath: "/usr/bin/unzip"),
-                arguments: ["-Z", "-l", "-T", target.path]
+                arguments: ["-Z", "-l", "-T", "--", target.path]
             )
             guard output.terminationStatus == 0 else {
                 throw FinderPlusError.archiveOperationFailed(
@@ -92,7 +92,7 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
             if let sevenZipBin = Self.findWorking7zBinary(),
                let out = try? await ProcessRunner.run(
                    executableURL: sevenZipBin,
-                   arguments: ["l", "-slt", "-ba", target.path]
+                   arguments: ["l", "-slt", "-ba", "--", target.path]
                ),
                out.terminationStatus == 0,
                out.terminationReason == .exit {
@@ -101,8 +101,6 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
                     return parsed
                 }
             }
-            // Fallback to macOS BSD libarchive (`/usr/bin/tar -tvf`), which natively supports `.7z` and `.rar`
-            // even when Keka is the Mac App Store build with `com.apple.security.inherit` sandbox trapping.
             return try await listViaBSDTar(target)
         }
     }
@@ -122,7 +120,7 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
         return Self.parseTarListOutput(output.stdoutString)
     }
 
-    // MARK: - Smart Anti-Tarbomb Extraction
+    // MARK: - Smart Anti-Tarbomb & Zip-Slip-Safe Extraction
 
     public func extractArchive(
         at archiveURL: URL,
@@ -144,17 +142,23 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
 
         progressHandler?(0.05)
 
+        // Pre-flight entry path traversal audit (`..` or absolute `/` paths rejected before touching disk!):
+        let listedEntries = try await listContents(of: source)
+        for entry in listedEntries {
+            try Self.validateSafeArchiveEntryPath(entry.path)
+        }
+
         let fm = FileManager.default
-        let stageDir = dstDir.appendingPathComponent(".fp-extract-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let stageDir = try await unpackIntoFreshStage(archiveURL: source, kind: kind, parentDirectory: dstDir)
         defer {
             try? fm.removeItem(at: stageDir)
         }
 
-        try await unpack(archiveURL: source, kind: kind, into: stageDir)
+        // Post-unpack symlink escape audit (blocks two-step symlink traversal outside `stageDir`!):
+        try Self.validateExtractedTreeContainsNoEscapingSymlinks(in: stageDir)
+
         progressHandler?(0.85)
 
-        // Remove macOS AppleDouble/__MACOSX metadata folder if present inside extracted staging directory.
         let macosxDir = stageDir.appendingPathComponent("__MACOSX", isDirectory: true)
         if POSIXFileHelpers.existsNoFollow(at: macosxDir) {
             try? fm.removeItem(at: macosxDir)
@@ -171,7 +175,6 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
 
         let finalURL: URL
         if topEntries.count == 1 {
-            // Single root entry: move directly into `destinationDirectory` without double-nesting!
             let singleItem = topEntries[0]
             let singleStat = POSIXFileHelpers.lstatInfo(at: singleItem)
             let isDir = singleStat?.isDirectory ?? false
@@ -184,7 +187,6 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
             }
             finalURL = disambiguatedTarget
         } else {
-            // >1 root entries (or empty archive): prevent tarbombing by placing contents into `<archiveStem>/`!
             let stem = Self.cleanArchiveStem(for: source)
             let wrapperCandidate = dstDir.appendingPathComponent(stem, isDirectory: true).standardizedFileURL
             let disambiguatedWrapper = POSIXFileHelpers.disambiguatedKeepBothURL(for: wrapperCandidate)
@@ -200,68 +202,142 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
         return finalURL
     }
 
-    private func unpack(archiveURL: URL, kind: DetectedKind, into stageDir: URL) async throws {
+    private func unpackIntoFreshStage(
+        archiveURL: URL,
+        kind: DetectedKind,
+        parentDirectory: URL
+    ) async throws -> URL {
+        let fm = FileManager.default
+        func makeCleanStage() throws -> URL {
+            let dir = parentDirectory.appendingPathComponent(".fp-extract-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+
         switch kind {
         case .zip:
+            let stage1 = try makeCleanStage()
             let dittoOut = try await ProcessRunner.run(
                 executableURL: URL(fileURLWithPath: "/usr/bin/ditto"),
-                arguments: ["-x", "-k", archiveURL.path, stageDir.path]
+                arguments: ["-x", "-k", "--", archiveURL.path, stage1.path]
             )
-            if dittoOut.terminationStatus != 0 {
-                let unzipOut = try await ProcessRunner.run(
-                    executableURL: URL(fileURLWithPath: "/usr/bin/unzip"),
-                    arguments: ["-q", archiveURL.path, "-d", stageDir.path]
-                )
-                guard unzipOut.terminationStatus == 0 else {
-                    throw FinderPlusError.archiveOperationFailed(unzipOut.stderrString)
-                }
+            if dittoOut.terminationStatus == 0 {
+                return stage1
             }
+            try? fm.removeItem(at: stage1)
+
+            // Fresh staging directory for `unzip` fallback so failed `ditto` partial files never pollute output!
+            let stage2 = try makeCleanStage()
+            let unzipOut = try await ProcessRunner.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/unzip"),
+                arguments: ["-q", archiveURL.path, "-d", stage2.path]
+            )
+            guard unzipOut.terminationStatus == 0 else {
+                try? fm.removeItem(at: stage2)
+                throw FinderPlusError.archiveOperationFailed(unzipOut.stderrString)
+            }
+            return stage2
 
         case .tar, .tarGz, .tarXz, .tarZst, .tarBz2:
+            let stage = try makeCleanStage()
             let tarOut = try await ProcessRunner.run(
                 executableURL: URL(fileURLWithPath: "/usr/bin/tar"),
-                arguments: ["-xf", archiveURL.path, "-C", stageDir.path]
+                arguments: ["-xf", archiveURL.path, "-C", stage.path]
             )
             guard tarOut.terminationStatus == 0 else {
+                try? fm.removeItem(at: stage)
                 throw FinderPlusError.archiveOperationFailed(tarOut.stderrString)
             }
+            return stage
 
         case .sevenZip, .rar:
-            if let unarBin = Self.findWorkingUnarBinary(),
-               let unarOut = try? await ProcessRunner.run(
-                   executableURL: unarBin,
-                   arguments: ["-quiet", "-force-overwrite", "-no-directory", "-output-directory", stageDir.path, archiveURL.path]
-               ),
-               unarOut.terminationStatus == 0,
-               unarOut.terminationReason == .exit {
-                return
+            if let unarBin = Self.findWorkingUnarBinary() {
+                let stageUnar = try makeCleanStage()
+                if let unarOut = try? await ProcessRunner.run(
+                    executableURL: unarBin,
+                    arguments: ["-quiet", "-force-overwrite", "-no-directory", "-output-directory", stageUnar.path, "--", archiveURL.path]
+                ), unarOut.terminationStatus == 0, unarOut.terminationReason == .exit {
+                    return stageUnar
+                }
+                try? fm.removeItem(at: stageUnar)
             }
 
-            if let sevenZipBin = Self.findWorking7zBinary(),
-               let szOut = try? await ProcessRunner.run(
-                   executableURL: sevenZipBin,
-                   arguments: ["x", "-y", "-o\(stageDir.path)", archiveURL.path]
-               ),
-               szOut.terminationStatus == 0,
-               szOut.terminationReason == .exit {
-                return
+            if let sevenZipBin = Self.findWorking7zBinary() {
+                let stage7z = try makeCleanStage()
+                if let szOut = try? await ProcessRunner.run(
+                    executableURL: sevenZipBin,
+                    arguments: ["x", "-y", "-o\(stage7z.path)", "--", archiveURL.path]
+                ), szOut.terminationStatus == 0, szOut.terminationReason == .exit {
+                    return stage7z
+                }
+                try? fm.removeItem(at: stage7z)
             }
 
+            let stageTar = try makeCleanStage()
             let tarOut = try await ProcessRunner.run(
                 executableURL: URL(fileURLWithPath: "/usr/bin/tar"),
-                arguments: ["-xf", archiveURL.path, "-C", stageDir.path]
+                arguments: ["-xf", archiveURL.path, "-C", stageTar.path]
             )
             guard tarOut.terminationStatus == 0 else {
+                try? fm.removeItem(at: stageTar)
                 throw FinderPlusError.archiveOperationFailed(
                     tarOut.stderrString.isEmpty
                         ? "Failed to extract \(archiveURL.lastPathComponent)"
                         : tarOut.stderrString
                 )
             }
+            return stageTar
         }
     }
 
-    // MARK: - Create Archive (Zero-.DS_Store)
+    static func validateSafeArchiveEntryPath(_ rawPath: String) throws {
+        if rawPath.hasPrefix("/") || rawPath.hasPrefix("\\") {
+            throw FinderPlusError.archiveOperationFailed("Blocked unsafe absolute archive entry path: \(rawPath)")
+        }
+        let normalized = rawPath.replacingOccurrences(of: "\\", with: "/")
+        for segment in normalized.split(separator: "/", omittingEmptySubsequences: false) {
+            if segment == ".." {
+                throw FinderPlusError.archiveOperationFailed("Blocked unsafe parent-traversal archive entry: \(rawPath)")
+            }
+        }
+    }
+
+    static func validateExtractedTreeContainsNoEscapingSymlinks(in stageDir: URL) throws {
+        let canonicalStage = stageDir.resolvingSymlinksInPath().standardizedFileURL
+        let allowedPrefix = canonicalStage.path.hasSuffix("/") ? canonicalStage.path : canonicalStage.path + "/"
+        let fm = FileManager.default
+
+        guard let enumerator = fm.enumerator(
+            at: stageDir,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return
+        }
+
+        while let itemURL = enumerator.nextObject() as? URL {
+            guard let st = POSIXFileHelpers.lstatInfo(at: itemURL) else { continue }
+            if st.isSymlink {
+                enumerator.skipDescendants()
+                let linkTarget = try fm.destinationOfSymbolicLink(atPath: itemURL.path)
+                let resolvedTargetURL: URL
+                if linkTarget.hasPrefix("/") {
+                    resolvedTargetURL = URL(fileURLWithPath: linkTarget).standardizedFileURL
+                } else {
+                    let parentCanonical = itemURL.deletingLastPathComponent().resolvingSymlinksInPath()
+                    resolvedTargetURL = URL(fileURLWithPath: linkTarget, relativeTo: parentCanonical).standardizedFileURL
+                }
+                let resolvedPath = resolvedTargetURL.path
+                if resolvedPath != canonicalStage.path && !resolvedPath.hasPrefix(allowedPrefix) {
+                    throw FinderPlusError.archiveOperationFailed(
+                        "Blocked unsafe symlink \"\(itemURL.lastPathComponent)\" escaping extraction directory"
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Atomic Create Archive (Zero-.DS_Store, Option-Injection Safe, Multi-Parent Recursive Staging)
 
     public func createArchive(
         from sourceURLs: [URL],
@@ -274,26 +350,41 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
             throw FinderPlusError.archiveOperationFailed("Cannot create archive from empty source selection")
         }
 
+        let dstArchive = destinationArchiveURL.standardizedFileURL
+        let canonicalDst = dstArchive.resolvingSymlinksInPath().standardizedFileURL
+
+        // Reject if `dstArchive` already exists and is a directory!
+        if let existingDstStat = POSIXFileHelpers.lstatInfo(at: dstArchive),
+           existingDstStat.isDirectory && !existingDstStat.isSymlink {
+            throw FinderPlusError.destinationAlreadyExists(dstArchive)
+        }
+
         let standardizedSources = sourceURLs.map(\.standardizedFileURL)
         for src in standardizedSources {
-            guard POSIXFileHelpers.existsNoFollow(at: src) else {
+            guard let srcStat = POSIXFileHelpers.lstatInfo(at: src) else {
                 throw FinderPlusError.itemNotFound(src)
+            }
+            let canonicalSrc = src.resolvingSymlinksInPath().standardizedFileURL
+            if canonicalDst.path == canonicalSrc.path {
+                throw FinderPlusError.archiveOperationFailed(
+                    "Destination archive cannot overwrite source item \"\(src.lastPathComponent)\""
+                )
+            }
+            if srcStat.isDirectory && !srcStat.isSymlink {
+                let srcPrefix = canonicalSrc.path.hasSuffix("/") ? canonicalSrc.path : canonicalSrc.path + "/"
+                if canonicalDst.path.hasPrefix(srcPrefix) {
+                    throw FinderPlusError.archiveOperationFailed(
+                        "Destination archive cannot be placed inside source folder \"\(src.lastPathComponent)\""
+                    )
+                }
             }
         }
 
-        let dstArchive = destinationArchiveURL.standardizedFileURL
-        try FileManager.default.createDirectory(
-            at: dstArchive.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        if POSIXFileHelpers.existsNoFollow(at: dstArchive) {
-            try FileManager.default.removeItem(at: dstArchive)
-        }
+        let dstParent = dstArchive.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dstParent, withIntermediateDirectories: true)
 
         progressHandler?(0.05)
 
-        // Stage sources cleanly if they span multiple parent directories (using APFS CoW clones / symlinks),
-        // or operate directly from their shared parent directory when all items live in the same folder!
         let uniqueParents = Set(standardizedSources.map { $0.deletingLastPathComponent().path })
         let fm = FileManager.default
 
@@ -316,9 +407,16 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
             tempStageRoot = stage
             var names: [String] = []
             for src in standardizedSources {
-                let candidate = stage.appendingPathComponent(src.lastPathComponent)
+                let srcStat = POSIXFileHelpers.lstatInfo(at: src)
+                let isDir = (srcStat?.isDirectory ?? false) && !(srcStat?.isSymlink ?? false)
+                let candidate = stage.appendingPathComponent(src.lastPathComponent, isDirectory: isDir)
                 let target = POSIXFileHelpers.disambiguatedKeepBothURL(for: candidate)
-                if Darwin.copyfile(src.path, target.path, nil, copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE)) != 0 {
+                // Pass `COPYFILE_RECURSIVE` for directories so multi-parent folder archives include all nested children!
+                let cloneFlags = isDir
+                    ? copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_RECURSIVE)
+                    : copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_NOFOLLOW)
+                if Darwin.copyfile(src.path, target.path, nil, cloneFlags) != 0 {
+                    try? fm.removeItem(at: target)
                     try fm.copyItem(at: src, to: target)
                 }
                 names.append(target.lastPathComponent)
@@ -327,97 +425,122 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
             relativeNames = names
         }
 
+        // Prefix every relative name with `./` so filenames starting with `-` or `@` are NEVER parsed as CLI options!
+        let safeDotSlashNames = relativeNames.map { "./\($0)" }
         let extraEnv = stripDSStore ? ["COPYFILE_DISABLE": "1"] : [:]
 
-        // Check if caller passed a raw `.tar` destination filename explicitly.
         let isPlainTarDestination = dstArchive.pathExtension.lowercased() == "tar"
             && DetectedKind.detect(from: dstArchive) == .tar
+
+        // Build into a unique sibling temp archive file FIRST (preserving any pre-existing `dstArchive` until success!).
+        let suffix = isPlainTarDestination ? "tar" : format.fileExtension
+        let tempArchiveURL = dstParent
+            .appendingPathComponent(".fp-archive-\(UUID().uuidString).\(suffix)")
+            .standardizedFileURL
+        defer {
+            if POSIXFileHelpers.existsNoFollow(at: tempArchiveURL) {
+                _ = Darwin.unlink(tempArchiveURL.path)
+            }
+        }
 
         if isPlainTarDestination {
             try await createWithBSDTar(
                 compressionFlags: [],
-                destination: dstArchive,
+                destination: tempArchiveURL,
                 workingParent: workingParent,
-                names: relativeNames,
+                dotSlashNames: safeDotSlashNames,
                 stripDSStore: stripDSStore,
                 extraEnv: extraEnv
             )
-            progressHandler?(1.0)
-            return dstArchive
-        }
-
-        switch format {
-        case .zip:
-            var args = ["-r", "-y", "-q", dstArchive.path] + relativeNames
-            if stripDSStore {
-                args += ["-x", ".DS_Store", "*.DS_Store", "*/.DS_Store", "__MACOSX/*", "*/._*", "._*"]
-            }
-            let out = try await ProcessRunner.run(
-                executableURL: URL(fileURLWithPath: "/usr/bin/zip"),
-                arguments: args,
-                currentDirectoryURL: workingParent,
-                extraEnvironment: extraEnv
-            )
-            guard out.terminationStatus == 0 else {
-                throw FinderPlusError.archiveOperationFailed(out.stderrString)
-            }
-
-        case .tarGz:
-            try await createWithBSDTar(
-                compressionFlags: ["-z"],
-                destination: dstArchive,
-                workingParent: workingParent,
-                names: relativeNames,
-                stripDSStore: stripDSStore,
-                extraEnv: extraEnv
-            )
-
-        case .tarXz:
-            try await createWithBSDTar(
-                compressionFlags: ["-J"],
-                destination: dstArchive,
-                workingParent: workingParent,
-                names: relativeNames,
-                stripDSStore: stripDSStore,
-                extraEnv: extraEnv
-            )
-
-        case .tarZst:
-            try await createWithBSDTar(
-                compressionFlags: ["--zstd"],
-                destination: dstArchive,
-                workingParent: workingParent,
-                names: relativeNames,
-                stripDSStore: stripDSStore,
-                extraEnv: extraEnv
-            )
-
-        case .sevenZip:
-            var succeededWith7z = false
-            if let sevenZipBin = Self.findWorking7zBinary() {
-                var args = ["a", "-y", dstArchive.path] + relativeNames
+        } else {
+            switch format {
+            case .zip:
+                var args = ["-r", "-y", "-q", tempArchiveURL.path] + safeDotSlashNames
                 if stripDSStore {
-                    args += ["-xr!.DS_Store", "-xr!__MACOSX"]
+                    args += ["-x", ".DS_Store", "*.DS_Store", "*/.DS_Store", "__MACOSX/*", "*/._*", "._*"]
                 }
-                if let out = try? await ProcessRunner.run(
-                    executableURL: sevenZipBin,
+                let out = try await ProcessRunner.run(
+                    executableURL: URL(fileURLWithPath: "/usr/bin/zip"),
                     arguments: args,
                     currentDirectoryURL: workingParent,
                     extraEnvironment: extraEnv
-                ), out.terminationStatus == 0, out.terminationReason == .exit {
-                    succeededWith7z = true
+                )
+                guard out.terminationStatus == 0 else {
+                    throw FinderPlusError.archiveOperationFailed(out.stderrString)
                 }
-            }
-            if !succeededWith7z {
+
+            case .tarGz:
                 try await createWithBSDTar(
-                    compressionFlags: ["--format=7zip"],
-                    destination: dstArchive,
+                    compressionFlags: ["-z"],
+                    destination: tempArchiveURL,
                     workingParent: workingParent,
-                    names: relativeNames,
+                    dotSlashNames: safeDotSlashNames,
                     stripDSStore: stripDSStore,
                     extraEnv: extraEnv
                 )
+
+            case .tarXz:
+                try await createWithBSDTar(
+                    compressionFlags: ["-J"],
+                    destination: tempArchiveURL,
+                    workingParent: workingParent,
+                    dotSlashNames: safeDotSlashNames,
+                    stripDSStore: stripDSStore,
+                    extraEnv: extraEnv
+                )
+
+            case .tarZst:
+                try await createWithBSDTar(
+                    compressionFlags: ["--zstd"],
+                    destination: tempArchiveURL,
+                    workingParent: workingParent,
+                    dotSlashNames: safeDotSlashNames,
+                    stripDSStore: stripDSStore,
+                    extraEnv: extraEnv
+                )
+
+            case .sevenZip:
+                var succeededWith7z = false
+                if let sevenZipBin = Self.findWorking7zBinary() {
+                    var args = ["a", "-y"]
+                    if stripDSStore {
+                        args += ["-xr!.DS_Store", "-xr!__MACOSX"]
+                    }
+                    args += ["--", tempArchiveURL.path] + safeDotSlashNames
+                    if let out = try? await ProcessRunner.run(
+                        executableURL: sevenZipBin,
+                        arguments: args,
+                        currentDirectoryURL: workingParent,
+                        extraEnvironment: extraEnv
+                    ), out.terminationStatus == 0, out.terminationReason == .exit {
+                        succeededWith7z = true
+                    } else {
+                        _ = Darwin.unlink(tempArchiveURL.path)
+                    }
+                }
+                if !succeededWith7z {
+                    try await createWithBSDTar(
+                        compressionFlags: ["--format=7zip"],
+                        destination: tempArchiveURL,
+                        workingParent: workingParent,
+                        dotSlashNames: safeDotSlashNames,
+                        stripDSStore: stripDSStore,
+                        extraEnv: extraEnv
+                    )
+                }
             }
+        }
+
+        guard POSIXFileHelpers.existsNoFollow(at: tempArchiveURL) else {
+            throw FinderPlusError.archiveOperationFailed("Archiver produced no output file")
+        }
+
+        // Atomically replace/publish `dstArchive` ONLY after archive creation succeeded cleanly!
+        if Darwin.rename(tempArchiveURL.path, dstArchive.path) != 0 {
+            let err = errno
+            throw FinderPlusError.archiveOperationFailed(
+                "Failed to finalize archive at \(dstArchive.lastPathComponent): \(String(cString: strerror(err)))"
+            )
         }
 
         progressHandler?(1.0)
@@ -428,15 +551,22 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
         compressionFlags: [String],
         destination: URL,
         workingParent: URL,
-        names: [String],
+        dotSlashNames: [String],
         stripDSStore: Bool,
         extraEnv: [String: String]
     ) async throws {
         var args = compressionFlags
         if stripDSStore {
-            args += ["--exclude=.DS_Store", "--exclude=*/.DS_Store", "--exclude=__MACOSX", "--exclude=._*"]
+            args += [
+                "--exclude=.DS_Store",
+                "--exclude=./.DS_Store",
+                "--exclude=*/.DS_Store",
+                "--exclude=__MACOSX",
+                "--exclude=._*",
+                "--exclude=*/._*"
+            ]
         }
-        args += ["-cf", destination.path, "-C", workingParent.path] + names
+        args += ["-cf", destination.path, "-C", workingParent.path, "--"] + dotSlashNames
 
         let out = try await ProcessRunner.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/tar"),
@@ -468,26 +598,22 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
                 continue
             }
 
-            // Format A (`unzip -Z -l -T`):
-            // drwxr-xr-x  3.0 unx        0 bx        0 stor 20261229.155703 My Folder/
-            // Format B (`unzip -Z -l`):
-            // -rw-r--r--  3.0 unx        6 tx        6 stor 26-Dec-29 15:53 a.txt
             let scanner = LightweightTokenScanner(line)
             guard let perms = scanner.nextToken(),
-                  let _ = scanner.nextToken(), // version
-                  let _ = scanner.nextToken(), // os
+                  let _ = scanner.nextToken(),
+                  let _ = scanner.nextToken(),
                   let uncompStr = scanner.nextToken(),
                   let uncompSize = Int64(uncompStr),
-                  let _ = scanner.nextToken(), // attr (tx/bx)
+                  let _ = scanner.nextToken(),
                   let compStr = scanner.nextToken(),
-                  let _ = scanner.nextToken(), // method (stor/defN)
+                  let _ = scanner.nextToken(),
                   let dateOrTimestamp = scanner.nextToken() else {
                 continue
             }
 
             let compSize = Int64(compStr)
             let modDate: Date?
-            let entryPath: String
+            var entryPath: String
 
             if dateOrTimestamp.contains(".") && dateOrTimestamp.count >= 15 {
                 modDate = isoFormatter.date(from: dateOrTimestamp)
@@ -498,7 +624,11 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
                 entryPath = scanner.remainingAfterSingleSpace()
             }
 
+            if entryPath.hasPrefix("./") {
+                entryPath = String(entryPath.dropFirst(2))
+            }
             guard !entryPath.isEmpty,
+                  entryPath != ".",
                   !entryPath.hasPrefix("__MACOSX/") else {
                 continue
             }
@@ -525,19 +655,16 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
                 continue
             }
 
-            // BSD tar `-tvf`:
-            // drwxr-xr-x  0 pkq    wheel       0 Dec 29 15:57 My Folder/
-            // -rw-r--r--  0 pkq    wheel      11 Dec 29  2024 My Folder/file with spaces.txt
             let scanner = LightweightTokenScanner(line)
             guard let perms = scanner.nextToken(),
-                  let _ = scanner.nextToken(), // links
-                  let _ = scanner.nextToken(), // owner
-                  let _ = scanner.nextToken(), // group
+                  let _ = scanner.nextToken(),
+                  let _ = scanner.nextToken(),
+                  let _ = scanner.nextToken(),
                   let sizeStr = scanner.nextToken(),
                   let size = Int64(sizeStr),
-                  let _ = scanner.nextToken(), // month
-                  let _ = scanner.nextToken(), // day
-                  let _ = scanner.nextToken()  // time or year
+                  let _ = scanner.nextToken(),
+                  let _ = scanner.nextToken(),
+                  let _ = scanner.nextToken()
             else {
                 continue
             }
@@ -575,12 +702,14 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
 
         func flushCurrent() {
             defer { currentFields.removeAll(keepingCapacity: true) }
-            guard let path = currentFields["Path"], !path.isEmpty else { return }
-            // Skip archive header block if `Type = 7z` / `Physical Size = ...` is present.
+            guard var path = currentFields["Path"], !path.isEmpty else { return }
             if currentFields["Type"] != nil && currentFields["Folder"] == nil && currentFields["Attributes"] == nil {
                 return
             }
-            guard !path.hasPrefix("__MACOSX/") else { return }
+            if path.hasPrefix("./") {
+                path = String(path.dropFirst(2))
+            }
+            guard !path.isEmpty, path != ".", !path.hasPrefix("__MACOSX/") else { return }
 
             let size = currentFields["Size"].flatMap(Int64.init) ?? 0
             let packed = currentFields["Packed Size"].flatMap(Int64.init)
@@ -619,12 +748,19 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
         let name = archiveURL.lastPathComponent
         let lower = name.lowercased()
         let compoundSuffixes = [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2"]
+        var candidate: String?
         for suffix in compoundSuffixes where lower.hasSuffix(suffix) {
-            let stem = String(name.dropLast(suffix.count))
-            return stem.isEmpty ? "Extracted Archive" : stem
+            candidate = String(name.dropLast(suffix.count))
+            break
         }
-        let stem = archiveURL.deletingPathExtension().lastPathComponent
-        return stem.isEmpty ? "Extracted Archive" : stem
+        if candidate == nil, let dotIndex = name.lastIndex(of: ".") {
+            candidate = String(name[..<dotIndex])
+        }
+        let rawStem = (candidate ?? name).trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawStem.isEmpty || rawStem == "." || rawStem == ".." || rawStem.contains("/") || rawStem.contains("\0") {
+            return "Archive"
+        }
+        return rawStem
     }
 
     // MARK: - External Binary Discovery (Homebrew `7zz` / Non-Sandboxed Keka Helpers)
@@ -639,8 +775,6 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
         ]
         for path in candidates where fm.isExecutableFile(atPath: path) {
             if path.contains("/Keka.app/") && hasInheritedAppSandboxEntitlement(atPath: path) {
-                // Mac App Store Keka helper binaries carry `com.apple.security.inherit = true`,
-                // which triggers `SIGTRAP` (exit 133) if spawned from an unsandboxed parent process.
                 continue
             }
             return URL(fileURLWithPath: path)
@@ -665,8 +799,6 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
     }
 
     private static func hasInheritedAppSandboxEntitlement(atPath binaryPath: String) -> Bool {
-        // Fast binary substring scan for embedded `com.apple.security.inherit` entitlement XML key
-        // (<0.2ms, zero subprocess spawn!).
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: binaryPath), options: .mappedIfSafe) else {
             return false
         }

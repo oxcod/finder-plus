@@ -372,9 +372,15 @@ final class InlineRenameEditorView: NSTextField, NSTextFieldDelegate {
         didFinishSession = true
         removeMonitor()
         isHidden = true
-        let proposed = stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Preserve legal POSIX/macOS leading and trailing spaces; only strip carriage-return / newline characters.
+        let proposed = stringValue.components(separatedBy: .newlines).joined()
         targetItem = nil
-        if proposed.isEmpty || proposed == item.name {
+        let isInvalidPOSIXEntry = proposed.isEmpty
+            || proposed == "."
+            || proposed == ".."
+            || proposed.contains("/")
+            || proposed.contains("\0")
+        if isInvalidPOSIXEntry || proposed == item.name {
             onCancel?()
         } else {
             onCommit?(item.url, proposed)
@@ -457,29 +463,80 @@ final class InlineRenameEditorView: NSTextField, NSTextFieldDelegate {
 
 @MainActor
 enum BrowserDragDropHelper {
+    private struct DragPasteboardSession {
+        let pasteboardName: NSPasteboard.Name
+        let changeCount: Int
+        let urls: [URL]
+        let sourceVolumeIDs: [NSObject?]
+        var targetVolumeCache: [URL: NSObject?]
+    }
+
+    private static var cachedSession: DragPasteboardSession?
+
     static func pasteboardWriter(for url: URL) -> any NSPasteboardWriting {
         url.standardizedFileURL as NSURL
     }
 
     static func extractFileURLs(from draggingInfo: NSDraggingInfo) -> [URL] {
+        session(for: draggingInfo).urls
+    }
+
+    private static func session(for draggingInfo: NSDraggingInfo) -> DragPasteboardSession {
         let pb = draggingInfo.draggingPasteboard
+        if let existing = cachedSession,
+           existing.pasteboardName == pb.name,
+           existing.changeCount == pb.changeCount {
+            return existing
+        }
+
         let classes: [AnyClass] = [NSURL.self]
         let options: [NSPasteboard.ReadingOptionKey: Any] = [
             .urlReadingFileURLsOnly: true
         ]
-        guard let nsURLs = pb.readObjects(forClasses: classes, options: options) as? [URL] else {
-            return []
-        }
-        return nsURLs.map(\.standardizedFileURL)
+        let urls = ((pb.readObjects(forClasses: classes, options: options) as? [URL]) ?? [])
+            .map(\.standardizedFileURL)
+        let sourceVols = urls.map(readVolumeIdentifier)
+        let fresh = DragPasteboardSession(
+            pasteboardName: pb.name,
+            changeCount: pb.changeCount,
+            urls: urls,
+            sourceVolumeIDs: sourceVols,
+            targetVolumeCache: [:]
+        )
+        cachedSession = fresh
+        return fresh
     }
 
-    /// Determines `.copy` vs `.move` operation and validates against circular / redundant same-folder moves.
+    private static func targetVolumeIdentifier(for targetStd: URL, in session: inout DragPasteboardSession) -> NSObject? {
+        if let cached = session.targetVolumeCache[targetStd] {
+            return cached
+        }
+        let resolved = readVolumeIdentifier(for: targetStd)
+        session.targetVolumeCache[targetStd] = resolved
+        cachedSession = session
+        return resolved
+    }
+
+    private static func readVolumeIdentifier(for url: URL) -> NSObject? {
+        let raw = try? url.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier
+        return raw as? NSObject
+    }
+
+    /// Determines `.copy` vs `.move` operation (intersected with `draggingSourceOperationMask`),
+    /// inspects volume IDs across *all* dragged URLs without repeated disk I/O during `draggingUpdated`,
+    /// defaults mixed-volume or unknown-volume drops to `.copy`, and prevents circular / redundant same-folder moves.
     static func validateDrop(
         draggingInfo: NSDraggingInfo,
         targetDirectory: URL
     ) -> (urls: [URL], operation: NSDragOperation, copyInsteadOfMove: Bool)? {
-        let urls = extractFileURLs(from: draggingInfo)
+        var dragSession = session(for: draggingInfo)
+        let urls = dragSession.urls
         guard !urls.isEmpty else { return nil }
+
+        let sourceMask = draggingInfo.draggingSourceOperationMask
+        let allowsCopy = sourceMask.contains(.copy)
+        let allowsMove = sourceMask.contains(.move)
+        guard allowsCopy || allowsMove else { return nil }
 
         let targetStd = targetDirectory.standardizedFileURL
         let targetPath = targetStd.path
@@ -492,21 +549,40 @@ enum BrowserDragDropHelper {
             }
         }
 
+        let targetVol = targetVolumeIdentifier(for: targetStd, in: &dragSession)
+        let allOnSameKnownVolume: Bool = {
+            guard let targetVol else { return false }
+            return dragSession.sourceVolumeIDs.allSatisfy { srcVol in
+                guard let srcVol else { return false }
+                return srcVol.isEqual(targetVol)
+            }
+        }()
+
         let modifiers = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let optionHeld = modifiers.contains(.option)
         let commandHeld = modifiers.contains(.command)
 
-        let copyInsteadOfMove: Bool
+        let prefersCopy: Bool
         if optionHeld {
-            copyInsteadOfMove = true
+            prefersCopy = true
         } else if commandHeld {
-            copyInsteadOfMove = false
+            prefersCopy = false
         } else {
-            // Default macOS/Windows rule: Move on same volume, Copy across volumes.
-            copyInsteadOfMove = !areOnSameVolume(urls[0], targetStd)
+            // Default macOS/Windows rule: Move only when EVERY dragged item is on the same known volume as target;
+            // mixed-volume or unknown-volume drops safely default to Copy.
+            prefersCopy = !allOnSameKnownVolume
         }
 
-        // Prevent accidental no-op move when dragging items and dropping back onto their own parent folder.
+        // Intersect desired operation strictly with `draggingSourceOperationMask` (never moving a copy-only drag!).
+        let copyInsteadOfMove: Bool
+        if prefersCopy {
+            copyInsteadOfMove = allowsCopy ? true : false
+        } else {
+            copyInsteadOfMove = allowsMove ? false : true
+        }
+
+        // Prevent accidental no-op move when dragging items and dropping back onto their own parent folder
+        // (while allowing Option-drag Copy inside the same folder).
         if !copyInsteadOfMove {
             let allAlreadyInTarget = urls.allSatisfy {
                 $0.deletingLastPathComponent().standardizedFileURL == targetStd
@@ -518,15 +594,6 @@ enum BrowserDragDropHelper {
 
         let op: NSDragOperation = copyInsteadOfMove ? .copy : .move
         return (urls, op, copyInsteadOfMove)
-    }
-
-    private static func areOnSameVolume(_ a: URL, _ b: URL) -> Bool {
-        let volA = try? a.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier
-        let volB = try? b.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier
-        if let idA = volA as? NSObject, let idB = volB as? NSObject {
-            return idA.isEqual(idB)
-        }
-        return true
     }
 }
 
@@ -1101,20 +1168,26 @@ enum BrowserContextMenuBuilder {
             tagsSub.autoenablesItems = false
             let colorOrder: [FinderTagColor] = [.red, .orange, .yellow, .green, .blue, .purple, .gray]
             for color in colorOrder {
-                let hasColorAll = targetItems.allSatisfy { item in
+                let shouldRemove = targetItems.allSatisfy { item in
+                    item.finderTags.contains { $0.color == color }
+                }
+                let hasColorSome = targetItems.contains { item in
                     item.finderTags.contains { $0.color == color }
                 }
                 let tagItem = NSMenuItem(title: color.displayName, action: nil, keyEquivalent: "")
-                tagItem.state = hasColorAll ? .on : .off
+                tagItem.state = shouldRemove ? .on : (hasColorSome ? .mixed : .off)
                 tagItem.image = makeTagSwatchImage(color: color)
                 targetBag.bind(tagItem) {
-                    var baseTags = targetItems.first?.finderTags ?? []
-                    if hasColorAll {
-                        baseTags.removeAll { $0.color == color }
-                    } else if !baseTags.contains(where: { $0.color == color }) {
-                        baseTags.append(FinderTag(name: color.displayName, color: color))
+                    // Preserve each selected item's own existing/custom tags instead of overwriting with `targetItems.first`!
+                    for item in targetItems {
+                        var perItemTags = item.finderTags
+                        if shouldRemove {
+                            perItemTags.removeAll { $0.color == color }
+                        } else if !perItemTags.contains(where: { $0.color == color }) {
+                            perItemTags.append(FinderTag(name: color.displayName, color: color))
+                        }
+                        callbacks.onRequestSetTags([item.url], perItemTags)
                     }
-                    callbacks.onRequestSetTags(targetURLs, baseTags)
                 }
                 tagsSub.addItem(tagItem)
             }

@@ -81,7 +81,7 @@ final class MillerColumnCellView: NSTableCellView {
     private let renameEditor = InlineRenameEditorView(frame: .zero)
 
     private var thumbnailToken: ThumbnailRequestToken?
-    private var boundItemURL: URL?
+    private var boundSignature: ThumbnailBindingSignature?
     private var currentIconSize: CGFloat = 16.0
     private var barProportion: Double = 0.0
     private var barColor: NSColor = .clear
@@ -132,7 +132,7 @@ final class MillerColumnCellView: NSTableCellView {
         super.prepareForReuse()
         ThumbnailCacheManager.shared.cancelRequest(thumbnailToken)
         thumbnailToken = nil
-        boundItemURL = nil
+        boundSignature = nil
         barProportion = 0.0
         if !renameEditor.isHidden {
             renameEditor.cancelEditing(notify: false)
@@ -237,8 +237,9 @@ final class MillerColumnCellView: NSTableCellView {
         onRenameCommit: @escaping (URL, String) -> Void,
         onRenameCancel: @escaping () -> Void
     ) {
-        let iconChanged = (boundItemURL != item.url) || (currentIconSize != density.iconSize)
-        boundItemURL = item.url
+        let nextSignature = ThumbnailBindingSignature(item: item, pointSize: density.iconSize)
+        let iconChanged = (boundSignature != nextSignature)
+        boundSignature = nextSignature
         currentIconSize = density.iconSize
 
         let font = ThemeTokens.primaryFont(density: density, medium: false)
@@ -288,13 +289,12 @@ final class MillerColumnCellView: NSTableCellView {
                 iconView.image = cached
             } else {
                 iconView.image = ThumbnailCacheManager.shared.genericIcon(for: item)
-                let expectedURL = item.url
                 thumbnailToken = ThumbnailCacheManager.shared.requestThumbnail(
                     for: item,
                     pointSize: density.iconSize,
                     scale: scale
                 ) { [weak self] upgraded in
-                    guard let self, self.boundItemURL == expectedURL else { return }
+                    guard let self, self.boundSignature == nextSignature else { return }
                     self.thumbnailToken = nil
                     self.iconView.image = upgraded
                 }
@@ -338,6 +338,7 @@ final class MillerLeafPreviewView: NSView {
 
     private var thumbnailToken: ThumbnailRequestToken?
     private var boundURL: URL?
+    private var boundSignature: ThumbnailBindingSignature?
     var onOpen: ((URL) -> Void)?
     var onQuickLook: (() -> Void)?
 
@@ -433,7 +434,9 @@ final class MillerLeafPreviewView: NSView {
         let bg = (isPaneActive ? theme.surfacePaneActive : theme.surfacePaneInactive).nsColor
         layer?.backgroundColor = bg.cgColor
 
-        let urlChanged = (boundURL != item.url)
+        let nextSignature = ThumbnailBindingSignature(item: item, pointSize: 108.0)
+        let signatureChanged = (boundSignature != nextSignature)
+        boundSignature = nextSignature
         boundURL = item.url
 
         nameLabel.stringValue = item.name
@@ -445,7 +448,7 @@ final class MillerLeafPreviewView: NSView {
         gitPill.configure(status: item.gitStatus, theme: theme, enabled: showGitBadges)
         tagDots.tags = item.finderTags
 
-        if urlChanged {
+        if signatureChanged {
             ThumbnailCacheManager.shared.cancelRequest(thumbnailToken)
             thumbnailToken = nil
             let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
@@ -453,13 +456,12 @@ final class MillerLeafPreviewView: NSView {
                 iconView.image = cached
             } else {
                 iconView.image = ThumbnailCacheManager.shared.genericIcon(for: item)
-                let expected = item.url
                 thumbnailToken = ThumbnailCacheManager.shared.requestThumbnail(
                     for: item,
                     pointSize: 108.0,
                     scale: scale
                 ) { [weak self] upgraded in
-                    guard let self, self.boundURL == expected else { return }
+                    guard let self, self.boundSignature == nextSignature else { return }
                     self.thumbnailToken = nil
                     self.iconView.image = upgraded
                 }

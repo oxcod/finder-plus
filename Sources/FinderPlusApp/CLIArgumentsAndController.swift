@@ -30,92 +30,91 @@ enum FinderPlusCLI {
       fp --help, -h                Show this help message
     """
 
+    /// Parses CLI arguments sequentially in a single pass, strictly honoring `--` POSIX option termination
+    /// (so `fp -- --restore-finder` treats `--restore-finder` as a path rather than an option!).
     static func evaluateProcessArguments(_ rawArgs: [String] = CommandLine.arguments) -> CLILaunchAction {
         let executableName = rawArgs.first.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "FinderPlus"
         let args = Array(rawArgs.dropFirst())
-
-        if args.contains("--help") || args.contains("-h") {
-            print(helpText)
-            return .exitImmediately(0)
-        }
-
-        if args.contains("--version") || args.contains("-v") {
-            print(versionString)
-            return .exitImmediately(0)
-        }
-
-        if args.contains("--restore-finder") {
-            let code = runHeadlessSystemAction(restoreFinder: true)
-            return .exitImmediately(code)
-        }
-
-        if args.contains("--activate-default") {
-            let code = runHeadlessSystemAction(restoreFinder: false)
-            return .exitImmediately(code)
-        }
-
         let pwdPath = FileManager.default.currentDirectoryPath
         let pwdURL = URL(fileURLWithPath: pwdPath, isDirectory: true).standardizedFileURL
 
-        // Extract optional `--window-size <WxH>` or `--window-size=<WxH>`
+        var optionsTerminated = false
+        var dualModeRequested = false
         var parsedWindowSize: CGSize?
-        var filteredArgs: [String] = []
-        var i = 0
-        while i < args.count {
-            let tok = args[i]
-            if tok == "--window-size" {
-                if i + 1 < args.count {
-                    parsedWindowSize = parseWindowSize(args[i + 1])
-                    i += 2
+        var userPaths: [URL] = []
+
+        var idx = 0
+        while idx < args.count {
+            let token = args[idx]
+
+            if !optionsTerminated {
+                if token == "--" {
+                    optionsTerminated = true
+                    idx += 1
                     continue
                 }
-                i += 1
-                continue
-            } else if tok.hasPrefix("--window-size=") {
-                let spec = String(tok.dropFirst("--window-size=".count))
-                parsedWindowSize = parseWindowSize(spec)
-                i += 1
-                continue
-            }
-            filteredArgs.append(tok)
-            i += 1
-        }
-
-        // Check `-d <dirA> <dirB>` / `--dual <dirA> <dirB>`
-        if let dualIdx = filteredArgs.firstIndex(where: { $0 == "-d" || $0 == "--dual" }) {
-            let remaining = Array(filteredArgs.dropFirst(dualIdx + 1)).filter { !isSystemLaunchFlag($0) }
-            if remaining.count >= 2,
-               let urlA = PathUtilities.resolveAddressInput(remaining[0], relativeTo: pwdURL),
-               let urlB = PathUtilities.resolveAddressInput(remaining[1], relativeTo: pwdURL) {
-                return .launchGUI(
-                    initialURLs: [urlA, urlB],
-                    initialLayout: .dualHorizontal,
-                    windowSize: parsedWindowSize
-                )
-            }
-        }
-
-        // Parse positional `[paths...]` ignoring macOS LaunchServices / AppKit system flags
-        var userPaths: [URL] = []
-        var idx = 0
-        while idx < filteredArgs.count {
-            let token = filteredArgs[idx]
-            if token.hasPrefix("-NS") || token.hasPrefix("-Apple") {
-                if idx + 1 < filteredArgs.count && !filteredArgs[idx + 1].hasPrefix("-") {
-                    idx += 2
-                } else {
-                    idx += 1
+                if token == "--help" || token == "-h" {
+                    print(helpText)
+                    return .exitImmediately(0)
                 }
-                continue
+                if token == "--version" || token == "-v" {
+                    print(versionString)
+                    return .exitImmediately(0)
+                }
+                if token == "--restore-finder" {
+                    let code = runHeadlessSystemAction(restoreFinder: true)
+                    return .exitImmediately(code)
+                }
+                if token == "--activate-default" {
+                    let code = runHeadlessSystemAction(restoreFinder: false)
+                    return .exitImmediately(code)
+                }
+                if token == "-d" || token == "--dual" {
+                    dualModeRequested = true
+                    idx += 1
+                    continue
+                }
+                if token == "--window-size" {
+                    if idx + 1 < args.count {
+                        parsedWindowSize = parseWindowSize(args[idx + 1])
+                        idx += 2
+                    } else {
+                        idx += 1
+                    }
+                    continue
+                }
+                if token.hasPrefix("--window-size=") {
+                    let spec = String(token.dropFirst("--window-size=".count))
+                    parsedWindowSize = parseWindowSize(spec)
+                    idx += 1
+                    continue
+                }
+                if token.hasPrefix("-psn_") {
+                    idx += 1
+                    continue
+                }
+                if token.hasPrefix("-NS") || token.hasPrefix("-Apple") {
+                    if idx + 1 < args.count && !args[idx + 1].hasPrefix("-") {
+                        idx += 2
+                    } else {
+                        idx += 1
+                    }
+                    continue
+                }
             }
-            if isSystemLaunchFlag(token) {
-                idx += 1
-                continue
-            }
+
             if let resolved = PathUtilities.resolveAddressInput(token, relativeTo: pwdURL) {
                 userPaths.append(resolved)
             }
             idx += 1
+        }
+
+        if dualModeRequested && userPaths.count >= 2 {
+            return .launchGUI(
+                initialURLs: Array(userPaths.prefix(2)),
+                initialLayout: .dualHorizontal,
+                windowSize: parsedWindowSize
+            )
         }
 
         if !userPaths.isEmpty {
@@ -129,7 +128,6 @@ enum FinderPlusCLI {
             )
         }
 
-        // When invoked via `fp` with no paths in a shell directory, open `$PWD`
         if executableName == "fp" && pwdPath != "/" {
             return .launchGUI(initialURLs: [pwdURL], initialLayout: nil, windowSize: parsedWindowSize)
         }
@@ -149,16 +147,36 @@ enum FinderPlusCLI {
         return CGSize(width: max(900, w), height: max(600, h))
     }
 
-    private static func isSystemLaunchFlag(_ arg: String) -> Bool {
-        arg.hasPrefix("-psn_") || arg == "-d" || arg == "--dual"
-    }
-
+    /// Runs headless system integration (`--activate-default` / `--restore-finder`) while pumping
+    /// `RunLoop.main` so main-queue / `@MainActor` LaunchServices callbacks never deadlock.
     private static func runHeadlessSystemAction(restoreFinder: Bool) -> Int32 {
-        final class ExitCodeBox: @unchecked Sendable {
-            var code: Int32 = 0
+        final class CompletionState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _finished = false
+            private var _code: Int32 = 0
+
+            var isFinished: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return _finished
+            }
+
+            var code: Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                return _code
+            }
+
+            func complete(code: Int32) {
+                lock.lock()
+                _code = code
+                _finished = true
+                lock.unlock()
+                CFRunLoopWakeUp(CFRunLoopGetMain())
+            }
         }
-        let box = ExitCodeBox()
-        let semaphore = DispatchSemaphore(value: 0)
+
+        let state = CompletionState()
         let ops = FinderPlusOpsFactory.makeServices()
 
         Task.detached {
@@ -170,16 +188,17 @@ enum FinderPlusCLI {
                     let status = try await ops.systemIntegration.activateAsDefaultFileManager()
                     print("Activated FinderPlus as default file manager (NSFileViewer: \(status.currentNSFileViewer ?? "com.finderplus.app")).")
                 }
-                box.code = 0
+                state.complete(code: 0)
             } catch {
                 fputs("FinderPlus error: \(error.localizedDescription)\n", stderr)
-                box.code = 1
+                state.complete(code: 1)
             }
-            semaphore.signal()
         }
 
-        semaphore.wait()
-        return box.code
+        while !state.isFinished {
+            _ = RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        return state.code
     }
 }
 
@@ -231,6 +250,7 @@ final class FinderPlusAppController {
             defer: false
         )
         window.title = "FinderPlus"
+        window.toolbar = nil
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
@@ -238,16 +258,15 @@ final class FinderPlusAppController {
         window.minSize = NSSize(width: 900, height: 600)
         window.collectionBehavior = [.fullScreenPrimary, .managed]
 
-        window.toolbar = NSToolbar(identifier: NSToolbar.Identifier("FinderPlusUnifiedToolbar"))
-        window.toolbarStyle = .unifiedCompact
-
         let hostingView = NSHostingView(rootView: FinderPlusRootView(viewModel: workspace))
         hostingView.sizingOptions = []
+        hostingView.safeAreaRegions = []
         hostingView.frame = NSRect(origin: .zero, size: targetSize)
         hostingView.autoresizingMask = [.width, .height]
         window.contentView = hostingView
         window.setContentSize(targetSize)
         window.center()
+        UnifiedWindowChromeLayout.alignTrafficLights(in: window)
 
         mainWindow = window
         return window
@@ -275,6 +294,7 @@ final class FinderPlusAppController {
         activateApplicationIgnoringOtherApps(app)
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+        UnifiedWindowChromeLayout.alignTrafficLights(in: window)
     }
 
     func toggleGlobalSummon() {

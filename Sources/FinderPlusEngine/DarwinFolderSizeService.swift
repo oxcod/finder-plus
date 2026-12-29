@@ -1,6 +1,22 @@
 import Darwin
+import Dispatch
 import Foundation
+import Synchronization
 import FinderPlusCore
+
+// MARK: - Cooperative Walk Cancellation Token
+
+private final class WalkCancellationToken: Sendable {
+    private let cancelled = Mutex(false)
+
+    var isCancelled: Bool {
+        cancelled.withLock { $0 }
+    }
+
+    func cancel() {
+        cancelled.withLock { $0 = true }
+    }
+}
 
 // MARK: - Bounded Async Concurrency Gate
 
@@ -37,19 +53,34 @@ private actor WalkConcurrencyLimiter {
 // MARK: - DarwinFolderSizeService
 
 /// Actor-backed recursive `getattrlistbulk` folder sizer with a 4,096-entry LRU cache,
-/// in-flight task deduplication, cooperative cancellation, and proportional sibling streaming.
+/// per-subscriber reference-counted in-flight deduplication, invalidation generation tokens,
+/// strict root & nested symlink non-traversal, and proportional sibling streaming.
 public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     public static let defaultMaxCacheEntries = 4_096
     private static let progressReportFileInterval = 4_096
+    private static let walkQueue = DispatchQueue(
+        label: "com.finderplus.engine.folder-sizer",
+        qos: .utility,
+        attributes: .concurrent
+    )
 
     private struct CacheEntry {
         var info: FolderSizeInfo
         var lastAccessTick: UInt64
     }
 
+    private struct InvalidationStamp {
+        let path: String
+        let prefix: String
+        let generation: UInt64
+    }
+
     private struct InFlightJob {
         let id: UUID
+        let startGeneration: UInt64
+        let cancelToken: WalkCancellationToken
         let task: Task<FolderSizeInfo, Error>
+        var subscribers: Set<UUID>
         var progressListeners: [UUID: @Sendable (Int64, Int) -> Void]
     }
 
@@ -58,6 +89,9 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     private var cache: [URL: CacheEntry] = [:]
     private var accessCounter: UInt64 = 0
     private var inFlight: [URL: InFlightJob] = [:]
+
+    private var currentGeneration: UInt64 = 0
+    private var invalidationHistory: [InvalidationStamp] = []
 
     public init(
         maxCacheEntries: Int = DarwinFolderSizeService.defaultMaxCacheEntries,
@@ -68,7 +102,13 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     }
 
     public func calculateFolderSize(at url: URL, forceRefresh: Bool) async throws -> FolderSizeInfo {
-        try await calculateInternal(at: url, forceRefresh: forceRefresh, progressHandler: nil)
+        let subscriberID = UUID()
+        return try await calculateInternal(
+            at: url,
+            forceRefresh: forceRefresh,
+            subscriberID: subscriberID,
+            progressHandler: nil
+        )
     }
 
     public func cachedSize(for url: URL) async -> FolderSizeState {
@@ -90,11 +130,25 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         let keyPath = key.path
         let keyPrefix = keyPath.hasSuffix("/") ? keyPath : (keyPath + "/")
 
-        // Cancel any matching in-flight job on this URL or its ancestors/descendants
-        for (flightURL, job) in inFlight {
-            if isRelatedPath(flightURL.path, targetPath: keyPath, targetPrefix: keyPrefix) {
+        currentGeneration &+= 1
+        invalidationHistory.append(InvalidationStamp(
+            path: keyPath,
+            prefix: keyPrefix,
+            generation: currentGeneration
+        ))
+        // Bound invalidation history ring while active jobs are bounded
+        if invalidationHistory.count > 2_048 {
+            invalidationHistory.removeFirst(invalidationHistory.count - 1_024)
+        }
+
+        // Cancel and remove any in-flight job on this URL or its ancestors/descendants
+        let matchingFlightKeys = inFlight.keys.filter { flightURL in
+            isRelatedPath(flightURL.path, targetPath: keyPath, targetPrefix: keyPrefix)
+        }
+        for flightKey in matchingFlightKeys {
+            if let job = inFlight.removeValue(forKey: flightKey) {
+                job.cancelToken.cancel()
                 job.task.cancel()
-                inFlight.removeValue(forKey: flightURL)
             }
         }
 
@@ -111,6 +165,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         for url in urls {
             let key = normalizeKey(url)
             if let job = inFlight.removeValue(forKey: key) {
+                job.cancelToken.cancel()
                 job.task.cancel()
             }
         }
@@ -120,7 +175,8 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         for directoryURLs: [URL],
         maxSiblingHint: Int64
     ) -> AsyncStream<(URL, FolderSizeState)> {
-        AsyncStream { continuation in
+        let streamSubscriberID = UUID()
+        return AsyncStream { continuation in
             let producerTask = Task { [weak self] in
                 guard let self else {
                     continuation.finish()
@@ -129,6 +185,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                 await self.runStreamingBatch(
                     directoryURLs: directoryURLs,
                     maxSiblingHint: maxSiblingHint,
+                    streamSubscriberID: streamSubscriberID,
                     continuation: continuation
                 )
             }
@@ -137,7 +194,10 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                 producerTask.cancel()
                 if case .cancelled = termination, let self {
                     Task {
-                        await self.cancelCalculations(for: directoryURLs)
+                        await self.unsubscribeStreamSubscriber(
+                            streamSubscriberID,
+                            for: directoryURLs
+                        )
                     }
                 }
             }
@@ -146,9 +206,26 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
 
     // MARK: - Internal Streaming Coordinator
 
+    private func unsubscribeStreamSubscriber(_ subscriberID: UUID, for urls: [URL]) {
+        for url in urls {
+            let key = normalizeKey(url)
+            guard var job = inFlight[key] else { continue }
+            job.subscribers.remove(subscriberID)
+            job.progressListeners.removeValue(forKey: subscriberID)
+            if job.subscribers.isEmpty {
+                job.cancelToken.cancel()
+                job.task.cancel()
+                inFlight.removeValue(forKey: key)
+            } else {
+                inFlight[key] = job
+            }
+        }
+    }
+
     private func runStreamingBatch(
         directoryURLs: [URL],
         maxSiblingHint: Int64,
+        streamSubscriberID: UUID,
         continuation: AsyncStream<(URL, FolderSizeState)>.Continuation
     ) async {
         if directoryURLs.isEmpty {
@@ -161,7 +238,6 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         var emittedProportions: [URL: Double] = [:]
         var pendingURLs: [URL] = []
 
-        // First pass: check cache for immediate hits so initial `runningMaxBytes` incorporates all cached siblings
         var initialHits: [(URL, FolderSizeInfo)] = []
         for rawURL in directoryURLs {
             let key = normalizeKey(rawURL)
@@ -178,7 +254,6 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             }
         }
 
-        // Emit immediate cached `.ready` states and `.calculating` placeholders
         for (rawURL, info) in initialHits {
             let effectiveMax = max(runningMaxBytes, info.logicalBytes)
             let state = FolderSizeState.ready(from: info, maxSiblingBytes: effectiveMax)
@@ -209,6 +284,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                         let info = try await self.calculateInternal(
                             at: rawURL,
                             forceRefresh: false,
+                            subscriberID: streamSubscriberID,
                             progressHandler: { partialBytes, files in
                                 continuation.yield((rawURL, .calculating(partialBytes: partialBytes, fileCount: files)))
                             }
@@ -235,7 +311,6 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                     }
                     continuation.yield((rawURL, newState))
 
-                    // Re-normalize previously emitted siblings whenever a larger sibling raises `runningMaxBytes`
                     if maxIncreased {
                         for prior in completedInfos {
                             let updated = FolderSizeState.ready(from: prior.info, maxSiblingBytes: runningMaxBytes)
@@ -262,11 +337,12 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         continuation.finish()
     }
 
-    // MARK: - Deduplicated Calculation + LRU Management
+    // MARK: - Reference-Counted Deduplicated Calculation + Generation-Guarded LRU
 
     private func calculateInternal(
         at url: URL,
         forceRefresh: Bool,
+        subscriberID: UUID,
         progressHandler: (@Sendable (Int64, Int) -> Void)?
     ) async throws -> FolderSizeInfo {
         let key = normalizeKey(url)
@@ -278,57 +354,97 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             return hit.info
         }
 
-        let listenerID = UUID()
         if !forceRefresh, var existing = inFlight[key] {
+            existing.subscribers.insert(subscriberID)
             if let progressHandler {
-                existing.progressListeners[listenerID] = progressHandler
-                inFlight[key] = existing
+                existing.progressListeners[subscriberID] = progressHandler
             }
             let existingID = existing.id
             let existingTask = existing.task
+            inFlight[key] = existing
+
             defer {
-                removeProgressListener(key: key, jobID: existingID, listenerID: listenerID)
+                detachSubscriberOnCompletion(key: key, jobID: existingID, subscriberID: subscriberID)
             }
             return try await withTaskCancellationHandler {
                 try await existingTask.value
             } onCancel: {
-                Task { await self.handleCallerCancelled(key: key, jobID: existingID, listenerID: listenerID) }
-            }
-        }
-
-        if forceRefresh, let oldJob = inFlight.removeValue(forKey: key) {
-            oldJob.task.cancel()
-        }
-
-        let jobID = UUID()
-        var listeners: [UUID: @Sendable (Int64, Int) -> Void] = [:]
-        if let progressHandler {
-            listeners[listenerID] = progressHandler
-        }
-
-        let limiter = self.limiter
-        let task = Task.detached(priority: .utility) { [weak self] () throws -> FolderSizeInfo in
-            await limiter.acquire()
-            defer {
-                Task { await limiter.release() }
-            }
-            return try Self.walkFolderSizeSync(at: key) { partialBytes, files in
-                guard let self else { return }
                 Task {
-                    await self.broadcastProgress(key: key, jobID: jobID, partialBytes: partialBytes, fileCount: files)
+                    await self.handleSubscriberCancelled(
+                        key: key,
+                        jobID: existingID,
+                        subscriberID: subscriberID
+                    )
                 }
             }
         }
 
-        inFlight[key] = InFlightJob(id: jobID, task: task, progressListeners: listeners)
+        if forceRefresh, let oldJob = inFlight.removeValue(forKey: key) {
+            oldJob.cancelToken.cancel()
+            oldJob.task.cancel()
+        }
+
+        let jobID = UUID()
+        let startGen = currentGeneration
+        let cancelToken = WalkCancellationToken()
+        var listeners: [UUID: @Sendable (Int64, Int) -> Void] = [:]
+        if let progressHandler {
+            listeners[subscriberID] = progressHandler
+        }
+
+        let limiter = self.limiter
+        let task = Task<FolderSizeInfo, Error> { [weak self] in
+            await limiter.acquire()
+            defer {
+                Task { await limiter.release() }
+            }
+            return try await withCheckedThrowingContinuation { continuation in
+                Self.walkQueue.async { [weak self] in
+                    do {
+                        let result = try Self.walkFolderSizeSync(
+                            at: key,
+                            cancelToken: cancelToken
+                        ) { partialBytes, files in
+                            guard let self else { return }
+                            Task {
+                                await self.broadcastProgress(
+                                    key: key,
+                                    jobID: jobID,
+                                    partialBytes: partialBytes,
+                                    fileCount: files
+                                )
+                            }
+                        }
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+
+        inFlight[key] = InFlightJob(
+            id: jobID,
+            startGeneration: startGen,
+            cancelToken: cancelToken,
+            task: task,
+            subscribers: [subscriberID],
+            progressListeners: listeners
+        )
 
         do {
             let info = try await withTaskCancellationHandler {
                 try await task.value
             } onCancel: {
-                task.cancel()
+                Task {
+                    await self.handleSubscriberCancelled(
+                        key: key,
+                        jobID: jobID,
+                        subscriberID: subscriberID
+                    )
+                }
             }
-            finishJobSuccess(key: key, jobID: jobID, info: info)
+            finishJobSuccess(key: key, jobID: jobID, startGeneration: startGen, info: info)
             return info
         } catch {
             finishJobFailure(key: key, jobID: jobID)
@@ -346,16 +462,20 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         }
     }
 
-    private func removeProgressListener(key: URL, jobID: UUID, listenerID: UUID) {
+    private func detachSubscriberOnCompletion(key: URL, jobID: UUID, subscriberID: UUID) {
         guard var job = inFlight[key], job.id == jobID else { return }
-        job.progressListeners.removeValue(forKey: listenerID)
+        job.subscribers.remove(subscriberID)
+        job.progressListeners.removeValue(forKey: subscriberID)
         inFlight[key] = job
     }
 
-    private func handleCallerCancelled(key: URL, jobID: UUID, listenerID: UUID) {
+    private func handleSubscriberCancelled(key: URL, jobID: UUID, subscriberID: UUID) {
         guard var job = inFlight[key], job.id == jobID else { return }
-        job.progressListeners.removeValue(forKey: listenerID)
-        if job.progressListeners.isEmpty {
+        job.subscribers.remove(subscriberID)
+        job.progressListeners.removeValue(forKey: subscriberID)
+        // Only cancel the underlying disk walk when the LAST active subscriber departs!
+        if job.subscribers.isEmpty {
+            job.cancelToken.cancel()
             job.task.cancel()
             inFlight.removeValue(forKey: key)
         } else {
@@ -363,10 +483,21 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         }
     }
 
-    private func finishJobSuccess(key: URL, jobID: UUID, info: FolderSizeInfo) {
-        if let job = inFlight[key], job.id == jobID {
-            inFlight.removeValue(forKey: key)
+    private func finishJobSuccess(key: URL, jobID: UUID, startGeneration: UInt64, info: FolderSizeInfo) {
+        guard let job = inFlight[key], job.id == jobID else {
+            // Job was removed/invalidated or superseded by `forceRefresh`; never repopulate stale cache!
+            return
         }
+        inFlight.removeValue(forKey: key)
+
+        // Verify no invalidation stamp after `startGeneration` affected `key`
+        let keyPath = key.path
+        let wasInvalidated = invalidationHistory.contains { stamp in
+            stamp.generation > startGeneration
+                && isRelatedPath(keyPath, targetPath: stamp.path, targetPrefix: stamp.prefix)
+        }
+        guard !wasInvalidated else { return }
+
         insertCache(key: key, info: info)
     }
 
@@ -409,15 +540,16 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
 
     private static func walkFolderSizeSync(
         at rootURL: URL,
+        cancelToken: WalkCancellationToken,
         onProgress: (Int64, Int) -> Void
     ) throws -> FolderSizeInfo {
-        if Task.isCancelled {
+        if cancelToken.isCancelled {
             throw FinderPlusError.operationCancelled
         }
 
         let rootPath = rootURL.path
 
-        // Validate root directory upfront (and ensure root itself is a directory, not a symlink/file)
+        // Strict `lstat` check on root URL: NEVER traverse root directory symlinks!
         var rootStat = Darwin.stat()
         let lstatRC = rootPath.withCString { Darwin.lstat($0, &rootStat) }
         if lstatRC != 0 {
@@ -425,13 +557,9 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         }
         let rootMode = rootStat.st_mode & S_IFMT
         if rootMode == S_IFLNK {
-            // Never traverse symlinks; if root itself is a symlink to a dir, resolve only root or return 0
-            var targetStat = Darwin.stat()
-            let targetStatRC = rootPath.withCString { fstatat(AT_FDCWD, $0, &targetStat, 0) }
-            if targetStatRC != 0 || (targetStat.st_mode & S_IFMT) != S_IFDIR {
-                return FolderSizeInfo(logicalBytes: 0, allocatedBytes: 0, fileCount: 0, directoryCount: 0)
-            }
-        } else if rootMode != S_IFDIR {
+            return FolderSizeInfo(logicalBytes: 0, allocatedBytes: 0, fileCount: 0, directoryCount: 0)
+        }
+        if rootMode != S_IFDIR {
             return FolderSizeInfo(
                 logicalBytes: Int64(rootStat.st_size),
                 allocatedBytes: Int64(rootStat.st_blocks) * 512,
@@ -457,11 +585,6 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             pool.recycle(buffer)
         }
 
-        let options = UInt64(FSOPT_PACK_INVAL_ATTRS)
-        let returnedErrorBit = attrgroup_t(ATTR_CMN_ERROR)
-        let returnedTotalBit = attrgroup_t(ATTR_FILE_TOTALSIZE)
-        let returnedAllocBit = attrgroup_t(ATTR_FILE_ALLOCSIZE)
-
         var totalLogicalBytes: Int64 = 0
         var totalAllocatedBytes: Int64 = 0
         var totalFiles = 0
@@ -473,113 +596,31 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         var isRootIteration = true
 
         while let currentDir = stack.popLast() {
-            if Task.isCancelled {
+            if cancelToken.isCancelled {
                 throw FinderPlusError.operationCancelled
             }
 
-            let fd = currentDir.withCString { cPath in
-                Darwin.open(cPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            }
-            if fd < 0 {
-                let err = Darwin.errno
-                if isRootIteration {
-                    throw DarwinDirectoryScanner.mapErrno(err, for: rootURL)
-                }
-                // Skip unreadable nested subdirectories gracefully
-                continue
-            }
+            let isRoot = isRootIteration
             isRootIteration = false
 
-            let dirPrefix = currentDir.hasSuffix("/") ? currentDir : (currentDir + "/")
-            var discoveredSubdirs: [String] = []
+            // Scoped single-directory scan guarantees `defer { Darwin.close(fd) }` runs before descending!
+            let subdirs = try scanSingleDirectoryForSizing(
+                directoryPath: currentDir,
+                isRoot: isRoot,
+                attrList: &attrList,
+                buffer: buffer,
+                bufferSize: bufferSize,
+                cancelToken: cancelToken,
+                totalLogicalBytes: &totalLogicalBytes,
+                totalAllocatedBytes: &totalAllocatedBytes,
+                totalFiles: &totalFiles,
+                totalDirectories: &totalDirectories,
+                nextProgressThreshold: &nextProgressThreshold,
+                onProgress: onProgress
+            )
 
-            // Read entire directory and close `fd` BEFORE pushing subdirectories so only 1 FD is open!
-            while true {
-                if Task.isCancelled {
-                    _ = Darwin.close(fd)
-                    throw FinderPlusError.operationCancelled
-                }
-
-                let count = Darwin.getattrlistbulk(fd, &attrList, buffer, bufferSize, options)
-                if count < 0 {
-                    if Darwin.errno == EINTR { continue }
-                    break
-                }
-                if count == 0 {
-                    break
-                }
-
-                var offset = 0
-                for _ in 0..<Int(count) {
-                    let recLen = Int(buffer.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-                    guard recLen >= 40, offset + recLen <= bufferSize else {
-                        break
-                    }
-                    let recEnd = offset + recLen
-                    defer { offset = recEnd }
-
-                    // Minimal record layout:
-                    // length (4B) + returned (20B) + error (4B) + nameRef (8B @ +28) + objType (4B @ +36) = 40B
-                    let returned = buffer.loadUnaligned(fromByteOffset: offset + 4, as: attribute_set_t.self)
-                    let entryErr = buffer.loadUnaligned(fromByteOffset: offset + 24, as: UInt32.self)
-                    if (returned.commonattr & returnedErrorBit) != 0 && entryErr != 0 {
-                        continue
-                    }
-
-                    let nameRefOffset = offset + 28
-                    let nameRef = buffer.loadUnaligned(fromByteOffset: nameRefOffset, as: attrreference_t.self)
-                    let nameDataOffset = nameRefOffset + Int(nameRef.attr_dataoffset)
-                    guard nameDataOffset >= offset + 40, nameDataOffset < recEnd else {
-                        continue
-                    }
-
-                    let namePtr = buffer.advanced(by: nameDataOffset).assumingMemoryBound(to: CChar.self)
-                    let c0 = UInt8(bitPattern: namePtr[0])
-                    if c0 == 0 { continue }
-                    if c0 == 0x2E {
-                        let c1 = UInt8(bitPattern: namePtr[1])
-                        if c1 == 0 || (c1 == 0x2E && namePtr[2] == 0) {
-                            continue
-                        }
-                    }
-
-                    let objType = buffer.loadUnaligned(fromByteOffset: offset + 36, as: fsobj_type_t.self)
-                    if objType == VDIR.rawValue {
-                        totalDirectories += 1
-                        let childName = String(cString: namePtr)
-                        discoveredSubdirs.append(dirPrefix + childName)
-                    } else if objType == VLNK.rawValue {
-                        // NEVER follow symlinks (`VLNK`) or include symlink target sizes!
-                        continue
-                    } else {
-                        var fileLogical: Int64 = 0
-                        var fileAlloc: Int64 = 0
-                        if offset + 56 <= nameDataOffset {
-                            if (returned.fileattr & returnedTotalBit) != 0 {
-                                fileLogical = buffer.loadUnaligned(fromByteOffset: offset + 40, as: Int64.self)
-                            }
-                            if (returned.fileattr & returnedAllocBit) != 0 {
-                                fileAlloc = buffer.loadUnaligned(fromByteOffset: offset + 48, as: Int64.self)
-                            } else {
-                                fileAlloc = fileLogical
-                            }
-                        }
-                        totalLogicalBytes += fileLogical
-                        totalAllocatedBytes += fileAlloc
-                        totalFiles += 1
-
-                        if totalFiles >= nextProgressThreshold {
-                            nextProgressThreshold += progressReportFileInterval
-                            onProgress(totalLogicalBytes, totalFiles)
-                        }
-                    }
-                }
-            }
-
-            _ = Darwin.close(fd)
-
-            if !discoveredSubdirs.isEmpty {
-                stack.append(contentsOf: discoveredSubdirs)
+            if !subdirs.isEmpty {
+                stack.append(contentsOf: subdirs)
             }
         }
 
@@ -589,5 +630,196 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             fileCount: totalFiles,
             directoryCount: totalDirectories
         )
+    }
+
+    /// Opens a single directory FD with `defer { Darwin.close(fd) }`, reads all packed records,
+    /// propagates any non-`EINTR` `getattrlistbulk < 0` I/O failure, and returns immediate child directories.
+    private static func scanSingleDirectoryForSizing(
+        directoryPath: String,
+        isRoot: Bool,
+        attrList: inout attrlist,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int,
+        cancelToken: WalkCancellationToken,
+        totalLogicalBytes: inout Int64,
+        totalAllocatedBytes: inout Int64,
+        totalFiles: inout Int,
+        totalDirectories: inout Int,
+        nextProgressThreshold: inout Int,
+        onProgress: (Int64, Int) -> Void
+    ) throws -> [String] {
+        let dirURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
+        let fd = directoryPath.withCString { cPath in
+            Darwin.open(cPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        }
+        if fd < 0 {
+            let err = Darwin.errno
+            if isRoot {
+                throw DarwinDirectoryScanner.mapErrno(err, for: dirURL)
+            }
+            // If a child directory vanished mid-scan (`ENOENT`), skip it; propagate real I/O errors
+            if err == ENOENT || err == EACCES || err == EPERM {
+                return []
+            }
+            throw DarwinDirectoryScanner.mapErrno(err, for: dirURL)
+        }
+        defer {
+            _ = Darwin.close(fd)
+        }
+
+        let dirPrefix = directoryPath.hasSuffix("/") ? directoryPath : (directoryPath + "/")
+        let options = UInt64(FSOPT_PACK_INVAL_ATTRS)
+        var discoveredSubdirs: [String] = []
+
+        while true {
+            if cancelToken.isCancelled {
+                throw FinderPlusError.operationCancelled
+            }
+
+            let count = Darwin.getattrlistbulk(fd, &attrList, buffer, bufferSize, options)
+            if count < 0 {
+                let err = Darwin.errno
+                if err == EINTR { continue }
+                // Propagate non-EINTR `getattrlistbulk < 0` errors so partial totals are NEVER cached as `.ready`!
+                throw DarwinDirectoryScanner.mapErrno(err, for: dirURL)
+            }
+            if count == 0 {
+                break
+            }
+
+            parseMinimalRecordsFromBuffer(
+                buffer: UnsafeRawPointer(buffer),
+                bufferByteLength: bufferSize,
+                entryCount: Int(count),
+                dirPrefix: dirPrefix,
+                discoveredSubdirs: &discoveredSubdirs,
+                totalLogicalBytes: &totalLogicalBytes,
+                totalAllocatedBytes: &totalAllocatedBytes,
+                totalFiles: &totalFiles,
+                totalDirectories: &totalDirectories,
+                nextProgressThreshold: &nextProgressThreshold,
+                onProgress: onProgress
+            )
+        }
+
+        return discoveredSubdirs
+    }
+
+    // MARK: - Bounds-Hardened Minimal `getattrlistbulk` Record Parser
+
+    static func parseMinimalRecordsFromBuffer(
+        buffer: UnsafeRawPointer,
+        bufferByteLength: Int,
+        entryCount: Int,
+        dirPrefix: String,
+        discoveredSubdirs: inout [String],
+        totalLogicalBytes: inout Int64,
+        totalAllocatedBytes: inout Int64,
+        totalFiles: inout Int,
+        totalDirectories: inout Int,
+        nextProgressThreshold: inout Int,
+        onProgress: (Int64, Int) -> Void
+    ) {
+        guard entryCount > 0, bufferByteLength >= 4 else { return }
+
+        let returnedErrorBit = attrgroup_t(ATTR_CMN_ERROR)
+        let returnedTotalBit = attrgroup_t(ATTR_FILE_TOTALSIZE)
+        let returnedAllocBit = attrgroup_t(ATTR_FILE_ALLOCSIZE)
+        let attrSetSize = MemoryLayout<attribute_set_t>.size // 20B
+        let attrRefSize = MemoryLayout<attrreference_t>.size // 8B
+
+        var offset = 0
+        for _ in 0..<entryCount {
+            let remaining = bufferByteLength - offset
+            guard remaining >= 4 else { break }
+
+            let rawRecLen = buffer.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+            guard rawRecLen >= 4, Int(rawRecLen) <= remaining else { break }
+
+            let recLen = Int(rawRecLen)
+            let recEnd = offset + recLen
+            defer { offset = recEnd }
+
+            // Minimal layout: length(4) + returned(20) + error(4) + nameRef(8 @ +28) + objType(4 @ +36) = 40B
+            var cursor = offset + 4
+            guard cursor + attrSetSize <= recEnd else { continue }
+            let returned = buffer.loadUnaligned(fromByteOffset: cursor, as: attribute_set_t.self)
+            cursor += attrSetSize
+
+            guard cursor + 4 <= recEnd else { continue }
+            let entryErr = buffer.loadUnaligned(fromByteOffset: cursor, as: UInt32.self)
+            cursor += 4
+
+            if (returned.commonattr & returnedErrorBit) != 0 && entryErr != 0 {
+                continue
+            }
+
+            guard cursor + attrRefSize <= recEnd else { continue }
+            let nameRefOffset = cursor
+            let nameRef = buffer.loadUnaligned(fromByteOffset: nameRefOffset, as: attrreference_t.self)
+            cursor += attrRefSize
+
+            let dataOffset = Int(nameRef.attr_dataoffset)
+            let nameByteLimit = Int(nameRef.attr_length)
+            guard dataOffset >= attrRefSize,
+                  nameByteLimit >= 1,
+                  dataOffset <= recEnd - nameRefOffset else {
+                continue
+            }
+            let nameDataOffset = nameRefOffset + dataOffset
+            guard nameDataOffset >= cursor + 4,
+                  nameByteLimit <= recEnd - nameDataOffset else {
+                continue
+            }
+
+            let nameBytesPtr = buffer.advanced(by: nameDataOffset).assumingMemoryBound(to: UInt8.self)
+            guard let nulPos = UnsafeBufferPointer(start: nameBytesPtr, count: nameByteLimit).firstIndex(of: 0),
+                  nulPos > 0 else {
+                continue
+            }
+
+            if nameBytesPtr[0] == 0x2E {
+                if nulPos == 1 || (nulPos == 2 && nameBytesPtr[1] == 0x2E) {
+                    continue
+                }
+            }
+
+            guard cursor + 4 <= recEnd else { continue }
+            let objType = buffer.loadUnaligned(fromByteOffset: cursor, as: fsobj_type_t.self)
+            cursor += 4
+
+            if objType == VDIR.rawValue {
+                totalDirectories += 1
+                let childName = String(
+                    decoding: UnsafeBufferPointer(start: nameBytesPtr, count: nulPos),
+                    as: UTF8.self
+                )
+                discoveredSubdirs.append(dirPrefix + childName)
+            } else if objType == VLNK.rawValue {
+                // NEVER follow symlinks (`VLNK`) or include symlink target sizes!
+                continue
+            } else {
+                var fileLogical: Int64 = 0
+                var fileAlloc: Int64 = 0
+                if cursor + 16 <= nameDataOffset && cursor + 16 <= recEnd {
+                    if (returned.fileattr & returnedTotalBit) != 0 {
+                        fileLogical = buffer.loadUnaligned(fromByteOffset: cursor, as: Int64.self)
+                    }
+                    if (returned.fileattr & returnedAllocBit) != 0 {
+                        fileAlloc = buffer.loadUnaligned(fromByteOffset: cursor + 8, as: Int64.self)
+                    } else {
+                        fileAlloc = fileLogical
+                    }
+                }
+                totalLogicalBytes += fileLogical
+                totalAllocatedBytes += fileAlloc
+                totalFiles += 1
+
+                if totalFiles >= nextProgressThreshold {
+                    nextProgressThreshold += progressReportFileInterval
+                    onProgress(totalLogicalBytes, totalFiles)
+                }
+            }
+        }
     }
 }

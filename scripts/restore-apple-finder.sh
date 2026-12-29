@@ -33,60 +33,77 @@ import os
 import plistlib
 import subprocess
 import sys
+import tempfile
 
 backup_path = sys.argv[1]
 ls_plist_path = sys.argv[2]
 
 backup = {}
 if os.path.exists(backup_path):
-    try:
-        with open(backup_path, "r", encoding="utf-8") as f:
-            backup = json.load(f)
-    except Exception:
-        backup = {}
+    with open(backup_path, "r", encoding="utf-8") as f:
+        loaded_backup = json.load(f)
+        if not isinstance(loaded_backup, dict):
+            raise RuntimeError(f"Invalid backup format in {backup_path}")
+        backup = loaded_backup
 
-def run_defaults(args):
-    subprocess.run(["/usr/bin/defaults"] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def defaults_exists(domain, key):
+    res = subprocess.run(
+        ["/usr/bin/defaults", "read", domain, key],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return res.returncode == 0
 
-# 1. Restore or remove -g NSFileViewer
+def defaults_write(args):
+    subprocess.run(["/usr/bin/defaults", "write"] + args, check=True)
+
+def defaults_delete_if_present(domain, key):
+    if defaults_exists(domain, key):
+        subprocess.run(["/usr/bin/defaults", "delete", domain, key], check=True)
+
+# 1. Fail-safe load of LaunchServices plist BEFORE mutating defaults so we never clobber an unreadable plist!
+plist_dir = os.path.dirname(ls_plist_path)
+os.makedirs(plist_dir, exist_ok=True)
+plist_data = {}
+if os.path.exists(ls_plist_path) and os.path.getsize(ls_plist_path) > 0:
+    with open(ls_plist_path, "rb") as f:
+        loaded = plistlib.load(f)
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"Refusing to overwrite non-dict LaunchServices plist at {ls_plist_path}")
+        plist_data = loaded
+
+# 2. Restore or remove -g NSFileViewer
 prev_viewer = backup.get("previousNSFileViewer")
 if isinstance(prev_viewer, str) and prev_viewer and prev_viewer != "com.finderplus.app":
-    run_defaults(["write", "-g", "NSFileViewer", "-string", prev_viewer])
+    defaults_write(["-g", "NSFileViewer", "-string", prev_viewer])
 else:
-    run_defaults(["delete", "-g", "NSFileViewer"])
+    defaults_delete_if_present("-g", "NSFileViewer")
 
-# 2. Restore com.apple.finder CreateDesktop & QuitMenuItem
+# 3. Restore com.apple.finder CreateDesktop & QuitMenuItem
 prev_desktop = backup.get("previousFinderCreateDesktop")
 if isinstance(prev_desktop, bool):
-    run_defaults(["write", "com.apple.finder", "CreateDesktop", "-bool", "true" if prev_desktop else "false"])
+    defaults_write(["com.apple.finder", "CreateDesktop", "-bool", "true" if prev_desktop else "false"])
 else:
-    run_defaults(["delete", "com.apple.finder", "CreateDesktop"])
+    defaults_delete_if_present("com.apple.finder", "CreateDesktop")
 
 prev_quit = backup.get("previousFinderQuitMenuItem")
 if isinstance(prev_quit, bool):
-    run_defaults(["write", "com.apple.finder", "QuitMenuItem", "-bool", "true" if prev_quit else "false"])
+    defaults_write(["com.apple.finder", "QuitMenuItem", "-bool", "true" if prev_quit else "false"])
 else:
-    run_defaults(["delete", "com.apple.finder", "QuitMenuItem"])
+    defaults_delete_if_present("com.apple.finder", "QuitMenuItem")
 
-# 3. Rebind public.folder in LaunchServices back to com.apple.finder (or pre-activation non-FinderPlus handler)
+# 4. Rebind public.folder in LaunchServices (preserving any separate public.directory handler!)
 target_handler = backup.get("previousFolderHandlerBundleID")
 if not isinstance(target_handler, str) or not target_handler or target_handler.lower() == "com.finderplus.app":
     target_handler = "com.apple.finder"
 
-os.makedirs(os.path.dirname(ls_plist_path), exist_ok=True)
-plist_data = {}
-if os.path.exists(ls_plist_path):
-    try:
-        with open(ls_plist_path, "rb") as f:
-            loaded = plistlib.load(f)
-            if isinstance(loaded, dict):
-                plist_data = loaded
-    except Exception:
-        plist_data = {}
+existing_handlers = plist_data.get("LSHandlers", [])
+if not isinstance(existing_handlers, list):
+    raise RuntimeError(f"Refusing to overwrite malformed LSHandlers in {ls_plist_path}")
 
 handlers = [
-    h for h in plist_data.get("LSHandlers", [])
-    if isinstance(h, dict) and h.get("LSHandlerContentType") not in ("public.folder", "public.directory")
+    h for h in existing_handlers
+    if isinstance(h, dict) and h.get("LSHandlerContentType") != "public.folder"
 ]
 handlers.append({
     "LSHandlerContentType": "public.folder",
@@ -94,18 +111,25 @@ handlers.append({
 })
 plist_data["LSHandlers"] = handlers
 
-with open(ls_plist_path, "wb") as f:
-    plistlib.dump(plist_data, f, fmt=plistlib.FMT_BINARY)
+tmp_fd, tmp_plist_path = tempfile.mkstemp(prefix=".launchservices-", suffix=".plist", dir=plist_dir)
+try:
+    with os.fdopen(tmp_fd, "wb") as tmp_f:
+        plistlib.dump(plist_data, tmp_f, fmt=plistlib.FMT_BINARY)
+    os.replace(tmp_plist_path, ls_plist_path)
+except Exception:
+    if os.path.exists(tmp_plist_path):
+        try:
+            os.unlink(tmp_plist_path)
+        except OSError:
+            pass
+    raise
 
-# 4. Remove consumed backup file
+# 5. Remove backup snapshot ONLY after all restore steps above succeeded!
 if os.path.exists(backup_path):
-    try:
-        os.remove(backup_path)
-    except OSError:
-        pass
+    os.remove(backup_path)
 PY
 
-# 5. Flush LaunchServices registration for Apple Finder
+# 6. Flush LaunchServices registration for Apple Finder
 if [[ -x "$LSREGISTER" ]]; then
   "$LSREGISTER" -f "$APPLE_FINDER_APP" >/dev/null 2>&1 || true
 fi

@@ -1,13 +1,13 @@
 import Darwin
+import Dispatch
 import Foundation
 import Synchronization
 import FinderPlusCore
 
-// MARK: - Active Search Process & Task Tracker
+// MARK: - Active Search Process & Cancellation Registry
 
 private final class ActiveSearchRegistry: Sendable {
     struct Entry: @unchecked Sendable {
-        var task: Task<Void, Never>?
         var processes: [Process] = []
         var isCancelled: Bool = false
     }
@@ -16,21 +16,6 @@ private final class ActiveSearchRegistry: Sendable {
 
     func register(id: UUID) {
         entries.withLock { $0[id] = Entry() }
-    }
-
-    func attachTask(_ task: Task<Void, Never>, for id: UUID) {
-        let shouldCancel = entries.withLock { dict -> Bool in
-            guard var entry = dict[id] else { return true }
-            if entry.isCancelled {
-                return true
-            }
-            entry.task = task
-            dict[id] = entry
-            return false
-        }
-        if shouldCancel {
-            task.cancel()
-        }
     }
 
     func attachProcess(_ process: Process, for id: UUID) -> Bool {
@@ -60,7 +45,6 @@ private final class ActiveSearchRegistry: Sendable {
             return entry
         }
         guard let removed else { return }
-        removed.task?.cancel()
         for proc in removed.processes where proc.isRunning {
             proc.terminate()
         }
@@ -73,7 +57,6 @@ private final class ActiveSearchRegistry: Sendable {
             return vals
         }
         for entry in all {
-            entry.task?.cancel()
             for proc in entry.processes where proc.isRunning {
                 proc.terminate()
             }
@@ -84,10 +67,17 @@ private final class ActiveSearchRegistry: Sendable {
 // MARK: - HybridSearchEngine
 
 /// Everything-grade direct-disk filename, content (`ripgrep`), and Spotlight (`mdfind`) search engine.
+/// Executes blocking pipe I/O and subprocess lifecycle on a dedicated GCD queue so Swift Concurrency's
+/// cooperative thread pool is never blocked.
 public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
     private static let batchSizeLimit = 32
     private static let batchTimeLimitNanos: UInt64 = 25_000_000 // 25ms
     private static let maxNativeContentFileBytes: Int64 = 32 * 1_024 * 1_024
+    private static let executionQueue = DispatchQueue(
+        label: "com.finderplus.engine.search",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     public let fdExecutableURL: URL?
     public let rgExecutableURL: URL?
@@ -124,13 +114,21 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         registry.register(id: searchID)
 
         return AsyncThrowingStream { continuation in
-            let workerTask = Task.detached(priority: .userInitiated) { [weak self] in
+            continuation.onTermination = { @Sendable [weak self] _ in
+                self?.registry.cancelAndRemove(id: searchID)
+            }
+
+            Self.executionQueue.async { [weak self] in
                 guard let self else {
                     continuation.finish()
                     return
                 }
                 defer {
                     self.registry.cancelAndRemove(id: searchID)
+                }
+                if self.registry.isCancelled(searchID) {
+                    continuation.finish()
+                    return
                 }
                 do {
                     try self.executeSearchSync(
@@ -140,20 +138,65 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                     )
                     continuation.finish()
                 } catch {
-                    if Task.isCancelled || self.registry.isCancelled(searchID) {
+                    if self.registry.isCancelled(searchID) {
                         continuation.finish()
                     } else {
                         continuation.finish(throwing: error)
                     }
                 }
             }
-
-            registry.attachTask(workerTask, for: searchID)
-
-            continuation.onTermination = { @Sendable [weak self] _ in
-                self?.registry.cancelAndRemove(id: searchID)
-            }
         }
+    }
+
+    // MARK: - Spotlight Multi-Extension Predicate Builder
+
+    /// Builds a deterministic Spotlight `mdfind` query predicate combining all requested `extensions`
+    /// with `||` OR clauses (sorted alphabetically) and optional query text.
+    static func buildSpotlightQueryPredicate(for query: SearchQuery) -> String {
+        let normalizedExts = Set(
+            query.extensions.map { ext in
+                let stripped = ext.hasPrefix(".") ? String(ext.dropFirst()) : ext
+                return stripped.lowercased()
+            }.filter { !$0.isEmpty }
+        ).sorted()
+
+        let extPredicate: String?
+        if !normalizedExts.isEmpty {
+            let clauses = normalizedExts.map { ext in
+                "kMDItemFSName == '*.\(escapeSpotlightLiteral(ext))'c"
+            }
+            extPredicate = clauses.count == 1
+                ? clauses[0]
+                : "(\(clauses.joined(separator: " || ")))"
+        } else {
+            extPredicate = nil
+        }
+
+        if !query.text.isEmpty && !query.useRegex {
+            if let extPredicate {
+                let escapedText = escapeSpotlightLiteral(query.text)
+                let caseMod = query.caseSensitive ? "" : "cd"
+                return "((kMDItemFSName == '*\(escapedText)*'\(caseMod) || kMDItemTextContent == '*\(escapedText)*'\(caseMod)) && \(extPredicate))"
+            }
+            return query.text
+        }
+
+        if let extPredicate {
+            return extPredicate
+        }
+        return "kMDItemFSName == '*'"
+    }
+
+    private static func escapeSpotlightLiteral(_ raw: String) -> String {
+        var escaped = ""
+        escaped.reserveCapacity(raw.count)
+        for ch in raw {
+            if ch == "\\" || ch == "'" || ch == "\"" {
+                escaped.append("\\")
+            }
+            escaped.append(ch)
+        }
+        return escaped
     }
 
     // MARK: - Execution Dispatcher
@@ -391,7 +434,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             arguments: args,
             searchID: searchID
         ) { rawToken in
-            if Task.isCancelled || self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
+            if self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
                 return false
             }
             let cleanedPath = Self.stripTrailingSlash(rawToken)
@@ -433,13 +476,12 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         var visitedInodes = Set<UInt64>()
 
         while head < queue.count {
-            if Task.isCancelled || registry.isCancelled(searchID) || emitter.hasReachedLimit {
+            if registry.isCancelled(searchID) || emitter.hasReachedLimit {
                 break
             }
             let node = queue[head]
             head += 1
 
-            // Compact queue prefix periodically so large BFS walks keep minimal memory footprint
             if head >= 1_024 && head * 2 >= queue.count {
                 queue.removeFirst(head)
                 head = 0
@@ -453,7 +495,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             guard let snapshot = try? DarwinDirectoryScanner.scanDirectorySync(
                 at: node.url,
                 includeHidden: query.includeHidden,
-                eagerTagLookupLimit: needTags ? Int.max : 0,
+                readTags: needTags,
                 currentUID: uid,
                 currentGID: gid
             ) else {
@@ -463,7 +505,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             let canDescend = (maxDepth == nil) || (node.depth + 1 < maxDepth!)
 
             for item in snapshot.items {
-                if Task.isCancelled || registry.isCancelled(searchID) || emitter.hasReachedLimit {
+                if registry.isCancelled(searchID) || emitter.hasReachedLimit {
                     return
                 }
 
@@ -526,20 +568,18 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         try streamNewlineDelimitedProcessOutput(
             executableURL: rgURL,
             arguments: args,
-            allowedExitCodes: [0, 1], // rg exits 1 when 0 matches are found
+            allowedExitCodes: [0, 1],
             searchID: searchID
         ) { lineData in
-            if Task.isCancelled || self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
+            if self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
                 return false
             }
-            // Format with `--null --line-number --no-heading --with-filename`:
-            // `<filePath>\0<lineNumber>:<matchedLineText>`
             guard let nulIndex = lineData.firstIndex(of: 0) else {
                 return true
             }
             let pathBytes = lineData[..<nulIndex]
             let restBytes = lineData[lineData.index(after: nulIndex)...]
-            guard let colonIndex = restBytes.firstIndex(of: 0x3A) else { // ':'
+            guard let colonIndex = restBytes.firstIndex(of: 0x3A) else {
                 return true
             }
             let lineNumBytes = restBytes[..<colonIndex]
@@ -607,7 +647,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         var head = 0
 
         while head < queue.count {
-            if Task.isCancelled || registry.isCancelled(searchID) || emitter.hasReachedLimit {
+            if registry.isCancelled(searchID) || emitter.hasReachedLimit {
                 break
             }
             let node = queue[head]
@@ -616,7 +656,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             guard let snapshot = try? DarwinDirectoryScanner.scanDirectorySync(
                 at: node.url,
                 includeHidden: query.includeHidden,
-                eagerTagLookupLimit: needTags ? Int.max : 0,
+                readTags: needTags,
                 currentUID: uid,
                 currentGID: gid
             ) else {
@@ -626,7 +666,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             let canDescend = (maxDepth == nil) || (node.depth + 1 < maxDepth!)
 
             for item in snapshot.items {
-                if Task.isCancelled || registry.isCancelled(searchID) || emitter.hasReachedLimit {
+                if registry.isCancelled(searchID) || emitter.hasReachedLimit {
                     return
                 }
                 if item.isDirectory {
@@ -645,7 +685,6 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 guard let data = try? Data(contentsOf: item.url, options: [.mappedIfSafe]) else {
                     continue
                 }
-                // Skip probable binary files (containing NUL byte in initial 4 KB)
                 let probeCount = min(4_096, data.count)
                 if data.prefix(probeCount).contains(0) {
                     continue
@@ -657,7 +696,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 var lineNumber = 0
                 for lineSub in content.split(separator: "\n", omittingEmptySubsequences: false) {
                     lineNumber += 1
-                    if Task.isCancelled || registry.isCancelled(searchID) || emitter.hasReachedLimit {
+                    if registry.isCancelled(searchID) || emitter.hasReachedLimit {
                         return
                     }
                     let line = lineSub.hasSuffix("\r") ? String(lineSub.dropLast()) : String(lineSub)
@@ -690,8 +729,10 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         emitter: inout BatchEmitter
     ) throws {
         let query = matcher.query
+        let predicate = Self.buildSpotlightQueryPredicate(for: query)
+
         for root in roots {
-            if Task.isCancelled || registry.isCancelled(searchID) || emitter.hasReachedLimit {
+            if registry.isCancelled(searchID) || emitter.hasReachedLimit {
                 break
             }
 
@@ -700,14 +741,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 args.append("-onlyin")
                 args.append(root.path)
             }
-
-            if !query.text.isEmpty && !query.useRegex {
-                args.append(query.text)
-            } else if let firstExt = matcher.normalizedExtensions.first {
-                args.append("kMDItemFSName == '*.\(firstExt)'c")
-            } else {
-                args.append("kMDItemFSName == '*'")
-            }
+            args.append(predicate)
 
             let rootPrefix = root.path.hasSuffix("/") ? root.path : (root.path + "/")
 
@@ -716,7 +750,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 arguments: args,
                 searchID: searchID
             ) { rawPath in
-                if Task.isCancelled || self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
+                if self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
                     return false
                 }
                 let cleaned = Self.stripTrailingSlash(rawPath)
@@ -756,7 +790,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         }
     }
 
-    // MARK: - Streaming Subprocess Pipe Readers (Deadlock-Free)
+    // MARK: - Streaming Subprocess Pipe Readers (Executed Exclusively on GCD `executionQueue`)
 
     private func streamNullDelimitedProcessOutput(
         executableURL: URL,
@@ -789,7 +823,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         try streamDelimitedProcessBytes(
             executableURL: executableURL,
             arguments: arguments,
-            delimiter: 0x0A, // '\n'
+            delimiter: 0x0A,
             allowedExitCodes: allowedExitCodes,
             searchID: searchID,
             onToken: onLine
@@ -827,7 +861,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 32_768) { readBuf in
             guard let base = readBuf.baseAddress else { return }
             while true {
-                if Task.isCancelled || registry.isCancelled(searchID) {
+                if registry.isCancelled(searchID) {
                     stoppedEarly = true
                     break
                 }
@@ -859,17 +893,17 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             }
         }
 
-        if !stoppedEarly && !pending.isEmpty && !Task.isCancelled && !registry.isCancelled(searchID) {
+        if !stoppedEarly && !pending.isEmpty && !registry.isCancelled(searchID) {
             _ = onToken(pending[...])
         }
 
-        if stoppedEarly && process.isRunning {
+        if (stoppedEarly || registry.isCancelled(searchID)) && process.isRunning {
             process.terminate()
         }
         try? stdoutPipe.fileHandleForReading.close()
         process.waitUntilExit()
 
-        if !stoppedEarly && !Task.isCancelled && !registry.isCancelled(searchID) {
+        if !stoppedEarly && !registry.isCancelled(searchID) {
             let status = process.terminationStatus
             if !allowedExitCodes.contains(status) && process.terminationReason == .exit {
                 throw FinderPlusError.ioFailure(

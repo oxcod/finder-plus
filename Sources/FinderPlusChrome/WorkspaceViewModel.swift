@@ -179,9 +179,16 @@ public final class WorkspaceViewModel {
     public var detectedApps: [DetectedExternalApp] = []
     public var finderReplacementStatus: FinderReplacementStatus = FinderReplacementStatus()
 
-    // MARK: Clipboard (`Cmd+C` / `Cmd+X` / `Cmd+V` + `NSPasteboard.general` Interop)
+    // MARK: Clipboard (`Cmd+C` / `Cmd+X` / `Cmd+V` + Process-Local Cut Authorization)
+    private struct LocalCutAuthorization: Sendable, Equatable {
+        let operationID: UUID
+        let pasteboardChangeCount: Int
+        let sourceURLs: [URL]
+    }
+
     public var clipboardOperation: ClipboardOperation?
-    private var lastWrittenPasteboardChangeCount: Int = -1
+    @ObservationIgnored private var localCutAuthorization: LocalCutAuthorization?
+    @ObservationIgnored private var lastWrittenPasteboardChangeCount: Int = -1
 
     // MARK: Command Palette & Everything Search (`0ms` `Cmd+K` / `Cmd+F`)
     public var isCommandPalettePresented: Bool = false
@@ -212,15 +219,35 @@ public final class WorkspaceViewModel {
     @ObservationIgnored
     public var onSettingsChanged: ((AppSettings) -> Void)?
 
-    // MARK: Internal Tasks & Persistence Tables
+    // MARK: Internal Tasks, Generations, Scoped Reveals & Coalescing Buffers
+    private struct PendingRevealKey: Hashable, Sendable {
+        let slot: PaneSlot
+        let tabID: UUID
+        let directoryURL: URL
+    }
+
+    private struct PendingWatchBatch: Sendable {
+        var affectedURLs: Set<URL> = []
+        var requiresFullRescan: Bool = false
+    }
+
+    private struct TransferStickyResolutions: Sendable {
+        var directoryResolution: ConflictResolution?
+        var fileResolution: ConflictResolution?
+    }
+
     @ObservationIgnored private var directoryViewStore: [String: DirectoryViewSettings] = [:]
+    @ObservationIgnored private var scanGenerationBySlot: [PaneSlot: UInt64] = [:]
     @ObservationIgnored private var scanTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var folderSizeTasks: [PaneSlot: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingFolderSizesBySlot: [PaneSlot: [URL: FolderSizeState]] = [:]
+    @ObservationIgnored private var folderSizeFlushTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var gitTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var watchTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var watchedDirectoryBySlot: [PaneSlot: URL] = [:]
+    @ObservationIgnored private var pendingWatchBatchBySlot: [PaneSlot: PendingWatchBatch] = [:]
     @ObservationIgnored private var watchDebounceTasks: [PaneSlot: Task<Void, Never>] = [:]
-    @ObservationIgnored private var pendingRevealBySlot: [PaneSlot: Set<URL>] = [:]
+    @ObservationIgnored private var pendingRevealTable: [PendingRevealKey: Set<URL>] = [:]
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var volumeStreamTask: Task<Void, Never>?
     @ObservationIgnored private var shelfStreamTask: Task<Void, Never>?
@@ -231,11 +258,11 @@ public final class WorkspaceViewModel {
     @ObservationIgnored private var isSyncNavigating: Bool = false
     @ObservationIgnored private var hasStartedLifecycle: Bool = false
 
-    // Merge-First Conflict Continuation Queue
+    // Per-Transfer Isolated Merge-First Conflict Continuation Queue
+    @ObservationIgnored private var activeConflictTransferID: UUID?
     @ObservationIgnored private var activeConflictContinuation: CheckedContinuation<ConflictDecision, Never>?
-    @ObservationIgnored private var queuedConflicts: [(FileConflict, CheckedContinuation<ConflictDecision, Never>)] = []
-    @ObservationIgnored private var stickyDirectoryConflictResolution: ConflictResolution?
-    @ObservationIgnored private var stickyFileConflictResolution: ConflictResolution?
+    @ObservationIgnored private var queuedConflicts: [(transferID: UUID, conflict: FileConflict, continuation: CheckedContinuation<ConflictDecision, Never>)] = []
+    @ObservationIgnored private var stickyConflictByTransfer: [UUID: TransferStickyResolutions] = [:]
 
     public enum SearchScopeChoice: String, Sendable, CaseIterable, Identifiable {
         case currentFolder = "Current Folder"
@@ -293,11 +320,13 @@ public final class WorkspaceViewModel {
             var isDir: ObjCBool = false
             let exists = FileManager.default.fileExists(atPath: candidateURL.path, isDirectory: &isDir)
             let dirURL: URL
+            let revealTarget: URL?
             if exists && !isDir.boolValue {
                 dirURL = candidateURL.deletingLastPathComponent().standardizedFileURL
-                pendingRevealBySlot[slot] = [candidateURL]
+                revealTarget = candidateURL
             } else {
                 dirURL = candidateURL
+                revealTarget = nil
             }
 
             let savedDirView = directoryViewStore[dirURL.path]
@@ -313,6 +342,10 @@ public final class WorkspaceViewModel {
             )
             tabsBySlot[slot] = [tab]
             activeTabIndexBySlot[slot] = 0
+            if let revealTarget {
+                let key = PendingRevealKey(slot: slot, tabID: tab.id, directoryURL: dirURL)
+                pendingRevealTable[key] = [revealTarget]
+            }
             if let cols = savedDirView?.columns {
                 paneStates[slot]?.columns = cols
             }
@@ -332,28 +365,36 @@ public final class WorkspaceViewModel {
             persistSettings()
         }
 
+        let servicesRef = services
+
         // Start live streams & initial data hydration
         Task { [weak self] in
+            let apps = await servicesRef.externalApps.detectInstalledApps()
+            let vols = await servicesRef.volumes.listVolumes()
+            let shelf = await servicesRef.shelf.items()
+            let status = await servicesRef.systemIntegration.currentStatus()
+            let history = await servicesRef.fileOperations.operationHistory()
             guard let self else { return }
-            self.detectedApps = await self.services.externalApps.detectInstalledApps()
-            self.volumes = await self.services.volumes.listVolumes()
-            self.shelfItems = await self.services.shelf.items()
-            self.finderReplacementStatus = await self.services.systemIntegration.currentStatus()
-            self.operationHistory = await self.services.fileOperations.operationHistory()
+            self.detectedApps = apps
+            self.volumes = vols
+            self.shelfItems = shelf
+            self.finderReplacementStatus = status
+            self.operationHistory = history
         }
 
+        // Re-acquire `weak self` inside every `for await` iteration so `self` is never retained across suspension!
         volumeStreamTask = Task { [weak self] in
-            guard let self else { return }
-            for await updatedVolumes in self.services.volumes.observeVolumes() {
-                guard !Task.isCancelled else { break }
+            let stream = servicesRef.volumes.observeVolumes()
+            for await updatedVolumes in stream {
+                guard let self, !Task.isCancelled else { break }
                 self.volumes = updatedVolumes
             }
         }
 
         shelfStreamTask = Task { [weak self] in
-            guard let self else { return }
-            for await items in self.services.shelf.observeItems() {
-                guard !Task.isCancelled else { break }
+            let stream = servicesRef.shelf.observeItems()
+            for await items in stream {
+                guard let self, !Task.isCancelled else { break }
                 self.shelfItems = items
             }
         }
@@ -375,6 +416,7 @@ public final class WorkspaceViewModel {
     public func shutdown() {
         for task in scanTasks.values { task.cancel() }
         for task in folderSizeTasks.values { task.cancel() }
+        for task in folderSizeFlushTasks.values { task.cancel() }
         for task in gitTasks.values { task.cancel() }
         for task in watchTasks.values { task.cancel() }
         for task in watchDebounceTasks.values { task.cancel() }
@@ -385,8 +427,23 @@ public final class WorkspaceViewModel {
         statusClearTask?.cancel()
         toastClearTask?.cancel()
         progressClearTask?.cancel()
+
+        // Resume any pending conflict continuations with `.skip` so tasks never leak on teardown
+        if let activeCont = activeConflictContinuation {
+            activeConflict = nil
+            activeConflictTransferID = nil
+            activeConflictContinuation = nil
+            activeCont.resume(returning: ConflictDecision(resolution: .skip, applyToAll: true))
+        }
+        while !queuedConflicts.isEmpty {
+            let entry = queuedConflicts.removeFirst()
+            entry.continuation.resume(returning: ConflictDecision(resolution: .skip, applyToAll: true))
+        }
+        stickyConflictByTransfer.removeAll()
+
+        let watcherRef = services.watcher
         Task {
-            await services.watcher.stopAll()
+            await watcherRef.stopAll()
         }
     }
 
@@ -486,6 +543,27 @@ public final class WorkspaceViewModel {
         tabsBySlot[slot] = list
     }
 
+    /// Immediately clears stale rows, sizes, git status, rename editors, and error state when a pane changes directory.
+    private func clearPaneItemsForDirectoryTransition(in slot: PaneSlot) {
+        folderSizeTasks[slot]?.cancel()
+        folderSizeFlushTasks[slot]?.cancel()
+        pendingFolderSizesBySlot.removeValue(forKey: slot)
+        gitTasks[slot]?.cancel()
+
+        var state = paneStates[slot] ?? PaneRuntimeState()
+        state.rawItems = []
+        state.displayedItems = []
+        state.totalCount = 0
+        state.hiddenCount = 0
+        state.folderSizes = [:]
+        state.maxSiblingLogicalBytes = 0
+        state.gitStatus = nil
+        state.errorMessage = nil
+        state.inlineRenameTargetURL = nil
+        state.scrollToURL = nil
+        paneStates[slot] = state
+    }
+
     // MARK: - Multi-Pane Layout & Focus (`0ms` Transitions)
 
     public func setLayout(_ newLayout: PaneLayout) {
@@ -499,7 +577,6 @@ public final class WorkspaceViewModel {
                 activeSlot = newLayout.visibleSlots.first ?? .primary
             }
             for slot in newLayout.visibleSlots where !previousSlots.contains(slot) {
-                // Seed newly revealed pane from active pane directory if still untouched
                 if (paneStates[slot]?.rawItems.isEmpty ?? true) {
                     reloadDirectory(in: slot, preserveSelection: true)
                 }
@@ -528,7 +605,13 @@ public final class WorkspaceViewModel {
 
     // MARK: - Per-Pane Multi-Tab Management (`Cmd+T`, `Cmd+W`, `Ctrl+Tab`)
 
-    public func createNewTab(in slot: PaneSlot? = nil, directoryURL: URL? = nil, selectNewTab: Bool = true) {
+    @discardableResult
+    public func createNewTab(
+        in slot: PaneSlot? = nil,
+        directoryURL: URL? = nil,
+        selectNewTab: Bool = true,
+        revealTargets: Set<URL> = []
+    ) -> PaneTabModel {
         let targetSlot = slot ?? activeSlot
         let baseTab = activeTab(for: targetSlot)
         let dir = (directoryURL ?? baseTab.directoryURL).standardizedFileURL
@@ -539,6 +622,13 @@ public final class WorkspaceViewModel {
             viewMode: savedView?.viewMode ?? baseTab.viewMode,
             sortDescriptor: savedView?.sortDescriptor ?? baseTab.sortDescriptor
         )
+
+        if !revealTargets.isEmpty {
+            let key = PendingRevealKey(slot: targetSlot, tabID: newTab.id, directoryURL: dir)
+            pendingRevealTable[key] = revealTargets
+        }
+
+        let previousDir = baseTab.directoryURL.standardizedFileURL
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -551,16 +641,19 @@ public final class WorkspaceViewModel {
             }
         }
         if selectNewTab {
+            if previousDir != dir {
+                clearPaneItemsForDirectoryTransition(in: targetSlot)
+            }
             applyStoredColumns(for: dir, in: targetSlot)
             reloadDirectory(in: targetSlot, preserveSelection: false)
         }
+        return newTab
     }
 
     public func closeTab(id: UUID? = nil, in slot: PaneSlot? = nil) {
         let targetSlot = slot ?? activeSlot
         guard var list = tabsBySlot[targetSlot] else { return }
         if list.count <= 1 {
-            // If closing last tab in a secondary pane, collapse or reset cleanly
             if layout != .single && targetSlot != .primary && layout.paneCount == 2 {
                 setLayout(.single)
             }
@@ -576,6 +669,10 @@ public final class WorkspaceViewModel {
             showTransientStatus("Tab is pinned — unpin before closing with ⌘W")
             return
         }
+        let removedTabID = list[removeIdx].id
+        pendingRevealTable = pendingRevealTable.filter { $0.key.tabID != removedTabID }
+        let oldDir = activeTab(for: targetSlot).directoryURL.standardizedFileURL
+
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -585,35 +682,53 @@ public final class WorkspaceViewModel {
             let nextIdx = min(max(0, currentIdx >= removeIdx ? currentIdx - 1 : currentIdx), list.count - 1)
             activeTabIndexBySlot[targetSlot] = nextIdx
         }
-        applyStoredColumns(for: activeTab(for: targetSlot).directoryURL, in: targetSlot)
+        let newDir = activeTab(for: targetSlot).directoryURL.standardizedFileURL
+        if newDir != oldDir {
+            clearPaneItemsForDirectoryTransition(in: targetSlot)
+        }
+        applyStoredColumns(for: newDir, in: targetSlot)
         reloadDirectory(in: targetSlot, preserveSelection: true)
     }
 
     public func selectTab(id: UUID, in slot: PaneSlot) {
         guard let list = tabsBySlot[slot],
               let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        let oldDir = activeTab(for: slot).directoryURL.standardizedFileURL
+        var didSwitchTab = false
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             activeSlot = slot
             isEditingAddressBar = false
-            guard activeTabIndexBySlot[slot] != idx else { return }
-            activeTabIndexBySlot[slot] = idx
+            if activeTabIndexBySlot[slot] != idx {
+                activeTabIndexBySlot[slot] = idx
+                didSwitchTab = true
+            }
         }
-        applyStoredColumns(for: activeTab(for: slot).directoryURL, in: slot)
+        guard didSwitchTab else { return }
+        let newDir = activeTab(for: slot).directoryURL.standardizedFileURL
+        if newDir != oldDir {
+            clearPaneItemsForDirectoryTransition(in: slot)
+        }
+        applyStoredColumns(for: newDir, in: slot)
         reloadDirectory(in: slot, preserveSelection: true)
     }
 
     public func selectNextTabInActivePane() {
         let list = tabs(for: activeSlot)
         guard list.count > 1 else { return }
+        let oldDir = activeTab(for: activeSlot).directoryURL.standardizedFileURL
         let nextIdx = (activeTabIndex(for: activeSlot) + 1) % list.count
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             activeTabIndexBySlot[activeSlot] = nextIdx
         }
-        applyStoredColumns(for: activeTab(for: activeSlot).directoryURL, in: activeSlot)
+        let newDir = activeTab(for: activeSlot).directoryURL.standardizedFileURL
+        if newDir != oldDir {
+            clearPaneItemsForDirectoryTransition(in: activeSlot)
+        }
+        applyStoredColumns(for: newDir, in: activeSlot)
         reloadDirectory(in: activeSlot, preserveSelection: true)
     }
 
@@ -628,8 +743,15 @@ public final class WorkspaceViewModel {
         guard let list = tabsBySlot[slot] else { return }
         let filtered = list.filter { $0.id == id || $0.isPinned }
         guard !filtered.isEmpty else { return }
+        let keptIDs = Set(filtered.map(\.id))
+        pendingRevealTable = pendingRevealTable.filter { keptIDs.contains($0.key.tabID) }
+        let oldDir = activeTab(for: slot).directoryURL.standardizedFileURL
         tabsBySlot[slot] = filtered
         activeTabIndexBySlot[slot] = filtered.firstIndex(where: { $0.id == id }) ?? 0
+        let newDir = activeTab(for: slot).directoryURL.standardizedFileURL
+        if newDir != oldDir {
+            clearPaneItemsForDirectoryTransition(in: slot)
+        }
         reloadDirectory(in: slot, preserveSelection: true)
     }
 
@@ -646,27 +768,25 @@ public final class WorkspaceViewModel {
 
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: standardized.path, isDirectory: &isDir), !isDir.boolValue {
-            // Destination is a file: open parent folder and select/scroll to the file!
             let parent = standardized.deletingLastPathComponent().standardizedFileURL
             navigate(to: parent, in: targetSlot, inNewTab: inNewTab, revealTargets: [standardized])
             return
         }
 
         if inNewTab {
-            if !revealTargets.isEmpty {
-                pendingRevealBySlot[targetSlot] = revealTargets
-            }
-            createNewTab(in: targetSlot, directoryURL: standardized, selectNewTab: true)
+            createNewTab(
+                in: targetSlot,
+                directoryURL: standardized,
+                selectNewTab: true,
+                revealTargets: revealTargets
+            )
             return
         }
 
-        let previousDir = activeTab(for: targetSlot).directoryURL
+        let currentTabBefore = activeTab(for: targetSlot)
+        let previousDir = currentTabBefore.directoryURL.standardizedFileURL
         isEditingAddressBar = false
         paneStates[targetSlot]?.inlineRenameTargetURL = nil
-
-        if !revealTargets.isEmpty {
-            pendingRevealBySlot[targetSlot] = revealTargets
-        }
 
         if previousDir == standardized {
             if !revealTargets.isEmpty {
@@ -677,19 +797,32 @@ public final class WorkspaceViewModel {
             return
         }
 
+        // Clear stale rows & selection immediately before starting scan of new directory
+        clearPaneItemsForDirectoryTransition(in: targetSlot)
+
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             mutateActiveTab(in: targetSlot) { tab in
                 tab.navigate(to: standardized)
+                // Do not pre-select `lastExitedChildURL` until confirmed in scanned snapshot
+                tab.selectedURLs = []
+                tab.focusedURL = nil
                 if let saved = directoryViewStore[standardized.path] {
                     tab.viewMode = saved.viewMode
                     tab.sortDescriptor = saved.sortDescriptor
                 }
             }
         }
+
+        if !revealTargets.isEmpty {
+            let updatedTab = activeTab(for: targetSlot)
+            let key = PendingRevealKey(slot: targetSlot, tabID: updatedTab.id, directoryURL: standardized)
+            pendingRevealTable[key] = revealTargets
+        }
+
         applyStoredColumns(for: standardized, in: targetSlot)
-        reloadDirectory(in: targetSlot, preserveSelection: true)
+        reloadDirectory(in: targetSlot, preserveSelection: false)
 
         // Dual/Multi-Pane Sync Browsing propagation
         if syncBrowsingEnabled && !isSyncNavigating && layout.paneCount >= 2 {
@@ -700,12 +833,15 @@ public final class WorkspaceViewModel {
     public func navigateBack(in slot: PaneSlot? = nil) {
         let targetSlot = slot ?? activeSlot
         var moved = false
-        let oldDir = activeTab(for: targetSlot).directoryURL
+        let oldDir = activeTab(for: targetSlot).directoryURL.standardizedFileURL
         mutateActiveTab(in: targetSlot) { tab in
             moved = tab.goBack()
         }
         guard moved else { return }
-        let newDir = activeTab(for: targetSlot).directoryURL
+        let newDir = activeTab(for: targetSlot).directoryURL.standardizedFileURL
+        if newDir != oldDir {
+            clearPaneItemsForDirectoryTransition(in: targetSlot)
+        }
         applyStoredColumns(for: newDir, in: targetSlot)
         reloadDirectory(in: targetSlot, preserveSelection: false)
         if syncBrowsingEnabled && !isSyncNavigating && layout.paneCount >= 2 {
@@ -716,12 +852,15 @@ public final class WorkspaceViewModel {
     public func navigateForward(in slot: PaneSlot? = nil) {
         let targetSlot = slot ?? activeSlot
         var moved = false
-        let oldDir = activeTab(for: targetSlot).directoryURL
+        let oldDir = activeTab(for: targetSlot).directoryURL.standardizedFileURL
         mutateActiveTab(in: targetSlot) { tab in
             moved = tab.goForward()
         }
         guard moved else { return }
-        let newDir = activeTab(for: targetSlot).directoryURL
+        let newDir = activeTab(for: targetSlot).directoryURL.standardizedFileURL
+        if newDir != oldDir {
+            clearPaneItemsForDirectoryTransition(in: targetSlot)
+        }
         applyStoredColumns(for: newDir, in: targetSlot)
         reloadDirectory(in: targetSlot, preserveSelection: false)
         if syncBrowsingEnabled && !isSyncNavigating && layout.paneCount >= 2 {
@@ -749,12 +888,10 @@ public final class WorkspaceViewModel {
             var targetSiblingURL: URL?
 
             if oldDir.deletingLastPathComponent().standardizedFileURL == newDir {
-                // Ascended one level
                 if siblingDir.path != "/" {
                     targetSiblingURL = siblingDir.deletingLastPathComponent().standardizedFileURL
                 }
             } else if newPath.hasPrefix(oldPath == "/" ? "/" : oldPath + "/") {
-                // Descended into relative child path
                 let relative = String(newPath.dropFirst(oldPath == "/" ? 1 : oldPath.count + 1))
                 let candidate = siblingDir.appendingPathComponent(relative, isDirectory: true).standardizedFileURL
                 var isDir: ObjCBool = false
@@ -764,11 +901,14 @@ public final class WorkspaceViewModel {
             }
 
             if let targetSiblingURL, targetSiblingURL != siblingDir {
+                clearPaneItemsForDirectoryTransition(in: siblingSlot)
                 mutateActiveTab(in: siblingSlot) { tab in
                     tab.navigate(to: targetSiblingURL)
+                    tab.selectedURLs = []
+                    tab.focusedURL = nil
                 }
                 applyStoredColumns(for: targetSiblingURL, in: siblingSlot)
-                reloadDirectory(in: siblingSlot, preserveSelection: true)
+                reloadDirectory(in: siblingSlot, preserveSelection: false)
             }
         }
     }
@@ -792,7 +932,6 @@ public final class WorkspaceViewModel {
             }
         }
 
-        // Group files by parent directory for Reveal
         var directoriesToOpen: [URL] = []
         var filesByParent: [URL: Set<URL>] = [:]
 
@@ -819,13 +958,37 @@ public final class WorkspaceViewModel {
     }
 
     private func applyRevealTargets(_ targets: Set<URL>, in slot: PaneSlot) {
-        let firstTarget = targets.first
-        mutateActiveTab(in: slot) { tab in
-            tab.selectedURLs = targets
-            tab.focusedURL = firstTarget
+        let tab = activeTab(for: slot)
+        let dir = tab.directoryURL.standardizedFileURL
+        let key = PendingRevealKey(slot: slot, tabID: tab.id, directoryURL: dir)
+        pendingRevealTable.removeValue(forKey: key)
+
+        let state = paneStates[slot] ?? PaneRuntimeState()
+        if state.isLoading || (state.rawItems.isEmpty && state.errorMessage == nil) {
+            // Snapshot not yet hydrated — store scoped pending reveal and scan!
+            pendingRevealTable[key] = targets
+            reloadDirectory(in: slot, preserveSelection: true)
+            return
+        }
+
+        let visibleURLs = Set(state.displayedItems.map(\.url))
+        let validTargets = targets.intersection(visibleURLs)
+        if validTargets.isEmpty {
+            // Target may have just been created on disk; queue scoped reveal and rescan once
+            pendingRevealTable[key] = targets
+            reloadDirectory(in: slot, preserveSelection: true)
+            return
+        }
+
+        let firstTarget = validTargets.first
+        mutateActiveTab(in: slot) { t in
+            t.selectedURLs = validTargets
+            t.focusedURL = firstTarget
         }
         paneStates[slot]?.scrollToURL = firstTarget
-        QuickLookPanelBridge.shared.updateSelection(Array(targets))
+        if slot == activeSlot {
+            QuickLookPanelBridge.shared.updateSelection(Array(validTargets))
+        }
     }
 
     // MARK: - Full Async Reactive Directory Pipeline
@@ -833,35 +996,42 @@ public final class WorkspaceViewModel {
     public func reloadDirectory(in slot: PaneSlot? = nil, preserveSelection: Bool = true) {
         let targetSlot = slot ?? activeSlot
         let tab = activeTab(for: targetSlot)
+        let expectedTabID = tab.id
         let directoryURL = tab.directoryURL.standardizedFileURL
 
         scanTasks[targetSlot]?.cancel()
         folderSizeTasks[targetSlot]?.cancel()
+        folderSizeFlushTasks[targetSlot]?.cancel()
+        pendingFolderSizesBySlot.removeValue(forKey: targetSlot)
         gitTasks[targetSlot]?.cancel()
+
+        let nextGeneration = (scanGenerationBySlot[targetSlot] ?? 0) &+ 1
+        scanGenerationBySlot[targetSlot] = nextGeneration
 
         paneStates[targetSlot, default: PaneRuntimeState()].isLoading = true
         paneStates[targetSlot]?.errorMessage = nil
 
         ensureDirectoryWatcher(for: directoryURL, in: targetSlot)
 
+        let scannerRef = services.scanner
         scanTasks[targetSlot] = Task { [weak self] in
-            guard let self else { return }
             do {
-                // Always scan with `includeHidden: true` so Status Bar knows exact hidden count
-                // and `Cmd+Shift+.` toggles hidden visibility in `0ms` with ZERO disk re-scan!
-                let snapshot = try await self.services.scanner.scanDirectory(
+                let snapshot = try await scannerRef.scanDirectory(
                     at: directoryURL,
                     includeHidden: true
                 )
-                guard !Task.isCancelled else { return }
-                guard self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL else { return }
+                guard let self, !Task.isCancelled else { return }
+                guard self.scanGenerationBySlot[targetSlot] == nextGeneration else { return }
+                let activeNow = self.activeTab(for: targetSlot)
+                guard activeNow.id == expectedTabID,
+                      activeNow.directoryURL.standardizedFileURL == directoryURL else { return }
 
                 var state = self.paneStates[targetSlot] ?? PaneRuntimeState()
                 state.rawItems = snapshot.items
                 state.scanDurationMicroseconds = snapshot.scanDurationMicroseconds
                 state.isLoading = false
+                state.errorMessage = nil
 
-                // Prune stale folder size entries not in this directory
                 let currentURLs = Set(snapshot.items.map(\.url))
                 state.folderSizes = state.folderSizes.filter { currentURLs.contains($0.key) }
                 if let renameURL = state.inlineRenameTargetURL, !currentURLs.contains(renameURL) {
@@ -871,26 +1041,36 @@ public final class WorkspaceViewModel {
                 self.paneStates[targetSlot] = state
                 self.recomputeDisplayedItems(in: targetSlot)
 
-                // Reconcile selection / reveal targets / `lastExitedChildURL`
+                let visibleURLs = Set(self.paneStates[targetSlot]?.displayedItems.map(\.url) ?? [])
+                let revealKey = PendingRevealKey(
+                    slot: targetSlot,
+                    tabID: expectedTabID,
+                    directoryURL: directoryURL
+                )
+
                 let currentTabNow = self.activeTab(for: targetSlot)
-                if let pending = self.pendingRevealBySlot.removeValue(forKey: targetSlot), !pending.isEmpty {
-                    let valid = pending.intersection(currentURLs)
-                    let target = valid.first ?? pending.first
+                if let pending = self.pendingRevealTable.removeValue(forKey: revealKey), !pending.isEmpty {
+                    let valid = pending.intersection(visibleURLs)
+                    let target = valid.first
                     self.mutateActiveTab(in: targetSlot) { t in
-                        t.selectedURLs = valid.isEmpty ? pending : valid
+                        t.selectedURLs = valid
                         t.focusedURL = target
                     }
                     self.paneStates[targetSlot]?.scrollToURL = target
-                } else if let exitedChild = currentTabNow.lastExitedChildURL, currentURLs.contains(exitedChild) {
+                    if targetSlot == self.activeSlot {
+                        QuickLookPanelBridge.shared.updateSelection(Array(valid))
+                    }
+                } else if let exitedChild = currentTabNow.lastExitedChildURL {
+                    let isVisible = visibleURLs.contains(exitedChild)
                     self.mutateActiveTab(in: targetSlot) { t in
-                        t.selectedURLs = [exitedChild]
-                        t.focusedURL = exitedChild
+                        t.selectedURLs = isVisible ? [exitedChild] : []
+                        t.focusedURL = isVisible ? exitedChild : nil
                         t.lastExitedChildURL = nil
                     }
-                    self.paneStates[targetSlot]?.scrollToURL = exitedChild
+                    self.paneStates[targetSlot]?.scrollToURL = isVisible ? exitedChild : nil
                 } else if preserveSelection {
-                    let validSelected = currentTabNow.selectedURLs.intersection(currentURLs)
-                    let validFocused = currentTabNow.focusedURL.flatMap { currentURLs.contains($0) ? $0 : nil }
+                    let validSelected = currentTabNow.selectedURLs.intersection(visibleURLs)
+                    let validFocused = currentTabNow.focusedURL.flatMap { visibleURLs.contains($0) ? $0 : nil }
                         ?? validSelected.first
                     self.mutateActiveTab(in: targetSlot) { t in
                         t.selectedURLs = validSelected
@@ -903,19 +1083,41 @@ public final class WorkspaceViewModel {
                     }
                 }
 
-                // Enrich Git badges asynchronously
                 if self.settings.showGitStatusBadges {
-                    self.startGitStatusEnrichment(for: directoryURL, in: targetSlot)
+                    self.startGitStatusEnrichment(
+                        for: directoryURL,
+                        in: targetSlot,
+                        expectedGeneration: nextGeneration
+                    )
                 }
 
-                // Stream async recursive folder sizes asynchronously
                 if self.settings.calculateFolderSizesAutomatically {
                     self.startFolderSizeStream(for: targetSlot, forceRefresh: false)
                 }
             } catch {
-                guard !Task.isCancelled else { return }
-                self.paneStates[targetSlot]?.isLoading = false
-                self.paneStates[targetSlot]?.errorMessage = error.localizedDescription
+                guard let self, !Task.isCancelled else { return }
+                guard self.scanGenerationBySlot[targetSlot] == nextGeneration else { return }
+                guard self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL else { return }
+
+                // Never leave stale rows from an older folder actionable under a failed scan!
+                var failedState = self.paneStates[targetSlot] ?? PaneRuntimeState()
+                failedState.rawItems = []
+                failedState.displayedItems = []
+                failedState.totalCount = 0
+                failedState.hiddenCount = 0
+                failedState.folderSizes = [:]
+                failedState.maxSiblingLogicalBytes = 0
+                failedState.gitStatus = nil
+                failedState.inlineRenameTargetURL = nil
+                failedState.scrollToURL = nil
+                failedState.isLoading = false
+                failedState.errorMessage = error.localizedDescription
+                self.paneStates[targetSlot] = failedState
+
+                self.mutateActiveTab(in: targetSlot) { t in
+                    t.selectedURLs = []
+                    t.focusedURL = nil
+                }
                 self.showTransientStatus(error.localizedDescription)
             }
         }
@@ -952,7 +1154,6 @@ public final class WorkspaceViewModel {
                 nonHiddenCounter += 1
             }
 
-            // Apply Finder tag filter if selected in Sidebar
             if let tagFilter = activeTagFilter {
                 let matchesTag = item.finderTags.contains { tag in
                     if tagFilter.color != .none {
@@ -963,17 +1164,14 @@ public final class WorkspaceViewModel {
                 if !matchesTag { continue }
             }
 
-            // Apply instant inline filter
             if !filterLower.isEmpty {
                 if !Self.fuzzyOrSubstringMatches(name: item.name, queryLower: filterLower) {
                     continue
                 }
             }
 
-            // Apply `0.45` alpha Cut pending state across ALL panes!
             item.cutState = cutSet.contains(item.url.standardizedFileURL) ? .cutPending : .normal
 
-            // Enrich Git badge (direct file match or aggregated descendant status for directories)
             if settings.showGitStatusBadges, !gitMap.isEmpty {
                 if let direct = gitMap[item.url.standardizedFileURL] {
                     item.gitStatus = direct
@@ -993,8 +1191,7 @@ public final class WorkspaceViewModel {
                 }
             }
 
-            // Apply calculated folder size if available
-            if item.isDirectory, let sizeBytes = state.folderSizes[item.url]?.logicalBytes {
+            if item.isDirectory, !item.isSymlink, let sizeBytes = state.folderSizes[item.url]?.logicalBytes {
                 item.size = sizeBytes
             }
 
@@ -1005,7 +1202,6 @@ public final class WorkspaceViewModel {
             working.append(item)
         }
 
-        // Re-normalize folder size proportions against `maxSiblingLogicalBytes`
         if maxBytes != state.maxSiblingLogicalBytes || settings.logarithmicFolderSizeBars {
             var updatedSizes: [URL: FolderSizeState] = [:]
             updatedSizes.reserveCapacity(state.folderSizes.count)
@@ -1029,12 +1225,31 @@ public final class WorkspaceViewModel {
 
         state.displayedItems = effectiveSort.sorted(working, folderSizes: state.folderSizes)
         paneStates[slot] = state
+
+        // Prune hidden / filtered-out items from selection so destructive commands never hit invisible items!
+        if !state.isLoading {
+            let visibleURLs = Set(state.displayedItems.map(\.url))
+            let prunedSelection = tab.selectedURLs.intersection(visibleURLs)
+            let prunedFocused: URL? = if let f = tab.focusedURL, visibleURLs.contains(f) {
+                f
+            } else {
+                prunedSelection.first
+            }
+            if prunedSelection != tab.selectedURLs || prunedFocused != tab.focusedURL {
+                mutateActiveTab(in: slot) { t in
+                    t.selectedURLs = prunedSelection
+                    t.focusedURL = prunedFocused
+                }
+                if slot == activeSlot {
+                    QuickLookPanelBridge.shared.updateSelection(Array(prunedSelection))
+                }
+            }
+        }
     }
 
     private static func fuzzyOrSubstringMatches(name: String, queryLower: String) -> Bool {
         let lowerName = name.lowercased()
         if lowerName.contains(queryLower) { return true }
-        // Subsequence fuzzy fallback
         var qIdx = queryLower.startIndex
         for ch in lowerName {
             if ch == queryLower[qIdx] {
@@ -1045,62 +1260,157 @@ public final class WorkspaceViewModel {
         return false
     }
 
-    private func startGitStatusEnrichment(for directoryURL: URL, in slot: PaneSlot) {
+    private func startGitStatusEnrichment(
+        for directoryURL: URL,
+        in slot: PaneSlot,
+        expectedGeneration: UInt64
+    ) {
         gitTasks[slot]?.cancel()
+        let gitRef = services.gitStatus
         gitTasks[slot] = Task { [weak self] in
-            guard let self else { return }
-            let status = await self.services.gitStatus.statusSummary(for: directoryURL)
-            guard !Task.isCancelled else { return }
+            let status = await gitRef.statusSummary(for: directoryURL)
+            guard let self, !Task.isCancelled else { return }
+            guard self.scanGenerationBySlot[slot] == expectedGeneration else { return }
             guard self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else { return }
             self.paneStates[slot]?.gitStatus = status
             self.recomputeDisplayedItems(in: slot)
         }
     }
 
+    // MARK: - 120Hz Coalesced Folder-Size Streaming (`~32ms` Flush, Symlinks Excluded)
+
     public func startFolderSizeStream(for slot: PaneSlot? = nil, forceRefresh: Bool = false) {
         let targetSlot = slot ?? activeSlot
         folderSizeTasks[targetSlot]?.cancel()
+        folderSizeFlushTasks[targetSlot]?.cancel()
+        pendingFolderSizesBySlot.removeValue(forKey: targetSlot)
 
         guard let state = paneStates[targetSlot] else { return }
         let directoryURL = activeTab(for: targetSlot).directoryURL.standardizedFileURL
+        let expectedGen = scanGenerationBySlot[targetSlot] ?? 0
+        // Exclude symlinks (`!isSymlink`) from automatic recursive folder sizing
         let folderURLs = state.displayedItems
-            .filter { $0.isDirectory && !$0.isPackage }
+            .filter { $0.isDirectory && !$0.isPackage && !$0.isSymlink }
             .map(\.url)
         guard !folderURLs.isEmpty else { return }
 
         let maxHint = state.maxSiblingLogicalBytes
+        let folderSizesRef = services.folderSizes
 
         folderSizeTasks[targetSlot] = Task { [weak self] in
-            guard let self else { return }
             if forceRefresh {
                 for url in folderURLs {
-                    await self.services.folderSizes.invalidate(at: url)
+                    guard !Task.isCancelled else { return }
+                    await folderSizesRef.invalidate(at: url)
                 }
             }
-            let stream = self.services.folderSizes.streamFolderSizes(
+            let stream = folderSizesRef.streamFolderSizes(
                 for: folderURLs,
                 maxSiblingHint: maxHint
             )
             for await (folderURL, sizeState) in stream {
-                guard !Task.isCancelled else { break }
-                guard self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL else { break }
-                let currentMax = max(
-                    self.paneStates[targetSlot]?.maxSiblingLogicalBytes ?? 0,
-                    sizeState.logicalBytes ?? 0
+                guard let self, !Task.isCancelled else { break }
+                guard self.scanGenerationBySlot[targetSlot] == expectedGen,
+                      self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL else {
+                    break
+                }
+                self.enqueueFolderSizeUpdate(
+                    url: folderURL,
+                    sizeState: sizeState,
+                    in: targetSlot,
+                    directoryURL: directoryURL,
+                    expectedGeneration: expectedGen
                 )
-                self.paneStates[targetSlot]?.folderSizes[folderURL] = sizeState.withMaxSibling(
-                    currentMax,
-                    logarithmic: self.settings.logarithmicFolderSizeBars
-                )
-                self.recomputeDisplayedItems(in: targetSlot)
+            }
+            if let self, !Task.isCancelled,
+               self.scanGenerationBySlot[targetSlot] == expectedGen,
+               self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL {
+                self.flushPendingFolderSizeUpdates(in: targetSlot)
             }
         }
+    }
+
+    private func enqueueFolderSizeUpdate(
+        url: URL,
+        sizeState: FolderSizeState,
+        in slot: PaneSlot,
+        directoryURL: URL,
+        expectedGeneration: UInt64
+    ) {
+        pendingFolderSizesBySlot[slot, default: [:]][url] = sizeState
+        guard folderSizeFlushTasks[slot] == nil else { return }
+
+        folderSizeFlushTasks[slot] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(32))
+            guard let self, !Task.isCancelled else { return }
+            self.folderSizeFlushTasks[slot] = nil
+            guard self.scanGenerationBySlot[slot] == expectedGeneration,
+                  self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
+                self.pendingFolderSizesBySlot.removeValue(forKey: slot)
+                return
+            }
+            self.flushPendingFolderSizeUpdates(in: slot)
+        }
+    }
+
+    private func flushPendingFolderSizeUpdates(in slot: PaneSlot) {
+        folderSizeFlushTasks[slot]?.cancel()
+        folderSizeFlushTasks[slot] = nil
+        guard let buffered = pendingFolderSizesBySlot.removeValue(forKey: slot),
+              !buffered.isEmpty,
+              var state = paneStates[slot] else {
+            return
+        }
+
+        for (url, sz) in buffered {
+            state.folderSizes[url] = sz
+        }
+
+        // Update item `.size` in-place and recompute `maxSiblingLogicalBytes` without full resort
+        // unless the active sort field is `.size`!
+        var maxBytes: Int64 = 0
+        for idx in state.displayedItems.indices {
+            if state.displayedItems[idx].isDirectory && !state.displayedItems[idx].isSymlink,
+               let known = state.folderSizes[state.displayedItems[idx].url]?.logicalBytes {
+                state.displayedItems[idx].size = known
+            }
+            if state.displayedItems[idx].size > maxBytes {
+                maxBytes = state.displayedItems[idx].size
+            }
+        }
+
+        var normalizedSizes: [URL: FolderSizeState] = [:]
+        normalizedSizes.reserveCapacity(state.folderSizes.count)
+        for (url, sz) in state.folderSizes {
+            normalizedSizes[url] = sz.withMaxSibling(
+                maxBytes,
+                logarithmic: settings.logarithmicFolderSizeBars
+            )
+        }
+        state.folderSizes = normalizedSizes
+        state.maxSiblingLogicalBytes = maxBytes
+
+        let tab = activeTab(for: slot)
+        if tab.sortDescriptor.field == .size {
+            var effectiveSort = tab.sortDescriptor
+            effectiveSort.foldersFirst = settings.foldersAlwaysOnTop
+            effectiveSort.naturalNumeric = settings.naturalNumericSorting
+            effectiveSort.treatPackagesAsFiles = settings.treatPackagesAsFiles
+            state.displayedItems = effectiveSort.sorted(
+                state.displayedItems,
+                folderSizes: state.folderSizes
+            )
+        }
+
+        paneStates[slot] = state
     }
 
     public func calculateAllFolderSizesNow() {
         startFolderSizeStream(for: activeSlot, forceRefresh: true)
         showTransientStatus("Calculating folder sizes…")
     }
+
+    // MARK: - FSEvents Live Watcher with Unioned 90ms Debounce Window
 
     private func ensureDirectoryWatcher(for directoryURL: URL, in slot: PaneSlot) {
         let standardized = directoryURL.standardizedFileURL
@@ -1109,23 +1419,26 @@ public final class WorkspaceViewModel {
         }
         watchTasks[slot]?.cancel()
         watchDebounceTasks[slot]?.cancel()
+        pendingWatchBatchBySlot.removeValue(forKey: slot)
+
         if let previous = watchedDirectoryBySlot[slot], previous != standardized {
             let stillWatchedElsewhere = layout.visibleSlots.contains { other in
                 other != slot && watchedDirectoryBySlot[other] == previous
             }
             if !stillWatchedElsewhere {
-                Task { [services] in
-                    await services.watcher.stopWatching(directory: previous)
+                let watcherRef = services.watcher
+                Task {
+                    await watcherRef.stopWatching(directory: previous)
                 }
             }
         }
         watchedDirectoryBySlot[slot] = standardized
 
+        let watcherRef = services.watcher
         watchTasks[slot] = Task { [weak self] in
-            guard let self else { return }
-            let stream = self.services.watcher.watch(directory: standardized)
+            let stream = watcherRef.watch(directory: standardized)
             for await event in stream {
-                guard !Task.isCancelled else { break }
+                guard let self, !Task.isCancelled else { break }
                 self.scheduleDebouncedAutoReload(for: slot, directoryURL: standardized, event: event)
             }
         }
@@ -1136,13 +1449,25 @@ public final class WorkspaceViewModel {
         directoryURL: URL,
         event: DirectoryChangeEvent
     ) {
+        var batch = pendingWatchBatchBySlot[slot] ?? PendingWatchBatch()
+        batch.affectedURLs.formUnion(event.affectedURLs.map(\.standardizedFileURL))
+        if event.flags.contains(.rootChanged) || event.flags.contains(.mustRescanSubdirectories) {
+            batch.requiresFullRescan = true
+        }
+        pendingWatchBatchBySlot[slot] = batch
+
         watchDebounceTasks[slot]?.cancel()
         watchDebounceTasks[slot] = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(90))
             guard let self, !Task.isCancelled else { return }
+            let consumed = self.pendingWatchBatchBySlot.removeValue(forKey: slot) ?? PendingWatchBatch()
             guard self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else { return }
+
             await self.services.gitStatus.invalidate(for: directoryURL)
-            for url in event.affectedURLs {
+            if consumed.requiresFullRescan || consumed.affectedURLs.isEmpty {
+                await self.services.folderSizes.invalidate(at: directoryURL)
+            }
+            for url in consumed.affectedURLs {
                 await self.services.folderSizes.invalidate(at: url)
             }
             self.reloadDirectory(in: slot, preserveSelection: true)
@@ -1283,6 +1608,7 @@ public final class WorkspaceViewModel {
             layout = workspace.layout
             syncBrowsingEnabled = workspace.syncBrowsingEnabled
             for (slot, savedTabs) in workspace.tabsBySlot where !savedTabs.isEmpty {
+                clearPaneItemsForDirectoryTransition(in: slot)
                 tabsBySlot[slot] = savedTabs
                 activeTabIndexBySlot[slot] = 0
             }
@@ -1383,7 +1709,7 @@ public final class WorkspaceViewModel {
         }
     }
 
-    // MARK: - True `Cmd+X` Cut, `Cmd+C` Copy & Bi-Directional `NSPasteboard` Sync
+    // MARK: - True `Cmd+X` Cut, `Cmd+C` Copy & Safe Process-Local Cut Ownership
 
     public func setClipboard(mode: ClipboardMode, urls: [URL]) {
         let cleaned = urls.map(\.standardizedFileURL)
@@ -1398,7 +1724,18 @@ public final class WorkspaceViewModel {
         if let encoded = try? JSONEncoder().encode(op) {
             pb.setData(encoded, forType: NSPasteboard.PasteboardType(ClipboardOperation.pasteboardTypeName))
         }
-        lastWrittenPasteboardChangeCount = pb.changeCount
+        let writtenChangeCount = pb.changeCount
+        lastWrittenPasteboardChangeCount = writtenChangeCount
+
+        if mode == .cut {
+            localCutAuthorization = LocalCutAuthorization(
+                operationID: UUID(),
+                pasteboardChangeCount: writtenChangeCount,
+                sourceURLs: cleaned
+            )
+        } else {
+            localCutAuthorization = nil
+        }
 
         recomputeAllVisiblePanes()
         let verb = mode == .cut ? "Cut" : "Copied"
@@ -1406,43 +1743,70 @@ public final class WorkspaceViewModel {
     }
 
     public func copySelectedItems() {
-        let urls = Array(currentTab.selectedURLs)
+        let urls = selectedItemsInActivePane.map(\.url)
         setClipboard(mode: .copy, urls: urls)
     }
 
     public func cutSelectedItems() {
-        let urls = Array(currentTab.selectedURLs)
+        let urls = selectedItemsInActivePane.map(\.url)
         setClipboard(mode: .cut, urls: urls)
     }
 
     public func cancelCut() {
-        guard clipboardOperation?.isCut == true else { return }
+        guard localCutAuthorization != nil || clipboardOperation?.isCut == true else { return }
+        let priorAuth = localCutAuthorization
+        localCutAuthorization = nil
         clipboardOperation = nil
+
+        // Rewrite `NSPasteboard.general` to plain copied NSURLs (without cut marker) if still ours,
+        // guaranteeing `Esc` followed by `Cmd+V` never moves files!
+        if let auth = priorAuth {
+            let pb = NSPasteboard.general
+            if pb.changeCount == auth.pasteboardChangeCount {
+                pb.clearContents()
+                pb.writeObjects(auth.sourceURLs.map { $0 as NSURL })
+                lastWrittenPasteboardChangeCount = pb.changeCount
+                clipboardOperation = .copy(auth.sourceURLs)
+            }
+        }
+
         recomputeAllVisiblePanes()
         showTransientStatus("Cancelled cut")
     }
 
-    private func activeCutURLSet() -> Set<URL> {
-        let pb = NSPasteboard.general
-        if lastWrittenPasteboardChangeCount != -1 && pb.changeCount != lastWrittenPasteboardChangeCount {
-            // External app wrote to pasteboard after our cut -> clear stale cut dimming
-            return []
-        }
-        return clipboardOperation?.cutURLSet ?? []
+    public var hasActiveAuthorizedCut: Bool {
+        !activeCutURLSet().isEmpty
     }
 
-    private func resolvePasteboardClipboardOperation(forceMove: Bool) -> ClipboardOperation? {
-        let pb = NSPasteboard.general
-        let customType = NSPasteboard.PasteboardType(ClipboardOperation.pasteboardTypeName)
+    public var activeAuthorizedCutCount: Int {
+        activeCutURLSet().count
+    }
 
-        if pb.changeCount == lastWrittenPasteboardChangeCount, let op = clipboardOperation {
-            return forceMove ? .cut(op.sourceURLs) : op
+    private func activeCutURLSet() -> Set<URL> {
+        guard let auth = localCutAuthorization else { return [] }
+        let pb = NSPasteboard.general
+        if pb.changeCount != auth.pasteboardChangeCount {
+            return []
+        }
+        return Set(auth.sourceURLs)
+    }
+
+    /// Resolves clipboard operation for `Cmd+V` / `Option+Cmd+V`.
+    /// `.cut` moves are strictly authorized ONLY by in-process `localCutAuthorization`
+    /// (or explicit user `forceMove` `Option+Cmd+V`) — external pasteboard payloads can NEVER trigger moves!
+    private func resolvePasteboardClipboardOperation(
+        forceMove: Bool
+    ) -> (operation: ClipboardOperation, matchedCutAuth: LocalCutAuthorization?)? {
+        let pb = NSPasteboard.general
+
+        if let auth = localCutAuthorization, pb.changeCount == auth.pasteboardChangeCount {
+            return (.cut(auth.sourceURLs), auth)
         }
 
-        if let data = pb.data(forType: customType),
-           let decoded = try? JSONDecoder().decode(ClipboardOperation.self, from: data),
-           !decoded.sourceURLs.isEmpty {
-            return forceMove ? .cut(decoded.sourceURLs) : decoded
+        if pb.changeCount == lastWrittenPasteboardChangeCount,
+           let op = clipboardOperation,
+           !op.sourceURLs.isEmpty {
+            return (forceMove ? .cut(op.sourceURLs) : .copy(op.sourceURLs), nil)
         }
 
         let externalURLs = (pb.readObjects(
@@ -1451,22 +1815,25 @@ public final class WorkspaceViewModel {
         ) as? [URL])?.map(\.standardizedFileURL) ?? []
 
         guard !externalURLs.isEmpty else { return nil }
-        return forceMove ? .cut(externalURLs) : .copy(externalURLs)
+        return (forceMove ? .cut(externalURLs) : .copy(externalURLs), nil)
     }
 
     public func pasteIntoDirectory(_ destinationDirectory: URL? = nil, forceMove: Bool = false) {
         let targetDir = (destinationDirectory ?? currentDirectoryURL).standardizedFileURL
-        guard let op = resolvePasteboardClipboardOperation(forceMove: forceMove) else {
+        guard let resolved = resolvePasteboardClipboardOperation(forceMove: forceMove) else {
             showTransientStatus("Clipboard has no files to paste")
             return
         }
+        let op = resolved.operation
+        let cutAuthSnapshot = resolved.matchedCutAuth
 
-        resetStickyConflictDecisions()
-        let conflictHandler = makeConflictHandler()
+        let transferID = UUID()
+        let conflictHandler = makeConflictHandler(transferID: transferID)
         let progressHandler = makeProgressHandler()
 
         Task { [weak self] in
             guard let self else { return }
+            defer { self.clearTransferConflictState(transferID) }
             do {
                 let results = try await self.services.fileOperations.executePaste(
                     op,
@@ -1474,11 +1841,16 @@ public final class WorkspaceViewModel {
                     conflictHandler: conflictHandler,
                     progressHandler: progressHandler
                 )
-                if op.isCut {
-                    self.clipboardOperation = nil
+                if let cutAuthSnapshot {
+                    if self.localCutAuthorization?.operationID == cutAuthSnapshot.operationID {
+                        self.localCutAuthorization = nil
+                        self.clipboardOperation = nil
+                    }
                     let pb = NSPasteboard.general
-                    pb.clearContents()
-                    self.lastWrittenPasteboardChangeCount = pb.changeCount
+                    if pb.changeCount == cutAuthSnapshot.pasteboardChangeCount {
+                        pb.clearContents()
+                        self.lastWrittenPasteboardChangeCount = pb.changeCount
+                    }
                 }
                 self.finishOperationProgress()
                 await self.refreshHistoryAndVisiblePanes(selecting: Set(results), inDirectory: targetDir)
@@ -1520,9 +1892,10 @@ public final class WorkspaceViewModel {
 
     public func startInlineRename(for url: URL? = nil, in slot: PaneSlot? = nil) {
         let targetSlot = slot ?? activeSlot
-        let target = url ?? activeTab(for: targetSlot).focusedURL ?? activeTab(for: targetSlot).selectedURLs.first
-        guard let target else { return }
-        paneStates[targetSlot]?.inlineRenameTargetURL = target
+        let visibleURLs = Set(paneStates[targetSlot]?.displayedItems.map(\.url) ?? [])
+        let candidate = url ?? activeTab(for: targetSlot).focusedURL ?? activeTab(for: targetSlot).selectedURLs.first
+        guard let candidate, visibleURLs.contains(candidate) else { return }
+        paneStates[targetSlot]?.inlineRenameTargetURL = candidate
     }
 
     public func cancelInlineRename(in slot: PaneSlot? = nil) {
@@ -1533,56 +1906,104 @@ public final class WorkspaceViewModel {
     public func commitInlineRename(url: URL, newName: String, in slot: PaneSlot? = nil) {
         let targetSlot = slot ?? activeSlot
         paneStates[targetSlot]?.inlineRenameTargetURL = nil
-        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != url.lastPathComponent else { return }
+
+        // Preserve legal leading/trailing spaces in macOS filenames; strip only CR/LF
+        let sanitized = newName
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        guard !sanitized.isEmpty,
+              sanitized != ".",
+              sanitized != "..",
+              !sanitized.contains("/"),
+              !sanitized.contains("\0") else {
+            if !sanitized.isEmpty {
+                showTransientStatus("Invalid filename")
+            }
+            return
+        }
+        guard sanitized != url.lastPathComponent else { return }
 
         Task { [weak self] in
             guard let self else { return }
             do {
-                let renamedURL = try await self.services.fileOperations.renameItem(at: url, to: trimmed)
+                let renamedURL = try await self.services.fileOperations.renameItem(at: url, to: sanitized)
                 await self.refreshHistoryAndVisiblePanes(
                     selecting: [renamedURL],
                     inDirectory: renamedURL.deletingLastPathComponent()
                 )
-                self.showTransientStatus("Renamed to “\(trimmed)”")
+                self.showTransientStatus("Renamed to “\(sanitized)”")
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
         }
     }
 
+    /// Computes whether a Sidebar/Breadcrumb file drop should Copy instead of Move.
+    /// Defaults cross-volume or unknown-volume drops to Copy unless Command is held; Option always forces Copy.
+    nonisolated public static func shouldCopyForDrop(
+        urls: [URL],
+        into destination: URL,
+        modifierFlags: NSEvent.ModifierFlags
+    ) -> Bool {
+        if modifierFlags.contains(.option) {
+            return true
+        }
+        if modifierFlags.contains(.command) {
+            return false
+        }
+        guard let destVolume = (try? destination.standardizedFileURL.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject else {
+            return true
+        }
+        for src in urls {
+            guard let srcVolume = (try? src.standardizedFileURL.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject,
+                  srcVolume.isEqual(destVolume) else {
+                return true
+            }
+        }
+        return false
+    }
+
     public func handleDrop(urls: [URL], into targetDirectory: URL, copyInsteadOfMove: Bool) {
-        let cleaned = urls.map(\.standardizedFileURL).filter {
-            $0 != targetDirectory.standardizedFileURL
-                && $0.deletingLastPathComponent().standardizedFileURL != targetDirectory.standardizedFileURL
+        let targetStandardized = targetDirectory.standardizedFileURL
+        let cleaned = urls.map(\.standardizedFileURL).filter { src in
+            // Block dropping a folder onto itself or into its own descendant
+            if src == targetStandardized || targetStandardized.path.hasPrefix(src.path + "/") {
+                return false
+            }
+            // Only skip same-parent drops on Move; Option-drag Copy in the same folder duplicates items!
+            if !copyInsteadOfMove && src.deletingLastPathComponent().standardizedFileURL == targetStandardized {
+                return false
+            }
+            return true
         }
         guard !cleaned.isEmpty else { return }
 
-        resetStickyConflictDecisions()
-        let conflictHandler = makeConflictHandler()
+        let transferID = UUID()
+        let conflictHandler = makeConflictHandler(transferID: transferID)
         let progressHandler = makeProgressHandler()
 
         Task { [weak self] in
             guard let self else { return }
+            defer { self.clearTransferConflictState(transferID) }
             do {
                 let results: [URL]
                 if copyInsteadOfMove {
                     results = try await self.services.fileOperations.copyItems(
                         from: cleaned,
-                        to: targetDirectory,
+                        to: targetStandardized,
                         conflictHandler: conflictHandler,
                         progressHandler: progressHandler
                     )
                 } else {
                     results = try await self.services.fileOperations.moveItems(
                         from: cleaned,
-                        to: targetDirectory,
+                        to: targetStandardized,
                         conflictHandler: conflictHandler,
                         progressHandler: progressHandler
                     )
                 }
                 self.finishOperationProgress()
-                await self.refreshHistoryAndVisiblePanes(selecting: Set(results), inDirectory: targetDirectory)
+                await self.refreshHistoryAndVisiblePanes(selecting: Set(results), inDirectory: targetStandardized)
                 self.showTransientStatus(
                     "\(copyInsteadOfMove ? "Copied" : "Moved") \(results.count) item\(results.count == 1 ? "" : "s")"
                 )
@@ -1603,7 +2024,6 @@ public final class WorkspaceViewModel {
     public func requestNewFile(in directoryURL: URL? = nil, template: NewFileTemplate? = nil) {
         let dir = (directoryURL ?? currentDirectoryURL).standardizedFileURL
         if let template {
-            // Instant creation from submenu + immediate inline stem rename!
             createItemNow(
                 named: disambiguatedName(base: template.defaultFilename, in: dir),
                 isFolder: false,
@@ -1627,8 +2047,10 @@ public final class WorkspaceViewModel {
         in directoryURL: URL,
         beginInlineRename: Bool = false
     ) {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let sanitized = name
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        guard !sanitized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
         Task { [weak self] in
             guard let self else { return }
@@ -1636,13 +2058,13 @@ public final class WorkspaceViewModel {
                 let createdURL: URL
                 if isFolder {
                     createdURL = try await self.services.fileOperations.createFolder(
-                        named: trimmed,
+                        named: sanitized,
                         in: directoryURL
                     )
                 } else {
                     let chosen = template ?? NewFileTemplate.builtInTemplates[0]
                     createdURL = try await self.services.fileOperations.createFile(
-                        named: trimmed,
+                        named: sanitized,
                         template: chosen,
                         in: directoryURL
                     )
@@ -1680,7 +2102,7 @@ public final class WorkspaceViewModel {
     }
 
     public func duplicateItems(_ urls: [URL]? = nil) {
-        let targets = urls ?? Array(currentTab.selectedURLs)
+        let targets = urls ?? selectedItemsInActivePane.map(\.url)
         guard !targets.isEmpty else { return }
         Task { [weak self] in
             guard let self else { return }
@@ -1707,7 +2129,7 @@ public final class WorkspaceViewModel {
     }
 
     public func moveToTrash(_ urls: [URL]? = nil) {
-        let targets = urls ?? Array(currentTab.selectedURLs)
+        let targets = urls ?? selectedItemsInActivePane.map(\.url)
         guard !targets.isEmpty else { return }
         Task { [weak self] in
             guard let self else { return }
@@ -1722,7 +2144,7 @@ public final class WorkspaceViewModel {
     }
 
     public func requestPermanentDelete(_ urls: [URL]? = nil) {
-        let targets = urls ?? Array(currentTab.selectedURLs)
+        let targets = urls ?? selectedItemsInActivePane.map(\.url)
         guard !targets.isEmpty else { return }
         if !settings.confirmPermanentDelete {
             confirmPermanentDelete(targets)
@@ -1765,6 +2187,22 @@ public final class WorkspaceViewModel {
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
+        }
+    }
+
+    /// Verifies `expectedRecordID` is still the latest undoable record before executing toast Undo!
+    public func undoOperationFromToast(expectedRecordID: UUID) {
+        Task { [weak self] in
+            guard let self else { return }
+            let history = await self.services.fileOperations.operationHistory()
+            self.operationHistory = history
+            guard let latest = history.first(where: { $0.isUndoable && !$0.wasUndone }),
+                  latest.id == expectedRecordID else {
+                self.dismissUndoToast()
+                self.showTransientStatus("Newer operation recorded — open Footprints (⌘Y) to review")
+                return
+            }
+            self.undoLastOperation()
         }
     }
 
@@ -1858,7 +2296,7 @@ public final class WorkspaceViewModel {
     }
 
     public func toggleQuickLook() {
-        let urls = Array(currentTab.selectedURLs)
+        let urls = selectedItemsInActivePane.map(\.url)
         guard !urls.isEmpty else { return }
         QuickLookPanelBridge.shared.togglePanel(for: urls)
     }
@@ -1915,10 +2353,8 @@ public final class WorkspaceViewModel {
         let targets: [URL]
         if let urls, !urls.isEmpty {
             targets = urls
-        } else if !currentTab.selectedURLs.isEmpty {
-            targets = currentPaneState.displayedItems
-                .map(\.url)
-                .filter { currentTab.selectedURLs.contains($0) }
+        } else if !selectedItemsInActivePane.isEmpty {
+            targets = selectedItemsInActivePane.map(\.url)
         } else {
             targets = [currentDirectoryURL]
         }
@@ -1947,7 +2383,7 @@ public final class WorkspaceViewModel {
     // MARK: - Stash Shelf Operations (`Shift+Cmd+S`, `Shift+Cmd+B`)
 
     public func stageToShelf(_ urls: [URL]? = nil) {
-        let targets = urls ?? Array(currentTab.selectedURLs)
+        let targets = urls ?? selectedItemsInActivePane.map(\.url)
         guard !targets.isEmpty else { return }
         if !settings.showStashShelf {
             var transaction = Transaction()
@@ -1981,10 +2417,11 @@ public final class WorkspaceViewModel {
 
     public func moveAllShelfItemsHere() {
         let dest = currentDirectoryURL
-        resetStickyConflictDecisions()
-        let conflictHandler = makeConflictHandler()
+        let transferID = UUID()
+        let conflictHandler = makeConflictHandler(transferID: transferID)
         Task { [weak self] in
             guard let self else { return }
+            defer { self.clearTransferConflictState(transferID) }
             do {
                 let moved = try await self.services.shelf.moveAll(
                     to: dest,
@@ -2002,10 +2439,11 @@ public final class WorkspaceViewModel {
 
     public func copyAllShelfItemsHere() {
         let dest = currentDirectoryURL
-        resetStickyConflictDecisions()
-        let conflictHandler = makeConflictHandler()
+        let transferID = UUID()
+        let conflictHandler = makeConflictHandler(transferID: transferID)
         Task { [weak self] in
             guard let self else { return }
+            defer { self.clearTransferConflictState(transferID) }
             do {
                 let copied = try await self.services.shelf.copyAll(
                     to: dest,
@@ -2053,8 +2491,9 @@ public final class WorkspaceViewModel {
         withTransaction(transaction) {
             isCommandPalettePresented = false
         }
-        Task { [services] in
-            await services.search.cancelActiveSearches()
+        let searchRef = services.search
+        Task {
+            await searchRef.cancelActiveSearches()
         }
     }
 
@@ -2091,18 +2530,17 @@ public final class WorkspaceViewModel {
 
         isSearching = true
         searchResults = []
+        let searchRef = services.search
 
         searchTask = Task { [weak self] in
-            guard let self else { return }
-            await self.services.search.cancelActiveSearches()
-            // Minimal 15ms coalesce so rapid typing doesn't spawn redundant processes
+            await searchRef.cancelActiveSearches()
             try? await Task.sleep(for: .milliseconds(15))
             guard !Task.isCancelled else { return }
 
             do {
                 var accumulated: [SearchResult] = []
-                for try await batch in self.services.search.search(parsed) {
-                    guard !Task.isCancelled else { break }
+                for try await batch in searchRef.search(parsed) {
+                    guard let self, !Task.isCancelled else { break }
                     accumulated.append(contentsOf: batch)
                     if accumulated.count > parsed.maxResults {
                         accumulated = Array(accumulated.prefix(parsed.maxResults))
@@ -2112,11 +2550,11 @@ public final class WorkspaceViewModel {
                         break
                     }
                 }
-                if !Task.isCancelled {
+                if let self, !Task.isCancelled {
                     self.isSearching = false
                 }
             } catch {
-                if !Task.isCancelled {
+                if let self, !Task.isCancelled {
                     self.isSearching = false
                 }
             }
@@ -2126,7 +2564,7 @@ public final class WorkspaceViewModel {
     public func executeShortcutAction(_ action: ShortcutActionID) {
         switch action {
         case .openOrEnter:
-            openItems(Array(currentTab.selectedURLs))
+            openItems(selectedItemsInActivePane.map(\.url))
         case .goToParentDirectory:
             navigateUp()
         case .navigateBack:
@@ -2224,69 +2662,72 @@ public final class WorkspaceViewModel {
         }
     }
 
-    // MARK: - Merge-First Async Continuation Conflict Resolution
+    // MARK: - Per-Transfer Isolated Merge-First Conflict Resolution
 
-    private func resetStickyConflictDecisions() {
-        stickyDirectoryConflictResolution = nil
-        stickyFileConflictResolution = nil
+    private func clearTransferConflictState(_ transferID: UUID) {
+        stickyConflictByTransfer.removeValue(forKey: transferID)
     }
 
-    public func makeConflictHandler() -> ConflictHandler {
+    public func makeConflictHandler(transferID: UUID = UUID()) -> ConflictHandler {
         return { [weak self] conflict in
             guard let self else {
                 return ConflictDecision(resolution: conflict.defaultResolution, applyToAll: false)
             }
-            return await self.promptForConflict(conflict)
+            return await self.promptForConflict(conflict, transferID: transferID)
         }
     }
 
-    public func promptForConflict(_ conflict: FileConflict) async -> ConflictDecision {
-        if conflict.isDirectoryConflict, let sticky = stickyDirectoryConflictResolution {
-            return ConflictDecision(resolution: sticky, applyToAll: true)
-        }
-        if !conflict.isDirectoryConflict, let sticky = stickyFileConflictResolution {
+    public func promptForConflict(_ conflict: FileConflict, transferID: UUID = UUID()) async -> ConflictDecision {
+        if let sticky = stickyResolution(for: conflict, transferID: transferID) {
             return ConflictDecision(resolution: sticky, applyToAll: true)
         }
 
         return await withCheckedContinuation { continuation in
             if activeConflict == nil && activeConflictContinuation == nil {
                 activeConflict = conflict
+                activeConflictTransferID = transferID
                 activeConflictContinuation = continuation
             } else {
-                queuedConflicts.append((conflict, continuation))
+                queuedConflicts.append((transferID: transferID, conflict: conflict, continuation: continuation))
             }
         }
+    }
+
+    private func stickyResolution(for conflict: FileConflict, transferID: UUID) -> ConflictResolution? {
+        guard let perTransfer = stickyConflictByTransfer[transferID] else { return nil }
+        return conflict.isDirectoryConflict ? perTransfer.directoryResolution : perTransfer.fileResolution
     }
 
     public func resolveActiveConflict(resolution: ConflictResolution, applyToAll: Bool) {
         guard let conflict = activeConflict,
               let continuation = activeConflictContinuation else { return }
+        let resolvedTransferID = activeConflictTransferID
 
-        if applyToAll {
+        if applyToAll, let resolvedTransferID {
+            var entry = stickyConflictByTransfer[resolvedTransferID] ?? TransferStickyResolutions()
             if conflict.isDirectoryConflict {
-                stickyDirectoryConflictResolution = resolution
+                entry.directoryResolution = resolution
             } else {
-                stickyFileConflictResolution = resolution
+                entry.fileResolution = resolution
             }
+            stickyConflictByTransfer[resolvedTransferID] = entry
         }
 
         activeConflict = nil
+        activeConflictTransferID = nil
         activeConflictContinuation = nil
         continuation.resume(returning: ConflictDecision(resolution: resolution, applyToAll: applyToAll))
 
-        // Drain or present next queued conflict
+        // Drain same-transfer sticky conflicts; present independent transfers cleanly!
         while !queuedConflicts.isEmpty {
-            let (nextConflict, nextCont) = queuedConflicts.removeFirst()
-            if nextConflict.isDirectoryConflict, let sticky = stickyDirectoryConflictResolution {
-                nextCont.resume(returning: ConflictDecision(resolution: sticky, applyToAll: true))
+            let next = queuedConflicts.removeFirst()
+            if let sticky = stickyResolution(for: next.conflict, transferID: next.transferID) {
+                next.continuation.resume(returning: ConflictDecision(resolution: sticky, applyToAll: true))
                 continue
             }
-            if !nextConflict.isDirectoryConflict, let sticky = stickyFileConflictResolution {
-                nextCont.resume(returning: ConflictDecision(resolution: sticky, applyToAll: true))
-                continue
-            }
-            activeConflict = nextConflict
-            activeConflictContinuation = nextCont
+            activeConflict = next.conflict
+            activeConflictTransferID = next.transferID
+            activeConflictContinuation = next.continuation
             break
         }
     }
@@ -2519,10 +2960,13 @@ public final class WorkspaceViewModel {
 
         let targetDirStandardized = targetDirectory?.standardizedFileURL
         for slot in layout.visibleSlots {
+            let tab = activeTab(for: slot)
+            let slotDir = tab.directoryURL.standardizedFileURL
             if let targetDirStandardized,
-               activeTab(for: slot).directoryURL.standardizedFileURL == targetDirStandardized,
+               slotDir == targetDirStandardized,
                !selectedURLs.isEmpty {
-                pendingRevealBySlot[slot] = selectedURLs
+                let key = PendingRevealKey(slot: slot, tabID: tab.id, directoryURL: slotDir)
+                pendingRevealTable[key] = selectedURLs
             }
             reloadDirectory(in: slot, preserveSelection: true)
         }

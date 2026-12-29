@@ -2,7 +2,7 @@ import Foundation
 import FinderPlusCore
 
 /// Persistent Stash Shelf (Drop Stack) actor supporting live `AsyncStream<[ShelfItem]>` broadcasts,
-/// deduplicated staging across directories, and 1-click batch `moveAll` / `copyAll`.
+/// deduplicated staging across directories, and concurrency-safe batch `moveAll` / `copyAll`.
 public actor ShelfService: ShelfServiceProtocol {
     private let storageFileURL: URL
     private var stagedItems: [ShelfItem] = []
@@ -90,16 +90,57 @@ public actor ShelfService: ShelfServiceProtocol {
         loadIfNeeded()
         guard !stagedItems.isEmpty else { return [] }
 
-        let urlsToMove = stagedItems.map(\.url)
+        // Snapshot `(id, url, originalInode)` BEFORE `await` so:
+        // 1. Items added concurrently while `moveItems` awaits conflict dialogs are NEVER dropped, and
+        // 2. Items skipped during conflict resolution (whose source remains intact at `url`) stay on the shelf!
+        struct SubmittedEntry {
+            let id: UUID
+            let url: URL
+            let preMoveStat: POSIXFileHelpers.StatMetadata?
+        }
+        let submitted: [SubmittedEntry] = stagedItems.map { item in
+            let cleanURL = item.url.standardizedFileURL
+            return SubmittedEntry(
+                id: item.id,
+                url: cleanURL,
+                preMoveStat: POSIXFileHelpers.lstatInfo(at: cleanURL)
+            )
+        }
+
+        let canonicalDestDir = destinationDirectory.resolvingSymlinksInPath().standardizedFileURL
         let movedURLs = try await fileOps.moveItems(
-            from: urlsToMove,
+            from: submitted.map(\.url),
             to: destinationDirectory,
             conflictHandler: conflictHandler,
             progressHandler: nil
         )
+        let movedStandardizedSet = Set(movedURLs.map(\.standardizedFileURL))
 
-        stagedItems.removeAll { !$0.isPinned }
-        persistAndBroadcast()
+        var movedItemIDs = Set<UUID>()
+        for entry in submitted {
+            let currentStat = POSIXFileHelpers.lstatInfo(at: entry.url)
+            let sameParentAsDestination = entry.url
+                .deletingLastPathComponent()
+                .resolvingSymlinksInPath()
+                .standardizedFileURL.path == canonicalDestDir.path
+
+            if sameParentAsDestination {
+                if movedStandardizedSet.contains(entry.url) {
+                    movedItemIDs.insert(entry.id)
+                }
+            } else if currentStat == nil {
+                // Source moved out of its original location!
+                movedItemIDs.insert(entry.id)
+            } else if let pre = entry.preMoveStat, let cur = currentStat, !pre.isSameInode(as: cur) {
+                movedItemIDs.insert(entry.id)
+            }
+        }
+
+        let beforeCount = stagedItems.count
+        stagedItems.removeAll { !$0.isPinned && movedItemIDs.contains($0.id) }
+        if stagedItems.count != beforeCount {
+            persistAndBroadcast()
+        }
         return movedURLs
     }
 
@@ -145,7 +186,6 @@ public actor ShelfService: ShelfServiceProtocol {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let decoded = try? decoder.decode([ShelfItem].self, from: data) {
-            // Deduplicate on load just in case external edits occurred.
             var seen = Set<URL>()
             stagedItems = decoded.filter { seen.insert($0.url.standardizedFileURL).inserted }
         }

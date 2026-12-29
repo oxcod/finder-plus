@@ -306,6 +306,8 @@ public struct BatchRenameSheetView: View {
 
     @ViewState private var editableRules: [EditableRule] = [EditableRule(kind: .findReplace)]
     @ViewState private var previewItems: [BatchRenamePreviewItem] = []
+    @ViewState private var previewGeneration: UInt64 = 0
+    @ViewState private var isCalculatingPreview: Bool = false
     @ViewState private var isApplying: Bool = false
 
     public init(request: BatchRenameRequest, viewModel: WorkspaceViewModel) {
@@ -317,7 +319,7 @@ public struct BatchRenameSheetView: View {
         let theme = viewModel.theme
         let changedCount = previewItems.filter(\.isChanged).count
         let conflictCount = previewItems.filter { $0.hasConflict || $0.validationError != nil }.count
-        let canApply = changedCount > 0 && conflictCount == 0 && !isApplying
+        let canApply = changedCount > 0 && conflictCount == 0 && !isApplying && !isCalculatingPreview
 
         VStack(alignment: .leading, spacing: 12) {
             // Header
@@ -576,11 +578,17 @@ public struct BatchRenameSheetView: View {
     }
 
     private func refreshPreview() async {
+        previewGeneration &+= 1
+        let expectedGeneration = previewGeneration
+        isCalculatingPreview = true
         let activeCoreRules = editableRules.filter(\.isEnabled).map { $0.toCoreRule() }
-        previewItems = await viewModel.services.batchRename.previewRename(
+        let computed = await viewModel.services.batchRename.previewRename(
             items: request.items,
             rules: activeCoreRules
         )
+        guard !Task.isCancelled, previewGeneration == expectedGeneration else { return }
+        previewItems = computed
+        isCalculatingPreview = false
     }
 
     private func applyBatchRename() {
@@ -737,8 +745,8 @@ public struct FileInfoSheetView: View {
     @Bindable var viewModel: WorkspaceViewModel
     @Environment(\.dismiss) private var dismiss
 
+    @ViewState private var currentItems: [FileItem]
     @ViewState private var posixOctalDraft: String = "644"
-    @ViewState private var selectedTags: Set<FinderTagColor> = []
     @ViewState private var selectedAlgorithm: ChecksumAlgorithm = .sha256
     @ViewState private var checksumResult: ChecksumResult?
     @ViewState private var isComputingChecksum: Bool = false
@@ -748,6 +756,7 @@ public struct FileInfoSheetView: View {
     public init(request: FileInfoRequest, viewModel: WorkspaceViewModel) {
         self.request = request
         self.viewModel = viewModel
+        self._currentItems = ViewState(initialValue: request.items)
     }
 
     public var body: some View {
@@ -806,7 +815,7 @@ public struct FileInfoSheetView: View {
 
                     Divider()
 
-                    // Finder Color Tags Editor
+                    // Finder Color Tags Editor (Preserves each item's own existing/custom tags!)
                     VStack(alignment: .leading, spacing: 6) {
                         Text("FINDER COLOR TAGS")
                             .font(.system(size: 10.5, weight: .semibold))
@@ -814,22 +823,22 @@ public struct FileInfoSheetView: View {
 
                         HStack(spacing: 8) {
                             ForEach([FinderTagColor.red, .orange, .yellow, .green, .blue, .purple, .gray], id: \.rawValue) { color in
-                                let active = selectedTags.contains(color)
+                                let allHaveColor = !currentItems.isEmpty && currentItems.allSatisfy { item in
+                                    item.finderTags.contains { $0.color == color }
+                                }
+                                let someHaveColor = currentItems.contains { item in
+                                    item.finderTags.contains { $0.color == color }
+                                }
                                 Button {
-                                    if active {
-                                        selectedTags.remove(color)
-                                    } else {
-                                        selectedTags.insert(color)
-                                    }
-                                    let tags = selectedTags.map { FinderTag(name: $0.displayName, color: $0) }
-                                    viewModel.setFinderTags(tags, for: request.items.map(\.url))
+                                    toggleColorTagPreservingPerItemTags(color)
                                 } label: {
                                     Circle()
                                         .fill(RGBAColor(hex: color.dotHex).swiftUIColor)
                                         .frame(width: 18, height: 18)
+                                        .opacity(someHaveColor && !allHaveColor ? 0.65 : 1.0)
                                         .overlay(
                                             Circle()
-                                                .strokeBorder(Color.white, lineWidth: active ? 2 : 0)
+                                                .strokeBorder(Color.white, lineWidth: allHaveColor ? 2 : (someHaveColor ? 1 : 0))
                                         )
                                 }
                                 .buttonStyle(.plain)
@@ -982,7 +991,35 @@ public struct FileInfoSheetView: View {
         .background(theme.surfaceElevated.swiftUIColor)
         .onAppear {
             posixOctalDraft = primary.permissions.octalString
-            selectedTags = Set(primary.finderTags.map(\.color).filter { $0 != .none })
+        }
+    }
+
+    private func toggleColorTagPreservingPerItemTags(_ color: FinderTagColor) {
+        let shouldRemove = !currentItems.isEmpty && currentItems.allSatisfy { item in
+            item.finderTags.contains { $0.color == color }
+        }
+        var updatedItems = currentItems
+        for idx in updatedItems.indices {
+            if shouldRemove {
+                updatedItems[idx].finderTags.removeAll { $0.color == color }
+            } else if !updatedItems[idx].finderTags.contains(where: { $0.color == color }) {
+                updatedItems[idx].finderTags.append(FinderTag(name: color.displayName, color: color))
+            }
+        }
+        currentItems = updatedItems
+        let snapshot = updatedItems
+        Task {
+            do {
+                for item in snapshot {
+                    try await viewModel.services.fileOperations.setFinderTags(item.finderTags, for: [item.url])
+                }
+                await viewModel.refreshHistoryAndVisiblePanes(
+                    selecting: Set(snapshot.map(\.url)),
+                    inDirectory: nil
+                )
+            } catch {
+                viewModel.showTransientStatus(error.localizedDescription)
+            }
         }
     }
 
@@ -1249,7 +1286,7 @@ public struct UndoToastOverlayView: View {
                 .lineLimit(1)
 
             Button("Undo ⌘Z") {
-                viewModel.undoLastOperation()
+                viewModel.undoOperationFromToast(expectedRecordID: record.id)
             }
             .buttonStyle(.borderedProminent)
             .tint(theme.accentPrimary.swiftUIColor)

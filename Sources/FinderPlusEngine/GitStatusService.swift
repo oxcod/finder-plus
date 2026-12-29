@@ -1,23 +1,82 @@
 import Darwin
+import Dispatch
 import Foundation
+import Synchronization
 import FinderPlusCore
+
+// MARK: - Cancellable Subprocess Handle
+
+private final class SubprocessHandle: Sendable {
+    private struct State: @unchecked Sendable {
+        var process: Process?
+        var isCancelled: Bool = false
+    }
+
+    private let state = Mutex(State())
+
+    var isCancelled: Bool {
+        state.withLock { $0.isCancelled }
+    }
+
+    func attach(_ process: Process) -> Bool {
+        let alreadyCancelled = state.withLock { current -> Bool in
+            if current.isCancelled {
+                return true
+            }
+            current.process = process
+            return false
+        }
+        if alreadyCancelled, process.isRunning {
+            process.terminate()
+        }
+        return !alreadyCancelled
+    }
+
+    func cancel() {
+        let proc = state.withLock { current -> Process? in
+            current.isCancelled = true
+            let p = current.process
+            current.process = nil
+            return p
+        }
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
+    }
+}
 
 // MARK: - GitStatusService
 
 /// Non-blocking Git repository status service with fast upward `.git` filesystem probing
-/// (zero process spawns outside git repos), `--porcelain=v2 -b -z` parsing, ancestor dirty-folder
-/// badge propagation, and short-TTL caching.
+/// (zero process spawns outside git repos), hardened `--porcelain=v2 -b -z` parsing,
+/// ancestor dirty-folder badge propagation, generation-guarded TTL caching, and zero cooperative-pool blocking.
 public actor GitStatusService: GitStatusServiceProtocol {
+    private static let subprocessQueue = DispatchQueue(
+        label: "com.finderplus.engine.git-subprocess",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
     private struct CacheEntry {
         let status: GitRepositoryStatus
         let fetchedAt: Date
+        let generation: UInt64
+    }
+
+    private struct InFlightEntry {
+        let id: UUID
+        let generation: UInt64
+        let handle: SubprocessHandle
+        let task: Task<GitRepositoryStatus?, Never>
     }
 
     public let gitExecutableURL: URL
     public let cacheTTLSeconds: TimeInterval
 
     private var cache: [URL: CacheEntry] = [:]
-    private var inFlight: [URL: Task<GitRepositoryStatus?, Never>] = [:]
+    private var inFlight: [URL: InFlightEntry] = [:]
+    private var repoGenerations: [URL: UInt64] = [:]
+    private var globalGeneration: UInt64 = 0
 
     public init(
         gitExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/git"),
@@ -37,29 +96,72 @@ public actor GitStatusService: GitStatusServiceProtocol {
         }
 
         let canonicalKey = rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let currentGen = effectiveGeneration(for: canonicalKey)
         let now = Date()
 
         if let cached = cache[canonicalKey],
+           cached.generation == currentGen,
            now.timeIntervalSince(cached.fetchedAt) <= cacheTTLSeconds {
             return Self.rebaseIfNeeded(cached.status, requestedRoot: rootURL)
         }
 
-        if let existingTask = inFlight[canonicalKey] {
-            guard let result = await existingTask.value else { return nil }
-            return Self.rebaseIfNeeded(result, requestedRoot: rootURL)
+        if let existing = inFlight[canonicalKey], existing.generation == currentGen {
+            if let result = await existing.task.value,
+               effectiveGeneration(for: canonicalKey) == existing.generation {
+                return Self.rebaseIfNeeded(result, requestedRoot: rootURL)
+            }
         }
 
+        let startGen = effectiveGeneration(for: canonicalKey)
+        let jobID = UUID()
+        let handle = SubprocessHandle()
         let gitURL = self.gitExecutableURL
-        let task = Task.detached(priority: .utility) { () -> GitRepositoryStatus? in
-            Self.fetchPorcelainV2StatusSync(gitExecutableURL: gitURL, repoRootURL: rootURL)
+
+        let task = Task<GitRepositoryStatus?, Never> {
+            await Self.runGitStatusOffCooperativePool(
+                gitExecutableURL: gitURL,
+                repoRootURL: rootURL,
+                handle: handle
+            )
         }
-        inFlight[canonicalKey] = task
+
+        inFlight[canonicalKey] = InFlightEntry(
+            id: jobID,
+            generation: startGen,
+            handle: handle,
+            task: task
+        )
 
         let computed = await task.value
-        inFlight.removeValue(forKey: canonicalKey)
+
+        // Only clear inFlight and publish to cache if generation was NOT invalidated while running!
+        if let active = inFlight[canonicalKey], active.id == jobID {
+            inFlight.removeValue(forKey: canonicalKey)
+        }
+
+        guard effectiveGeneration(for: canonicalKey) == startGen else {
+            // Generation changed due to `invalidate(for:)`: re-fetch fresh status once if not cancelled
+            if Task.isCancelled { return nil }
+            let freshGen = effectiveGeneration(for: canonicalKey)
+            if let freshCached = cache[canonicalKey], freshCached.generation == freshGen {
+                return Self.rebaseIfNeeded(freshCached.status, requestedRoot: rootURL)
+            }
+            let retryHandle = SubprocessHandle()
+            guard let fresh = await Self.runGitStatusOffCooperativePool(
+                gitExecutableURL: gitURL,
+                repoRootURL: rootURL,
+                handle: retryHandle
+            ) else {
+                return nil
+            }
+            if effectiveGeneration(for: canonicalKey) == freshGen {
+                cache[canonicalKey] = CacheEntry(status: fresh, fetchedAt: Date(), generation: freshGen)
+            }
+            return Self.rebaseIfNeeded(fresh, requestedRoot: rootURL)
+        }
 
         if let computed {
-            cache[canonicalKey] = CacheEntry(status: computed, fetchedAt: Date())
+            cache[canonicalKey] = CacheEntry(status: computed, fetchedAt: Date(), generation: startGen)
             return Self.rebaseIfNeeded(computed, requestedRoot: rootURL)
         }
         return nil
@@ -68,24 +170,85 @@ public actor GitStatusService: GitStatusServiceProtocol {
     public func invalidate(for directory: URL) async {
         if let rootURL = Self.probeRepositoryRootSync(for: directory) {
             let canonicalKey = rootURL.resolvingSymlinksInPath().standardizedFileURL
+            bumpGeneration(for: canonicalKey)
             cache.removeValue(forKey: canonicalKey)
             cache.removeValue(forKey: rootURL.standardizedFileURL)
-            if let task = inFlight.removeValue(forKey: canonicalKey) {
-                task.cancel()
+            if let running = inFlight.removeValue(forKey: canonicalKey) {
+                running.handle.cancel()
+                running.task.cancel()
             }
             return
         }
 
+        globalGeneration &+= 1
         let targetPath = directory.resolvingSymlinksInPath().standardizedFileURL.path
         let targetPrefix = targetPath.hasSuffix("/") ? targetPath : (targetPath + "/")
-        let matchingKeys = cache.keys.filter { key in
-            let kPath = key.path
-            let kPrefix = kPath.hasSuffix("/") ? kPath : (kPath + "/")
-            return kPath == targetPath || kPath.hasPrefix(targetPrefix) || targetPath.hasPrefix(kPrefix)
+
+        let matchingCacheKeys = cache.keys.filter { key in
+            Self.pathsOverlap(key.path, targetPath: targetPath, targetPrefix: targetPrefix)
         }
-        for key in matchingKeys {
+        for key in matchingCacheKeys {
+            bumpGeneration(for: key)
             cache.removeValue(forKey: key)
         }
+
+        let matchingFlightKeys = inFlight.keys.filter { key in
+            Self.pathsOverlap(key.path, targetPath: targetPath, targetPrefix: targetPrefix)
+        }
+        for key in matchingFlightKeys {
+            bumpGeneration(for: key)
+            if let running = inFlight.removeValue(forKey: key) {
+                running.handle.cancel()
+                running.task.cancel()
+            }
+        }
+    }
+
+    private func effectiveGeneration(for canonicalKey: URL) -> UInt64 {
+        (repoGenerations[canonicalKey] ?? 0) &+ globalGeneration
+    }
+
+    private func bumpGeneration(for canonicalKey: URL) {
+        repoGenerations[canonicalKey] = (repoGenerations[canonicalKey] ?? 0) &+ 1
+    }
+
+    private static func pathsOverlap(_ keyPath: String, targetPath: String, targetPrefix: String) -> Bool {
+        if keyPath == targetPath || keyPath.hasPrefix(targetPrefix) {
+            return true
+        }
+        let kPrefix = keyPath.hasSuffix("/") ? keyPath : (keyPath + "/")
+        return targetPath.hasPrefix(kPrefix)
+    }
+
+    // MARK: - Hardened Arguments & Sanitized Environment (Blocks `.git/config` `core.fsmonitor` / Hooks RCE!)
+
+    static func buildHardenedGitArguments(repoRootPath: String) -> [String] {
+        [
+            "--no-optional-locks",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "protocol.file.allow=never",
+            "-C", repoRootPath,
+            "status",
+            "--porcelain=v2",
+            "-b",
+            "-z",
+            "--untracked-files=all"
+        ]
+    }
+
+    static func buildSanitizedGitEnvironment() -> [String: String] {
+        var env: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "LC_ALL": "C.UTF-8"
+        ]
+        if let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty {
+            env["HOME"] = home
+        }
+        return env
     }
 
     // MARK: - Fast Upward `.git` Filesystem Probe (Zero Process Spawn!)
@@ -105,7 +268,6 @@ public actor GitStatusService: GitStatusServiceProtocol {
             let hasGit = gitMarkerPath.withCString { Darwin.lstat($0, &gitStat) == 0 }
             if hasGit {
                 let mode = gitStat.st_mode & S_IFMT
-                // Supports both standard `.git/` directories and git worktree/submodule `.git` files
                 if mode == S_IFDIR || mode == S_IFREG {
                     return URL(fileURLWithPath: currentPath, isDirectory: true).standardizedFileURL
                 }
@@ -119,33 +281,54 @@ public actor GitStatusService: GitStatusServiceProtocol {
         }
     }
 
-    // MARK: - Subprocess Execution & Porcelain v2 `-z` Parser
+    // MARK: - Non-Blocking Subprocess Execution on Dedicated GCD Queue
+
+    private static func runGitStatusOffCooperativePool(
+        gitExecutableURL: URL,
+        repoRootURL: URL,
+        handle: SubprocessHandle
+    ) async -> GitRepositoryStatus? {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                subprocessQueue.async {
+                    let status = fetchPorcelainV2StatusSync(
+                        gitExecutableURL: gitExecutableURL,
+                        repoRootURL: repoRootURL,
+                        handle: handle
+                    )
+                    continuation.resume(returning: status)
+                }
+            }
+        } onCancel: {
+            handle.cancel()
+        }
+    }
 
     private static func fetchPorcelainV2StatusSync(
         gitExecutableURL: URL,
-        repoRootURL: URL
+        repoRootURL: URL,
+        handle: SubprocessHandle
     ) -> GitRepositoryStatus? {
+        if handle.isCancelled {
+            return nil
+        }
         guard FileManager.default.isExecutableFile(atPath: gitExecutableURL.path) else {
             return nil
         }
 
         let process = Process()
         process.executableURL = gitExecutableURL
-        // `--no-optional-locks` ensures FinderPlus never contends on `.git/index.lock`!
-        process.arguments = [
-            "--no-optional-locks",
-            "-C", repoRootURL.path,
-            "status",
-            "--porcelain=v2",
-            "-b",
-            "-z",
-            "--untracked-files=all"
-        ]
+        process.arguments = buildHardenedGitArguments(repoRootPath: repoRootURL.path)
+        process.environment = buildSanitizedGitEnvironment()
         process.standardInput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
 
         let stdoutPipe = Pipe()
         process.standardOutput = stdoutPipe
+
+        guard handle.attach(process) else {
+            return nil
+        }
 
         do {
             try process.run()
@@ -159,7 +342,7 @@ public actor GitStatusService: GitStatusServiceProtocol {
 
         withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16_384) { buf in
             guard let base = buf.baseAddress else { return }
-            while true {
+            while !handle.isCancelled {
                 let n = Darwin.read(readFD, base, buf.count)
                 if n < 0 {
                     if Darwin.errno == EINTR { continue }
@@ -170,15 +353,20 @@ public actor GitStatusService: GitStatusServiceProtocol {
             }
         }
 
+        if handle.isCancelled && process.isRunning {
+            process.terminate()
+        }
         try? stdoutPipe.fileHandleForReading.close()
         process.waitUntilExit()
 
-        guard process.terminationStatus == 0 else {
+        guard !handle.isCancelled, process.terminationStatus == 0 else {
             return nil
         }
 
         return parsePorcelainV2NullDelimited(outputBytes, repoRootURL: repoRootURL)
     }
+
+    // MARK: - Porcelain v2 `-z` Parser
 
     static func parsePorcelainV2NullDelimited(
         _ bytes: [UInt8],
@@ -192,7 +380,9 @@ public actor GitStatusService: GitStatusServiceProtocol {
             }
             start = idx + 1
         }
-        if start < bytes.count, let trailing = String(bytes: bytes[start..<bytes.count], encoding: .utf8), !trailing.isEmpty {
+        if start < bytes.count,
+           let trailing = String(bytes: bytes[start..<bytes.count], encoding: .utf8),
+           !trailing.isEmpty {
             tokens.append(trailing)
         }
 
@@ -230,7 +420,6 @@ public actor GitStatusService: GitStatusServiceProtocol {
                         branchName = head
                     }
                 } else if entry.hasPrefix("# branch.ab ") {
-                    // Format: `# branch.ab +<ahead> -<behind>`
                     let abParts = entry.dropFirst("# branch.ab ".count).split(separator: " ")
                     for part in abParts {
                         if part.hasPrefix("+"), let val = Int(part.dropFirst()) {
@@ -269,7 +458,6 @@ public actor GitStatusService: GitStatusServiceProtocol {
             }
 
             if entry.hasPrefix("u ") {
-                // `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>` (11 fields, maxSplits: 10)
                 let parts = entry.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: true)
                 guard parts.count >= 11 else { continue }
                 let relPath = trimTrailingSlash(String(parts[10]))
@@ -287,9 +475,7 @@ public actor GitStatusService: GitStatusServiceProtocol {
             }
 
             if entry.hasPrefix("2 ") {
-                // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>\0`
                 let parts = entry.split(separator: " ", maxSplits: 9, omittingEmptySubsequences: true)
-                // Consume the paired `<origPath>` token emitted after `2 ... <path>\0`!
                 if index < tokens.count {
                     index += 1
                 }
@@ -318,7 +504,6 @@ public actor GitStatusService: GitStatusServiceProtocol {
             }
 
             if entry.hasPrefix("1 ") {
-                // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` (9 fields, maxSplits: 8)
                 let parts = entry.split(separator: " ", maxSplits: 8, omittingEmptySubsequences: true)
                 guard parts.count >= 9 else { continue }
                 let xy = Array(parts[1])
@@ -442,7 +627,6 @@ public actor GitStatusService: GitStatusServiceProtocol {
 
         guard status != .ignored && status != .unmodified else { return }
 
-        // Propagate dirty badge up every ancestor directory inside the repository root
         let rootPath = rootURL.path
         var ancestor = itemURL.deletingLastPathComponent().standardizedFileURL
         while ancestor.path.count >= rootPath.count && ancestor.path.hasPrefix(rootPath) {

@@ -14,6 +14,22 @@ public struct ThumbnailRequestToken: Hashable, Sendable {
     }
 }
 
+/// Value signature tracking `(url, modificationDate, logicalSize, pointSize)` so recycled cells automatically
+/// refresh their thumbnails whenever a file is modified or resized in-place.
+struct ThumbnailBindingSignature: Equatable, Sendable {
+    let url: URL
+    let modificationDate: Date
+    let logicalSize: Int64
+    let pointSize: CGFloat
+
+    init(item: FileItem, pointSize: CGFloat) {
+        self.url = item.url
+        self.modificationDate = item.modificationDate
+        self.logicalSize = item.logicalSize
+        self.pointSize = pointSize
+    }
+}
+
 /// Strict 16 MB bounded two-layer icon & QuickLook thumbnail pipeline (`ThemeTokens.thumbnailCacheMaxBytes`).
 ///
 /// - **Layer 0 (Synchronous, 0 Disk I/O)**: O(1) lookup by `item.iconDescriptor.genericCacheKey` backed by
@@ -38,6 +54,7 @@ public final class ThumbnailCacheManager {
     }
 
     private struct InFlightRequest {
+        let generationID: UUID
         let cacheKey: String
         let qlRequest: QLThumbnailGenerator.Request?
         let bundleTask: Task<Void, Never>?
@@ -79,7 +96,12 @@ public final class ThumbnailCacheManager {
     /// Returns a crisp vector/system icon immediately with zero per-file disk I/O on the 120Hz scroll path.
     public func genericIcon(for item: FileItem) -> NSImage {
         let descriptor = item.iconDescriptor
-        let key = descriptor.genericCacheKey
+        // Never use full-path `bundle:` keys inside `genericIconCache`; keep per-bundle rendered icons strictly in the 16 MB LRU.
+        let key: String = if descriptor.customBundleURL != nil {
+            "generic-pkg:\(descriptor.fileExtension == "app" ? "app" : "pkg"):\(descriptor.isSymlink ? "L" : "-")"
+        } else {
+            descriptor.genericCacheKey
+        }
 
         if let cached = genericIconCache[key] {
             return cached
@@ -109,13 +131,10 @@ public final class ThumbnailCacheManager {
         }()
 
         let baseIcon = NSWorkspace.shared.icon(for: utType)
-        // Do not freeze the generic fallback under a `bundle:` key so Layer-1 upgrades cleanly.
-        if descriptor.customBundleURL == nil {
-            if genericIconCache.count >= maxGenericEntries {
-                genericIconCache.removeAll(keepingCapacity: true)
-            }
-            genericIconCache[key] = baseIcon
+        if genericIconCache.count >= maxGenericEntries {
+            genericIconCache.removeAll(keepingCapacity: true)
         }
+        genericIconCache[key] = baseIcon
         return baseIcon
     }
 
@@ -189,11 +208,12 @@ public final class ThumbnailCacheManager {
             return token
         }
 
-        // Path A: `.app` or package bundle custom icon resolved off-main-thread.
+        let generationID = UUID()
+
+        // Path A: `.app` or package bundle custom icon resolved off-main-thread and stored strictly in the 16 MB LRU.
         if let bundleURL = item.iconDescriptor.customBundleURL {
             let pixelDim = Int(ceil(clampedPoints * resolvedScale))
             let bundlePath = bundleURL.path
-            let genericKey = item.iconDescriptor.genericCacheKey
             let task = Task.detached(priority: .utility) {
                 guard !Task.isCancelled else { return }
                 let cgImage: CGImage? = autoreleasepool {
@@ -205,7 +225,7 @@ public final class ThumbnailCacheManager {
                 await MainActor.run {
                     ThumbnailCacheManager.shared.completeRequest(
                         cacheKey: cacheKey,
-                        genericBundleKey: genericKey,
+                        generationID: generationID,
                         cgImage: cgImage,
                         pointSize: clampedPoints,
                         pixelWidth: pixelDim,
@@ -214,6 +234,7 @@ public final class ThumbnailCacheManager {
                 }
             }
             inFlightByKey[cacheKey] = InFlightRequest(
+                generationID: generationID,
                 cacheKey: cacheKey,
                 qlRequest: nil,
                 bundleTask: task,
@@ -233,6 +254,7 @@ public final class ThumbnailCacheManager {
         qlRequest.iconMode = true
 
         inFlightByKey[cacheKey] = InFlightRequest(
+            generationID: generationID,
             cacheKey: cacheKey,
             qlRequest: qlRequest,
             bundleTask: nil,
@@ -246,7 +268,7 @@ public final class ThumbnailCacheManager {
             Task { @MainActor in
                 ThumbnailCacheManager.shared.completeRequest(
                     cacheKey: cacheKey,
-                    genericBundleKey: nil,
+                    generationID: generationID,
                     cgImage: cgImage,
                     pointSize: clampedPoints,
                     pixelWidth: pxW,
@@ -298,16 +320,18 @@ public final class ThumbnailCacheManager {
 
     private func completeRequest(
         cacheKey: String,
-        genericBundleKey: String?,
+        generationID: UUID,
         cgImage: CGImage?,
         pointSize: CGFloat,
         pixelWidth: Int,
         pixelHeight: Int
     ) {
-        guard let finished = inFlightByKey.removeValue(forKey: cacheKey) else {
+        // Ignore stale completions from cancelled requests so a newer request for the same key is never evicted.
+        guard let current = inFlightByKey[cacheKey], current.generationID == generationID else {
             return
         }
-        for tokenID in finished.callbacks.keys {
+        inFlightByKey.removeValue(forKey: cacheKey)
+        for tokenID in current.callbacks.keys {
             keyByToken.removeValue(forKey: tokenID)
         }
 
@@ -332,11 +356,8 @@ public final class ThumbnailCacheManager {
         let byteCost = max(1_024, cgImage.bytesPerRow * cgImage.height)
 
         storeInLRU(image: image, key: cacheKey, byteCost: byteCost)
-        if let genericBundleKey, genericIconCache.count < maxGenericEntries {
-            genericIconCache[genericBundleKey] = image
-        }
 
-        for callback in finished.callbacks.values {
+        for callback in current.callbacks.values {
             callback(image)
         }
     }

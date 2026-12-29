@@ -480,7 +480,7 @@ public struct FinderPlusSidebarView: View {
     }
 
     private func handleFileDropOntoFolder(providers: [NSItemProvider], destination: URL) -> Bool {
-        let copyInsteadOfMove = NSEvent.modifierFlags.contains(.option)
+        let modifiers = NSEvent.modifierFlags
         Task {
             var urls: [URL] = []
             for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -489,6 +489,11 @@ public struct FinderPlusSidebarView: View {
                 }
             }
             if !urls.isEmpty {
+                let copyInsteadOfMove = WorkspaceViewModel.shouldCopyForDrop(
+                    urls: urls,
+                    into: destination,
+                    modifierFlags: modifiers
+                )
                 await MainActor.run {
                     viewModel.handleDrop(urls: urls, into: destination, copyInsteadOfMove: copyInsteadOfMove)
                 }

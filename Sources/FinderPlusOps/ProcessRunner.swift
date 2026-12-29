@@ -95,7 +95,6 @@ enum ProcessRunner {
             do {
                 try process.run()
             } catch {
-                // Close pipes so reader blocks exit cleanly if launch failed.
                 try? stdoutPipe.fileHandleForWriting.close()
                 try? stderrPipe.fileHandleForWriting.close()
                 continuation.resume(throwing: FinderPlusError.ioFailure(error.localizedDescription))
@@ -127,11 +126,13 @@ enum ProcessRunner {
 // MARK: - Low-Level POSIX Filesystem Helpers
 
 enum POSIXFileHelpers {
-    struct StatMetadata: Sendable {
+    struct StatMetadata: Sendable, Equatable {
         let device: dev_t
         let inode: ino_t
         let mode: mode_t
         let size: Int64
+        let mtimeSec: Int64
+        let mtimeNsec: Int64
         let modificationDate: Date
 
         var isDirectory: Bool { (mode & S_IFMT) == S_IFDIR }
@@ -146,21 +147,39 @@ enum POSIXFileHelpers {
     static func lstatInfo(at url: URL) -> StatMetadata? {
         var st = Darwin.stat()
         guard Darwin.lstat(url.path, &st) == 0 else { return nil }
+        let sec = Int64(st.st_mtimespec.tv_sec)
+        let nsec = Int64(st.st_mtimespec.tv_nsec)
         let modDate = Date(
-            timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)
-                + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+            timeIntervalSince1970: TimeInterval(sec) + TimeInterval(nsec) / 1_000_000_000.0
         )
         return StatMetadata(
             device: st.st_dev,
             inode: st.st_ino,
             mode: st.st_mode,
             size: Int64(st.st_size),
+            mtimeSec: sec,
+            mtimeNsec: nsec,
             modificationDate: modDate
         )
     }
 
     static func existsNoFollow(at url: URL) -> Bool {
         lstatInfo(at: url) != nil
+    }
+
+    static func captureManifestEntry(at url: URL) -> CreatedArtifactManifestEntry? {
+        let clean = url.standardizedFileURL
+        guard let st = lstatInfo(at: clean) else { return nil }
+        return CreatedArtifactManifestEntry(
+            url: clean,
+            isDirectory: st.isDirectory && !st.isSymlink,
+            isSymlink: st.isSymlink,
+            device: Int32(st.device),
+            inode: UInt64(st.inode),
+            size: st.size,
+            mtimeSec: st.mtimeSec,
+            mtimeNsec: st.mtimeNsec
+        )
     }
 
     static func validateFilename(_ name: String) throws {
@@ -277,7 +296,6 @@ enum POSIXFileHelpers {
         let fm = FileManager.default
         if let dstStat = lstatInfo(at: dst) {
             if srcStat.isSameInode(as: dstStat) {
-                // Case-only rename on case-insensitive APFS: execute two-step temp hop.
                 let parent = src.deletingLastPathComponent()
                 let tempURL = parent.appendingPathComponent(".fp-case-hop-\(UUID().uuidString)")
                 do {
@@ -381,7 +399,6 @@ enum POSIXFileHelpers {
                 finalized.append(entry)
             }
         } catch {
-            // Rollback finalized items back to temp, then all temps back to original sources.
             for entry in finalized.reversed() {
                 try? fm.moveItem(at: entry.destination, to: entry.temp)
             }

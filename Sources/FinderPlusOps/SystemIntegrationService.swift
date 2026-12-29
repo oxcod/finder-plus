@@ -55,10 +55,17 @@ public struct LiveSystemIntegrationBackend: SystemIntegrationBackendProtocol, Se
                 throw FinderPlusError.systemIntegrationFailed("Failed to write -g NSFileViewer: \(out.stderrString)")
             }
         } else {
-            _ = try? await ProcessRunner.run(
-                executableURL: URL(fileURLWithPath: "/usr/bin/defaults"),
-                arguments: ["delete", "-g", "NSFileViewer"]
-            )
+            if await readGlobalNSFileViewer() != nil {
+                let out = try await ProcessRunner.run(
+                    executableURL: URL(fileURLWithPath: "/usr/bin/defaults"),
+                    arguments: ["delete", "-g", "NSFileViewer"]
+                )
+                if out.terminationStatus != 0 {
+                    if await readGlobalNSFileViewer() != nil {
+                        throw FinderPlusError.systemIntegrationFailed("Failed to delete -g NSFileViewer: \(out.stderrString)")
+                    }
+                }
+            }
         }
         CFPreferencesAppSynchronize(kCFPreferencesAnyApplication)
     }
@@ -75,25 +82,41 @@ public struct LiveSystemIntegrationBackend: SystemIntegrationBackendProtocol, Se
     }
 
     public func writeDefaultFolderHandler(bundleID: String, appBundleURL: URL?) async throws {
-        let resolvedBundleURL: URL? = if bundleID == FinderReplacementStatus.appleFinderBundleIdentifier {
-            Self.appleFinderBundleURL
+        let resolvedBundleURL: URL?
+        if bundleID.caseInsensitiveCompare(FinderReplacementStatus.appleFinderBundleIdentifier) == .orderedSame {
+            resolvedBundleURL = Self.appleFinderBundleURL
+        } else if bundleID.caseInsensitiveCompare(FinderReplacementStatus.finderPlusBundleIdentifier) == .orderedSame {
+            resolvedBundleURL = appBundleURL ?? Self.locateInstalledFinderPlusBundle()
         } else {
-            appBundleURL ?? Self.locateInstalledFinderPlusBundle()
+            // Arbitrary third-party folder handler (e.g. from pre-activation backup): resolve by its own bundle ID,
+            // NEVER falling back to `locateInstalledFinderPlusBundle()`!
+            resolvedBundleURL = appBundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
         }
 
-        // 1. Register bundle in LaunchServices and invoke modern NSWorkspace default handler API if `.app` exists.
-        if let resolvedBundleURL, FileManager.default.fileExists(atPath: resolvedBundleURL.path) {
-            if FileManager.default.isExecutableFile(atPath: Self.lsregisterExecutableURL.path) {
-                _ = try? await ProcessRunner.run(
-                    executableURL: Self.lsregisterExecutableURL,
-                    arguments: ["-f", resolvedBundleURL.path]
-                )
-            }
-            try? await NSWorkspace.shared.setDefaultApplication(at: resolvedBundleURL, toOpen: .folder)
+        // 1. Require target `.app` bundle to exist on disk.
+        guard let resolvedBundleURL, FileManager.default.fileExists(atPath: resolvedBundleURL.path) else {
+            throw FinderPlusError.systemIntegrationFailed("Target bundle for \(bundleID) not found")
         }
 
-        // 2. Synchronize `com.apple.launchservices.secure.plist` `LSHandlers` entry for `public.folder`.
+        // 2. Register bundle in LaunchServices and invoke `NSWorkspace.setDefaultApplication` best-effort
+        // (macOS throws NSCocoaErrorDomain on `UTType.folder` from CLI/user-space even when LSHandlers succeeds).
+        if FileManager.default.isExecutableFile(atPath: Self.lsregisterExecutableURL.path) {
+            _ = try? await ProcessRunner.run(
+                executableURL: Self.lsregisterExecutableURL,
+                arguments: ["-f", resolvedBundleURL.path]
+            )
+        }
+        try? await NSWorkspace.shared.setDefaultApplication(at: resolvedBundleURL, toOpen: .folder)
+
+        // 3. Atomically synchronize `com.apple.launchservices.secure.plist` `LSHandlers` entry for `public.folder`
+        // and verify readback matches `bundleID`!
         try Self.updateLSHandlersPlist(bundleID: bundleID)
+        guard let verifiedBundleID = Self.readLSHandlersFolderBundleID(),
+              verifiedBundleID.caseInsensitiveCompare(bundleID) == .orderedSame else {
+            throw FinderPlusError.systemIntegrationFailed(
+                "LaunchServices public.folder handler verification failed for \(bundleID)"
+            )
+        }
     }
 
     public func readFinderBool(key: String) async -> Bool? {
@@ -125,10 +148,17 @@ public struct LiveSystemIntegrationBackend: SystemIntegrationBackendProtocol, Se
                 throw FinderPlusError.systemIntegrationFailed("Failed to update com.apple.finder \(key): \(out.stderrString)")
             }
         } else {
-            _ = try? await ProcessRunner.run(
-                executableURL: URL(fileURLWithPath: "/usr/bin/defaults"),
-                arguments: ["delete", "com.apple.finder", key]
-            )
+            if await readFinderBool(key: key) != nil {
+                let out = try await ProcessRunner.run(
+                    executableURL: URL(fileURLWithPath: "/usr/bin/defaults"),
+                    arguments: ["delete", "com.apple.finder", key]
+                )
+                if out.terminationStatus != 0 {
+                    if await readFinderBool(key: key) != nil {
+                        throw FinderPlusError.systemIntegrationFailed("Failed to delete com.apple.finder \(key): \(out.stderrString)")
+                    }
+                }
+            }
         }
         CFPreferencesAppSynchronize("com.apple.finder" as CFString)
     }
@@ -185,21 +215,38 @@ public struct LiveSystemIntegrationBackend: SystemIntegrationBackendProtocol, Se
         return nil
     }
 
-    private static func updateLSHandlersPlist(bundleID: String) throws {
-        let plistURL = launchServicesPlistURL
+    static func updateLSHandlersPlist(bundleID: String, at customPlistURL: URL? = nil) throws {
+        let plistURL = customPlistURL ?? launchServicesPlistURL
         let fm = FileManager.default
         try fm.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         var root: [String: Any] = [:]
-        if let existingData = try? Data(contentsOf: plistURL),
-           let parsed = try? PropertyListSerialization.propertyList(from: existingData, options: [], format: nil) as? [String: Any] {
-            root = parsed
+        if fm.fileExists(atPath: plistURL.path) {
+            let existingData: Data
+            do {
+                existingData = try Data(contentsOf: plistURL)
+            } catch {
+                throw FinderPlusError.systemIntegrationFailed(
+                    "Unable to read LaunchServices plist at \(plistURL.path): \(error.localizedDescription)"
+                )
+            }
+            if !existingData.isEmpty {
+                guard let parsed = try? PropertyListSerialization.propertyList(from: existingData, options: [], format: nil),
+                      let dict = parsed as? [String: Any] else {
+                    // Fail safely instead of clobbering an unreadable LaunchServices plist with `[:]`!
+                    throw FinderPlusError.systemIntegrationFailed(
+                        "Refusing to overwrite unreadable LaunchServices plist at \(plistURL.path)"
+                    )
+                }
+                root = dict
+            }
         }
 
         var handlers = (root["LSHandlers"] as? [[String: Any]]) ?? []
+        // Only manage `public.folder`; leave any separate `public.directory` handler intact!
         handlers.removeAll { entry in
             guard let contentType = entry["LSHandlerContentType"] as? String else { return false }
-            return contentType == "public.folder" || contentType == "public.directory"
+            return contentType == "public.folder"
         }
         handlers.append([
             "LSHandlerContentType": "public.folder",
@@ -219,10 +266,13 @@ public struct LiveSystemIntegrationBackend: SystemIntegrationBackendProtocol, Se
 // MARK: - SystemIntegrationService
 
 /// SIP-safe user-space Apple Finder replacement (`NSFileViewer`, `public.folder` handler, `fp` CLI)
-/// with guaranteed pre-activation backup snapshotting and 100% atomic rollback.
+/// with guaranteed pre-activation backup snapshotting, third-party `fp` binary protection, and 100% atomic rollback.
 public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
+    public static let cliLauncherMarker = "# FinderPlus CLI Launcher"
+
     private let backupFileURL: URL
     private let cliDirectories: [URL]
+    private let hasCustomCLIDirectories: Bool
     private let defaultExecutableURL: URL?
     private let backend: any SystemIntegrationBackendProtocol
 
@@ -235,6 +285,7 @@ public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
         self.backupFileURL = backupFileURL
         if let cliDirectories {
             self.cliDirectories = cliDirectories
+            self.hasCustomCLIDirectories = true
         } else {
             let homeLocalBin = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".local/bin", isDirectory: true)
@@ -242,6 +293,7 @@ public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
                 homeLocalBin,
                 URL(fileURLWithPath: "/opt/homebrew/bin", isDirectory: true)
             ]
+            self.hasCustomCLIDirectories = false
         }
         self.defaultExecutableURL = defaultExecutableURL
         self.backend = backend
@@ -287,7 +339,7 @@ public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
             appBundleURL: appBundle
         )
 
-        // 4. Install `fp` CLI symlink into `~/.local/bin/fp` (and `/opt/homebrew/bin/fp` if writable).
+        // 4. Install `fp` CLI launcher into `~/.local/bin/fp` (and `/opt/homebrew/bin/fp` if writable & safe).
         if installCLI, let execURL = resolveExecutableForCLI(appBundleURL: appBundle) {
             _ = try? await installCLILauncher(executableURL: execURL)
         }
@@ -307,7 +359,7 @@ public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
     }
 
     public func restoreAppleFinder() async throws -> FinderReplacementStatus {
-        let backup = loadExistingBackup()
+        let backup = try loadExistingBackupIfPresent()
 
         // 1. Restore or delete `-g NSFileViewer` (never restoring back to `com.finderplus.app`).
         let restoredViewer: String? = if let prev = backup?.previousNSFileViewer,
@@ -333,9 +385,9 @@ public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
         try await backend.writeFinderBool(key: "CreateDesktop", value: backup?.previousFinderCreateDesktop)
         try await backend.writeFinderBool(key: "QuitMenuItem", value: backup?.previousFinderQuitMenuItem)
 
-        // 4. Delete backup file now that rollback succeeded cleanly.
+        // 4. Delete backup file ONLY after all restore steps above succeeded without throwing!
         if FileManager.default.fileExists(atPath: backupFileURL.path) {
-            try? FileManager.default.removeItem(at: backupFileURL)
+            try FileManager.default.removeItem(at: backupFileURL)
         }
 
         if previousDesktopBeforeRestore == false && backup?.previousFinderCreateDesktop != false {
@@ -353,13 +405,13 @@ public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
 
         let fm = FileManager.default
         var installedLinks: [URL] = []
+        var skippedForeignBinaryURL: URL?
 
         for (index, dir) in cliDirectories.enumerated() {
             let cleanDir = dir.standardizedFileURL
             if !fm.fileExists(atPath: cleanDir.path) {
-                // Create user-local `~/.local/bin` automatically; skip system dirs like `/opt/homebrew/bin` if absent.
                 let homePath = fm.homeDirectoryForCurrentUser.standardizedFileURL.path
-                if cleanDir.path.hasPrefix(homePath) || index == 0 {
+                if hasCustomCLIDirectories || cleanDir.path.hasPrefix(homePath) || index == 0 {
                     do {
                         try fm.createDirectory(at: cleanDir, withIntermediateDirectories: true)
                     } catch {
@@ -376,14 +428,29 @@ public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
 
             let launcherURL = cleanDir.appendingPathComponent("fp")
             if POSIXFileHelpers.existsNoFollow(at: launcherURL) {
+                // Protect unrelated third-party `fp` binaries (e.g. Free Pascal `fp`)!
+                guard Self.isManagedFinderPlusCLILauncher(at: launcherURL) else {
+                    if skippedForeignBinaryURL == nil {
+                        skippedForeignBinaryURL = launcherURL
+                    }
+                    continue
+                }
                 _ = Darwin.unlink(launcherURL.path)
             }
+
             let scriptText = Self.generateCLILauncherScript(targetExecutablePath: targetExec.path)
+            let tempLauncherURL = cleanDir.appendingPathComponent(".fp-launcher-\(UUID().uuidString)")
             do {
-                try Data(scriptText.utf8).write(to: launcherURL)
-                if Darwin.chmod(launcherURL.path, mode_t(0o755)) != 0 {
+                try Data(scriptText.utf8).write(to: tempLauncherURL)
+                if Darwin.chmod(tempLauncherURL.path, mode_t(0o755)) != 0 {
                     let err = errno
+                    _ = Darwin.unlink(tempLauncherURL.path)
                     throw FinderPlusError.ioFailure("chmod 0755 failed: \(String(cString: strerror(err)))")
+                }
+                if Darwin.rename(tempLauncherURL.path, launcherURL.path) != 0 {
+                    let err = errno
+                    _ = Darwin.unlink(tempLauncherURL.path)
+                    throw FinderPlusError.ioFailure("rename failed: \(String(cString: strerror(err)))")
                 }
                 installedLinks.append(launcherURL)
             } catch {
@@ -395,29 +462,60 @@ public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
             }
         }
 
+        if installedLinks.isEmpty, let foreign = skippedForeignBinaryURL {
+            throw FinderPlusError.systemIntegrationFailed(
+                "Refusing to overwrite unrelated existing binary at \(foreign.path)"
+            )
+        }
+
         return installedLinks
     }
 
+    /// Returns `true` ONLY when `url` is a FinderPlus-owned symlink or contains `# FinderPlus CLI Launcher`.
+    nonisolated public static func isManagedFinderPlusCLILauncher(at url: URL) -> Bool {
+        guard let st = POSIXFileHelpers.lstatInfo(at: url) else {
+            return false
+        }
+        if st.isSymlink {
+            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) else {
+                return false
+            }
+            let base = (target as NSString).lastPathComponent
+            return base == "FinderPlus" || target.contains("FinderPlus.app")
+        }
+        if st.isRegularFile {
+            let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
+            guard fd >= 0 else { return false }
+            defer { Darwin.close(fd) }
+            var buf = [UInt8](repeating: 0, count: 512)
+            let n = Darwin.read(fd, &buf, buf.count)
+            guard n > 0 else { return false }
+            let head = String(decoding: buf.prefix(n), as: UTF8.self)
+            return head.contains(cliLauncherMarker)
+        }
+        return false
+    }
+
     /// Generates a `0755` shell wrapper for `fp`:
-    /// - Synchronous CLI flags (`-h`, `--help`, `-v`, `--version`, `--activate-default`, `--restore-finder`)
-    ///   `exec` the Mach-O binary directly so stdout/exit codes work synchronously in terminal.
-    /// - GUI launches inside `<AppBundle>.app/Contents/MacOS/FinderPlus` resolve positional paths against `$PWD`
-    ///   (defaulting to `"$PWD"`, stripping `-d`/`--dual`) and invoke `/usr/bin/open -a "<AppBundle>.app"` so
-    ///   `fp` returns immediately and preserves full WindowServer bundle association.
+    /// - Single-quotes `TARGET_EXEC` safely against shell expansion.
+    /// - Parses arguments sequentially honoring `--` end-of-options (so `fp -- --restore-finder` treats
+    ///   `--restore-finder` as a literal file/folder path rather than executing a system rollback!).
+    /// - GUI invocations inside `<AppBundle>.app/Contents/MacOS/FinderPlus` resolve positional paths against `$PWD`
+    ///   and `exec /usr/bin/open -a "$APP_BUNDLE" "${RESOLVED_PATHS[@]}"`.
     nonisolated public static func generateCLILauncherScript(targetExecutablePath: String) -> String {
-        let escapedExec = targetExecutablePath
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "$", with: "\\$")
-            .replacingOccurrences(of: "`", with: "\\`")
+        let singleQuotedExec = "'" + targetExecutablePath.replacingOccurrences(of: "'", with: "'\\''") + "'"
 
         return """
         #!/bin/bash
+        \(cliLauncherMarker) (managed by com.finderplus.app)
         set -euo pipefail
 
-        TARGET_EXEC="\(escapedExec)"
+        TARGET_EXEC=\(singleQuotedExec)
 
         for arg in "$@"; do
+          if [[ "$arg" == "--" ]]; then
+            break
+          fi
           case "$arg" in
             -h|--help|-v|--version|--activate-default|--restore-finder)
               exec "$TARGET_EXEC" "$@"
@@ -506,7 +604,6 @@ public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
     // MARK: - Backup Snapshot Helpers
 
     private func snapshotPreActivationStateIfNeeded() async throws {
-        // CRITICAL SAFETY RULE: Never overwrite an existing pre-activation backup snapshot!
         if FileManager.default.fileExists(atPath: backupFileURL.path) {
             return
         }
@@ -535,20 +632,21 @@ public actor SystemIntegrationService: SystemIntegrationServiceProtocol {
         try data.write(to: backupFileURL, options: .atomic)
     }
 
-    private func loadExistingBackup() -> SystemIntegrationBackup? {
-        guard let data = try? Data(contentsOf: backupFileURL) else {
+    private func loadExistingBackupIfPresent() throws -> SystemIntegrationBackup? {
+        guard FileManager.default.fileExists(atPath: backupFileURL.path) else {
             return nil
         }
+        let data = try Data(contentsOf: backupFileURL)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(SystemIntegrationBackup.self, from: data)
+        return try decoder.decode(SystemIntegrationBackup.self, from: data)
     }
 
     private func probeInstalledCLILinks() -> [URL] {
         var found: [URL] = []
         for dir in cliDirectories {
             let candidate = dir.appendingPathComponent("fp").standardizedFileURL
-            if POSIXFileHelpers.existsNoFollow(at: candidate) {
+            if Self.isManagedFinderPlusCLILauncher(at: candidate) {
                 found.append(candidate)
             }
         }

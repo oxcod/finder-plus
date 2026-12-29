@@ -1,14 +1,78 @@
 import Foundation
+import Darwin
 import FinderPlusCore
 
+// MARK: - Operation-Owned Undo Manifests (Data-Loss-Proof Unwind & Journaled Replace)
+
+/// Captures exact `(dev, inode, size, mtime)` identity of an item created by an operation
+/// so `undoLastOperation()` NEVER recursively deletes user-added or user-modified files!
+public struct CreatedArtifactManifestEntry: Codable, Sendable, Hashable {
+    public let url: URL
+    public let isDirectory: Bool
+    public let isSymlink: Bool
+    public let device: Int32
+    public let inode: UInt64
+    public let size: Int64
+    public let mtimeSec: Int64
+    public let mtimeNsec: Int64
+
+    public init(
+        url: URL,
+        isDirectory: Bool,
+        isSymlink: Bool,
+        device: Int32,
+        inode: UInt64,
+        size: Int64,
+        mtimeSec: Int64,
+        mtimeNsec: Int64
+    ) {
+        self.url = url.standardizedFileURL
+        self.isDirectory = isDirectory
+        self.isSymlink = isSymlink
+        self.device = device
+        self.inode = inode
+        self.size = size
+        self.mtimeSec = mtimeSec
+        self.mtimeNsec = mtimeNsec
+    }
+}
+
+/// Tracks a pre-existing item displaced by `.replace` and stored safely inside `UndoBackups/<opID>/...`.
+public struct ReplacedItemBackupEntry: Codable, Sendable, Hashable {
+    public let destinationURL: URL
+    public let backupURL: URL
+
+    public init(destinationURL: URL, backupURL: URL) {
+        self.destinationURL = destinationURL.standardizedFileURL
+        self.backupURL = backupURL.standardizedFileURL
+    }
+}
+
+struct JournalEntry: Codable, Sendable {
+    var record: OperationRecord
+    var createdManifest: [CreatedArtifactManifestEntry]
+    var replacedBackups: [ReplacedItemBackupEntry]
+
+    init(
+        record: OperationRecord,
+        createdManifest: [CreatedArtifactManifestEntry] = [],
+        replacedBackups: [ReplacedItemBackupEntry] = []
+    ) {
+        self.record = record
+        self.createdManifest = createdManifest
+        self.replacedBackups = replacedBackups
+    }
+}
+
 /// Thread-safe persistent "Footprints" operation audit & undo journal (`Cmd+Z` & `Cmd+Y`).
-/// Shared across `MergeFirstFileOperationsService` and `BatchRenameService` so every reversible
-/// create, rename, batch rename, copy, duplicate, move, cut-paste, symlink, and trash operation
-/// can be cleanly undone in LIFO order.
+/// Persists enriched `JournalEntry` manifests (with backward-compatible `[OperationRecord]` decoding)
+/// so Undo verifies exact `(dev, inode, size, mtime)` before unlinking files, uses `Darwin.rmdir`
+/// exclusively on created directories (preserving `ENOTEMPTY` if the user placed files inside!),
+/// and restores `.replace`-displaced files from `UndoBackups/<opID>/`.
 public actor FootprintsJournal {
     private let fileURL: URL
     private let maxRecords: Int
-    private var records: [OperationRecord]
+    private var entries: [JournalEntry]
     private var hasLoadedFromDisk: Bool = false
 
     public init(
@@ -17,16 +81,37 @@ public actor FootprintsJournal {
     ) {
         self.fileURL = fileURL
         self.maxRecords = max(10, maxRecords)
-        self.records = []
+        self.entries = []
+    }
+
+    /// Root directory for journaled `.replace` displaced backups (`<journalParent>/UndoBackups/<opID>`).
+    nonisolated public func undoBackupDirectory(for operationID: UUID) -> URL {
+        fileURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("UndoBackups", isDirectory: true)
+            .appendingPathComponent(operationID.uuidString, isDirectory: true)
     }
 
     // MARK: - Recording & Querying
 
-    public func record(_ entry: OperationRecord) {
+    public func record(
+        _ operationRecord: OperationRecord,
+        createdManifest: [CreatedArtifactManifestEntry] = [],
+        replacedBackups: [ReplacedItemBackupEntry] = []
+    ) {
         loadIfNeeded()
-        records.append(entry)
-        if records.count > maxRecords {
-            records.removeFirst(records.count - maxRecords)
+        entries.append(JournalEntry(
+            record: operationRecord,
+            createdManifest: createdManifest,
+            replacedBackups: replacedBackups
+        ))
+        if entries.count > maxRecords {
+            let overflowCount = entries.count - maxRecords
+            let evicted = Array(entries.prefix(overflowCount))
+            entries.removeFirst(overflowCount)
+            for item in evicted {
+                cleanupBackupDirectory(for: item.record.id)
+            }
         }
         persist()
     }
@@ -34,58 +119,37 @@ public actor FootprintsJournal {
     /// Returns recorded operations ordered newest-first.
     public func history() -> [OperationRecord] {
         loadIfNeeded()
-        return Array(records.reversed())
+        return entries.reversed().map(\.record)
     }
 
     /// Reverses the most recent undoable operation that has not yet been undone.
     /// Returns the undone `OperationRecord` (with `wasUndone == true`), or `nil` if history has nothing undoable.
     public func undoLastOperation() throws -> OperationRecord? {
         loadIfNeeded()
-        guard let index = records.lastIndex(where: { $0.isUndoable && !$0.wasUndone }) else {
+        guard let index = entries.lastIndex(where: { $0.record.isUndoable && !$0.record.wasUndone }) else {
             return nil
         }
 
-        let target = records[index]
+        let target = entries[index]
         try performReverse(for: target)
 
-        records[index].wasUndone = true
-        let updated = records[index]
+        entries[index].record.wasUndone = true
+        cleanupBackupDirectory(for: target.record.id)
+        let updated = entries[index].record
         persist()
         return updated
     }
 
-    // MARK: - Reversal Engine
+    // MARK: - Safe Non-Destructive Reversal Engine
 
-    private func performReverse(for record: OperationRecord) throws {
+    private func performReverse(for entry: JournalEntry) throws {
+        let record = entry.record
         let fm = FileManager.default
 
         switch record.kind {
         case .createFolder, .createFile, .createSymlink, .copy, .duplicate:
-            // Remove newly created items deepest-path-first so merged copies never delete pre-existing parent folders
-            // or pre-existing sibling files inside a merged folder!
-            let sortedTargets = record.resultURLs
-                .map(\.standardizedFileURL)
-                .sorted { $0.pathComponents.count > $1.pathComponents.count }
-
-            for url in sortedTargets {
-                guard let info = POSIXFileHelpers.lstatInfo(at: url) else { continue }
-                if info.isDirectory && !info.isSymlink {
-                    // For a directory recorded in `resultURLs`, only remove it if empty or if all contents were created by this op.
-                    // Top-level non-merged folder copies record the newly created root folder, whereas merged copies record only
-                    // newly created leaf files and newly created subfolders!
-                    do {
-                        try fm.removeItem(at: url)
-                    } catch {
-                        throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: url)
-                    }
-                } else {
-                    do {
-                        try fm.removeItem(at: url)
-                    } catch {
-                        throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: url)
-                    }
-                }
-            }
+            try unwindCreatedArtifacts(entry: entry)
+            try restoreReplacedBackups(entry.replacedBackups)
 
         case .rename:
             let pairs = record.urlPairs.map { (source: $0.value, destination: $0.key) }
@@ -100,27 +164,30 @@ public actor FootprintsJournal {
             try POSIXFileHelpers.executeCycleSafeBatchMove(pairs: reversePairs)
 
         case .move, .cutPaste:
-            // Reverse every `originalURL -> movedDestinationURL` pair.
             let reversePairs = record.urlPairs.map { (source: $0.value, destination: $0.key) }
             if !reversePairs.isEmpty {
                 try POSIXFileHelpers.executeCycleSafeBatchMove(pairs: reversePairs)
-            } else if record.sourceURLs.count == record.resultURLs.count {
+            } else if record.sourceURLs.count == record.resultURLs.count && entry.replacedBackups.isEmpty {
                 let fallbackPairs = Array(zip(record.resultURLs, record.sourceURLs))
                     .map { (source: $0.0, destination: $0.1) }
                 try POSIXFileHelpers.executeCycleSafeBatchMove(pairs: fallbackPairs)
             }
-            // Clean up any newly created empty wrapper directories recorded in `resultURLs` during merged moves.
-            let candidateDirs = record.resultURLs
-                .map(\.standardizedFileURL)
-                .sorted { $0.pathComponents.count > $1.pathComponents.count }
-            for dir in candidateDirs {
-                guard let info = POSIXFileHelpers.lstatInfo(at: dir), info.isDirectory, !info.isSymlink else {
-                    continue
-                }
-                if let contents = try? fm.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
-                    try? fm.removeItem(at: dir)
+
+            // Unwind any newly created wrapper directories strictly via `Darwin.rmdir` (never recursive `removeItem`).
+            if !entry.createdManifest.isEmpty {
+                try unwindCreatedArtifacts(entry: entry)
+            } else {
+                let candidateDirs = record.resultURLs
+                    .map(\.standardizedFileURL)
+                    .sorted { $0.pathComponents.count > $1.pathComponents.count }
+                for dir in candidateDirs {
+                    if let info = POSIXFileHelpers.lstatInfo(at: dir), info.isDirectory && !info.isSymlink {
+                        _ = Darwin.rmdir(dir.path)
+                    }
                 }
             }
+
+            try restoreReplacedBackups(entry.replacedBackups)
 
         case .trash:
             for trashRecord in record.trashRecords {
@@ -145,7 +212,140 @@ public actor FootprintsJournal {
         }
     }
 
-    // MARK: - Persistence
+    private func unwindCreatedArtifacts(entry: JournalEntry) throws {
+        // Legacy fallback when loaded from an older `[OperationRecord]` JSON without `createdManifest`:
+        if entry.createdManifest.isEmpty {
+            let sortedTargets = entry.record.resultURLs
+                .map(\.standardizedFileURL)
+                .sorted { $0.pathComponents.count > $1.pathComponents.count }
+            for url in sortedTargets {
+                guard let info = POSIXFileHelpers.lstatInfo(at: url) else { continue }
+                if info.isDirectory && !info.isSymlink {
+                    if Darwin.rmdir(url.path) != 0 && errno != ENOTEMPTY && errno != EEXIST && errno != ENOENT {
+                        throw FinderPlusError.ioFailure("rmdir failed for \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+                    }
+                } else {
+                    if Darwin.unlink(url.path) != 0 && errno != ENOENT {
+                        throw FinderPlusError.ioFailure("unlink failed for \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+                    }
+                }
+            }
+            return
+        }
+
+        // Order deepest paths first; at equal path depth, unlink leaf files/symlinks before `rmdir` on directories!
+        let ordered = entry.createdManifest.sorted { lhs, rhs in
+            let lDepth = lhs.url.pathComponents.count
+            let rDepth = rhs.url.pathComponents.count
+            if lDepth != rDepth {
+                return lDepth > rDepth
+            }
+            if lhs.isDirectory != rhs.isDirectory {
+                return !lhs.isDirectory
+            }
+            return lhs.url.path > rhs.url.path
+        }
+
+        // Phase 1: Pre-validate ALL regular files & symlinks in the manifest before mutating disk!
+        // If the user edited or replaced a created/copied file, refuse destructive deletion cleanly.
+        for item in ordered where !item.isDirectory {
+            guard let current = POSIXFileHelpers.lstatInfo(at: item.url) else {
+                // Already deleted by user; safe to skip.
+                continue
+            }
+            let sameIdentity = Int32(current.device) == item.device && UInt64(current.inode) == item.inode
+            if !sameIdentity {
+                throw FinderPlusError.ioFailure(
+                    "Refusing to undo: \"\(item.url.lastPathComponent)\" was replaced after the operation."
+                )
+            }
+            if item.isSymlink {
+                if !current.isSymlink {
+                    throw FinderPlusError.ioFailure(
+                        "Refusing to undo: symlink \"\(item.url.lastPathComponent)\" changed type."
+                    )
+                }
+            } else {
+                if current.isDirectory || current.isSymlink
+                    || current.size != item.size
+                    || current.mtimeSec != item.mtimeSec
+                    || current.mtimeNsec != item.mtimeNsec {
+                    throw FinderPlusError.ioFailure(
+                        "Refusing to delete \"\(item.url.lastPathComponent)\" during undo because it was modified after creation."
+                    )
+                }
+            }
+        }
+
+        // Phase 2: Unlink validated leaf files/symlinks via `Darwin.unlink` and remove created directories via `Darwin.rmdir`
+        // (preserving `ENOTEMPTY` so user-added files inside created/copied directories survive 100% intact!).
+        for item in ordered {
+            guard let current = POSIXFileHelpers.lstatInfo(at: item.url) else {
+                continue
+            }
+            let sameIdentity = Int32(current.device) == item.device && UInt64(current.inode) == item.inode
+            guard sameIdentity else {
+                if item.isDirectory {
+                    continue
+                }
+                throw FinderPlusError.ioFailure(
+                    "Refusing to undo: \"\(item.url.lastPathComponent)\" changed on disk during undo."
+                )
+            }
+
+            if item.isDirectory {
+                if Darwin.rmdir(item.url.path) != 0 {
+                    let err = errno
+                    if err == ENOTEMPTY || err == EEXIST || err == ENOENT {
+                        // User added new files inside this directory — preserve the directory and user files!
+                        continue
+                    }
+                    if err == EACCES || err == EPERM {
+                        // Try temporarily adding owner write permission on parent if needed, else surface permissionDenied.
+                        throw FinderPlusError.permissionDenied(item.url)
+                    }
+                    throw FinderPlusError.ioFailure("rmdir failed for \(item.url.lastPathComponent): \(String(cString: strerror(err)))")
+                }
+            } else {
+                if Darwin.unlink(item.url.path) != 0 && errno != ENOENT {
+                    let err = errno
+                    if err == EACCES || err == EPERM {
+                        throw FinderPlusError.permissionDenied(item.url)
+                    }
+                    throw FinderPlusError.ioFailure("unlink failed for \(item.url.lastPathComponent): \(String(cString: strerror(err)))")
+                }
+            }
+        }
+    }
+
+    private func restoreReplacedBackups(_ backups: [ReplacedItemBackupEntry]) throws {
+        guard !backups.isEmpty else { return }
+        let fm = FileManager.default
+        for item in backups.reversed() {
+            guard POSIXFileHelpers.existsNoFollow(at: item.backupURL) else {
+                continue
+            }
+            let dest = item.destinationURL.standardizedFileURL
+            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let restoreURL = POSIXFileHelpers.existsNoFollow(at: dest)
+                ? POSIXFileHelpers.disambiguatedKeepBothURL(for: dest)
+                : dest
+            do {
+                try fm.moveItem(at: item.backupURL, to: restoreURL)
+            } catch {
+                throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: dest)
+            }
+        }
+    }
+
+    private func cleanupBackupDirectory(for operationID: UUID) {
+        let dir = undoBackupDirectory(for: operationID)
+        if FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    // MARK: - Persistence (Enriched `JournalEntry` + Backward-Compatible `[OperationRecord]` Fallback)
 
     private func loadIfNeeded() {
         guard !hasLoadedFromDisk else { return }
@@ -156,8 +356,10 @@ public actor FootprintsJournal {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode([OperationRecord].self, from: data) {
-            records = Array(decoded.suffix(maxRecords))
+        if let decodedEntries = try? decoder.decode([JournalEntry].self, from: data) {
+            entries = Array(decodedEntries.suffix(maxRecords))
+        } else if let legacyRecords = try? decoder.decode([OperationRecord].self, from: data) {
+            entries = legacyRecords.suffix(maxRecords).map { JournalEntry(record: $0) }
         }
     }
 
@@ -168,7 +370,7 @@ public actor FootprintsJournal {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(records)
+            let data = try encoder.encode(entries)
             try data.write(to: fileURL, options: .atomic)
         } catch {
             // Best-effort persistence; never crash live file operations if Application Support is read-only.

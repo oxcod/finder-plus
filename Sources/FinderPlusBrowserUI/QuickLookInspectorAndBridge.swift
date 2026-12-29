@@ -99,10 +99,14 @@ public final class QuickLookPanelBridge: NSObject, QLPreviewPanelDataSource, QLP
 
 struct EmbeddedQuickLookPreviewView: NSViewRepresentable {
     let url: URL
+    let modificationDate: Date
+    let logicalSize: Int64
     let theme: ThemePalette
 
     final class Coordinator {
         var currentURL: URL?
+        var currentModificationDate: Date?
+        var currentLogicalSize: Int64?
     }
 
     func makeCoordinator() -> Coordinator {
@@ -125,6 +129,8 @@ struct EmbeddedQuickLookPreviewView: NSViewRepresentable {
             let standardized = url.standardizedFileURL
             qlView.previewItem = standardized as NSURL
             context.coordinator.currentURL = standardized
+            context.coordinator.currentModificationDate = modificationDate
+            context.coordinator.currentLogicalSize = logicalSize
 
             host.addSubview(qlView)
             NSLayoutConstraint.activate([
@@ -142,16 +148,27 @@ struct EmbeddedQuickLookPreviewView: NSViewRepresentable {
         host.layer?.borderColor = theme.borderSubtle.nsColor.cgColor
 
         let standardized = url.standardizedFileURL
-        guard context.coordinator.currentURL != standardized else { return }
-        context.coordinator.currentURL = standardized
+        guard let qlView = host.subviews.compactMap({ $0 as? QLPreviewView }).first else {
+            return
+        }
 
-        if let qlView = host.subviews.compactMap({ $0 as? QLPreviewView }).first {
+        if context.coordinator.currentURL != standardized {
+            context.coordinator.currentURL = standardized
+            context.coordinator.currentModificationDate = modificationDate
+            context.coordinator.currentLogicalSize = logicalSize
             qlView.previewItem = standardized as NSURL
+        } else if context.coordinator.currentModificationDate != modificationDate
+            || context.coordinator.currentLogicalSize != logicalSize {
+            context.coordinator.currentModificationDate = modificationDate
+            context.coordinator.currentLogicalSize = logicalSize
+            qlView.refreshPreviewItem()
         }
     }
 
     static func dismantleNSView(_ host: NSView, coordinator: Coordinator) {
         coordinator.currentURL = nil
+        coordinator.currentModificationDate = nil
+        coordinator.currentLogicalSize = nil
         for sub in host.subviews {
             if let qlView = sub as? QLPreviewView {
                 qlView.previewItem = nil
@@ -169,8 +186,25 @@ private final class QuickLookInspectorLocalState: ObservableObject {
     @Published var isComputingChecksum: Bool = false
     @Published var checksumCopiedToast: Bool = false
     @Published var checksumError: String?
-    @Published var optimisticTagsOverride: (urls: [URL], tags: [FinderTag])?
+    @Published var optimisticTagsByURL: (selectedURLs: [URL], perURL: [URL: [FinderTag]])?
     @Published var fallbackFolderInfo: (url: URL, info: FolderSizeInfo)?
+
+    var activeChecksumTask: Task<Void, Never>?
+    var activeChecksumTargetURL: URL?
+    var checksumGeneration: UInt64 = 0
+
+    func cancelActiveChecksum(clearResults: Bool) {
+        checksumGeneration &+= 1
+        activeChecksumTask?.cancel()
+        activeChecksumTask = nil
+        activeChecksumTargetURL = nil
+        isComputingChecksum = false
+        if clearResults {
+            computedChecksum = nil
+            checksumError = nil
+            checksumCopiedToast = false
+        }
+    }
 }
 
 public struct QuickLookInspectorView: View {
@@ -215,21 +249,24 @@ public struct QuickLookInspectorView: View {
         )
         .background(theme.surfacePaneInactive.swiftUIColor)
         .onChange(of: selectedItems.map(\.url)) { _, newURLs in
-            if inspectorState.computedChecksum?.url != newURLs.first {
-                inspectorState.computedChecksum = nil
-                inspectorState.checksumError = nil
-                inspectorState.checksumCopiedToast = false
-                inspectorState.isComputingChecksum = false
+            let currentFirst = newURLs.count == 1 ? newURLs.first : nil
+            if inspectorState.activeChecksumTargetURL != currentFirst || inspectorState.computedChecksum?.url != currentFirst {
+                inspectorState.cancelActiveChecksum(clearResults: inspectorState.computedChecksum?.url != currentFirst)
             }
-            if inspectorState.optimisticTagsOverride?.urls != newURLs {
-                inspectorState.optimisticTagsOverride = nil
+            if inspectorState.optimisticTagsByURL?.selectedURLs != newURLs {
+                inspectorState.optimisticTagsByURL = nil
             }
+        }
+        .onDisappear {
+            inspectorState.cancelActiveChecksum(clearResults: false)
         }
         .task(id: singleDirectoryURLForSizing) {
             guard let dirURL = singleDirectoryURLForSizing, folderSizeState == nil else {
                 return
             }
-            if let info = try? await services.folderSizes.calculateFolderSize(at: dirURL, forceRefresh: false) {
+            if let info = try? await services.folderSizes.calculateFolderSize(at: dirURL, forceRefresh: false),
+               !Task.isCancelled,
+               singleDirectoryURLForSizing == dirURL {
                 inspectorState.fallbackFolderInfo = (dirURL, info)
             }
         }
@@ -271,8 +308,13 @@ public struct QuickLookInspectorView: View {
     @ViewBuilder
     private func singleItemInspector(for item: FileItem) -> some View {
         // 1. Live `QLPreviewView` card
-        EmbeddedQuickLookPreviewView(url: item.url, theme: theme)
-            .frame(height: 176)
+        EmbeddedQuickLookPreviewView(
+            url: item.url,
+            modificationDate: item.modificationDate,
+            logicalSize: item.logicalSize,
+            theme: theme
+        )
+        .frame(height: 176)
 
         // 2. Title, Kind & Git Badge
         VStack(alignment: .leading, spacing: 4) {
@@ -465,20 +507,38 @@ public struct QuickLookInspectorView: View {
     @ViewBuilder
     private func interactiveTagsSection(for items: [FileItem]) -> some View {
         let urls = items.map(\.url)
-        let activeTags: [FinderTag] = {
-            if let override = inspectorState.optimisticTagsOverride, override.urls == urls {
-                return override.tags
+        let perURLTags: [URL: [FinderTag]] = {
+            if let override = inspectorState.optimisticTagsByURL, override.selectedURLs == urls {
+                return override.perURL
             }
-            return items.first?.finderTags ?? []
+            var dict: [URL: [FinderTag]] = [:]
+            for item in items {
+                dict[item.url] = item.finderTags
+            }
+            return dict
+        }()
+
+        // Union of distinct tags across selected items in deterministic order
+        let unionTags: [FinderTag] = {
+            var seen = Set<String>()
+            var ordered: [FinderTag] = []
+            for url in urls {
+                for tag in (perURLTags[url] ?? []) where seen.insert(tag.id).inserted {
+                    ordered.append(tag)
+                }
+            }
+            return ordered
         }()
 
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 sectionHeader("FINDER TAGS")
                 Spacer()
-                if !activeTags.isEmpty {
+                if !unionTags.isEmpty {
                     Button("Clear") {
-                        applyTags([], to: urls)
+                        var cleared: [URL: [FinderTag]] = [:]
+                        for url in urls { cleared[url] = [] }
+                        applyPerItemTags(cleared, selectedURLs: urls)
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .medium))
@@ -486,10 +546,10 @@ public struct QuickLookInspectorView: View {
                 }
             }
 
-            if !activeTags.isEmpty {
+            if !unionTags.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        ForEach(activeTags) { tag in
+                        ForEach(unionTags) { tag in
                             HStack(spacing: 4) {
                                 Circle()
                                     .fill(RGBAColor(hex: tag.color.dotHex).swiftUIColor)
@@ -513,18 +573,24 @@ public struct QuickLookInspectorView: View {
                 }
             }
 
-            // 7-color interactive dot selector
+            // 7-color interactive dot selector preserving each item's own existing/custom tags
             HStack(spacing: 8) {
                 ForEach([FinderTagColor.red, .orange, .yellow, .green, .blue, .purple, .gray], id: \.rawValue) { color in
-                    let isApplied = activeTags.contains { $0.color == color }
+                    let isAppliedToAll = !urls.isEmpty && urls.allSatisfy { url in
+                        (perURLTags[url] ?? []).contains { $0.color == color }
+                    }
                     Button {
-                        var updated = activeTags
-                        if isApplied {
-                            updated.removeAll { $0.color == color }
-                        } else {
-                            updated.append(FinderTag(name: color.displayName, color: color))
+                        var nextMap: [URL: [FinderTag]] = [:]
+                        for url in urls {
+                            var itemTags = perURLTags[url] ?? []
+                            if isAppliedToAll {
+                                itemTags.removeAll { $0.color == color }
+                            } else if !itemTags.contains(where: { $0.color == color }) {
+                                itemTags.append(FinderTag(name: color.displayName, color: color))
+                            }
+                            nextMap[url] = itemTags
                         }
-                        applyTags(updated, to: urls)
+                        applyPerItemTags(nextMap, selectedURLs: urls)
                     } label: {
                         Circle()
                             .fill(RGBAColor(hex: color.dotHex).swiftUIColor)
@@ -532,8 +598,8 @@ public struct QuickLookInspectorView: View {
                             .overlay(
                                 Circle()
                                     .strokeBorder(
-                                        isApplied ? theme.textPrimary.swiftUIColor : Color.black.opacity(0.25),
-                                        lineWidth: isApplied ? 1.75 : 0.75
+                                        isAppliedToAll ? theme.textPrimary.swiftUIColor : Color.black.opacity(0.25),
+                                        lineWidth: isAppliedToAll ? 1.75 : 0.75
                                     )
                             )
                     }
@@ -544,10 +610,14 @@ public struct QuickLookInspectorView: View {
         }
     }
 
-    private func applyTags(_ nextTags: [FinderTag], to urls: [URL]) {
-        inspectorState.optimisticTagsOverride = (urls, nextTags)
+    private func applyPerItemTags(_ nextMap: [URL: [FinderTag]], selectedURLs: [URL]) {
+        inspectorState.optimisticTagsByURL = (selectedURLs, nextMap)
         Task {
-            try? await services.fileOperations.setFinderTags(nextTags, for: urls)
+            for url in selectedURLs {
+                if let tags = nextMap[url] {
+                    try? await services.fileOperations.setFinderTags(tags, for: [url])
+                }
+            }
         }
     }
 
@@ -631,15 +701,34 @@ public struct QuickLookInspectorView: View {
 
     private func computeAndCopySHA256(for url: URL) {
         guard !inspectorState.isComputingChecksum else { return }
+        inspectorState.cancelActiveChecksum(clearResults: false)
         inspectorState.isComputingChecksum = true
         inspectorState.checksumError = nil
-        Task { @MainActor in
-            defer { inspectorState.isComputingChecksum = false }
+        inspectorState.activeChecksumTargetURL = url
+        let expectedGeneration = inspectorState.checksumGeneration
+
+        inspectorState.activeChecksumTask = Task { @MainActor in
             do {
                 let result = try await services.fileOperations.computeChecksum(for: url, algorithm: .sha256)
+                guard !Task.isCancelled,
+                      inspectorState.checksumGeneration == expectedGeneration,
+                      inspectorState.activeChecksumTargetURL == url,
+                      selectedItems.count == 1,
+                      selectedItems.first?.url == url else {
+                    return
+                }
+                inspectorState.activeChecksumTask = nil
+                inspectorState.isComputingChecksum = false
                 inspectorState.computedChecksum = result
                 copyHexToPasteboard(result.hexDigest)
             } catch {
+                guard !Task.isCancelled,
+                      inspectorState.checksumGeneration == expectedGeneration,
+                      inspectorState.activeChecksumTargetURL == url else {
+                    return
+                }
+                inspectorState.activeChecksumTask = nil
+                inspectorState.isComputingChecksum = false
                 inspectorState.checksumError = error.localizedDescription
             }
         }

@@ -122,6 +122,7 @@ public struct ExternalAppLauncher: ExternalAppLauncherProtocol, Sendable {
             if let line, line > 0, !isDirectory {
                 commandArgs.append("+\(line)")
             }
+            commandArgs.append("--")
             commandArgs.append(target.path)
 
             let terminals = apps.filter { $0.category == .terminal }
@@ -150,7 +151,7 @@ public struct ExternalAppLauncher: ExternalAppLauncherProtocol, Sendable {
                 do {
                     try ProcessRunner.spawnDetached(
                         executableURL: cliURL,
-                        arguments: [target.path],
+                        arguments: ["--", target.path],
                         currentDirectoryURL: isDirectory ? target : target.deletingLastPathComponent()
                     )
                     return
@@ -225,8 +226,6 @@ public struct ExternalAppLauncher: ExternalAppLauncherProtocol, Sendable {
         let targets = urls.map(\.standardizedFileURL).filter { POSIXFileHelpers.existsNoFollow(at: $0) }
         guard !targets.isEmpty else { return }
 
-        // Ensure `com.apple.finder` is running first without relying on `NSFileViewer`
-        // (because `NSWorkspace.activateFileViewerSelecting` redirects back to FinderPlus when `NSFileViewer == com.finderplus.app`!).
         let finderRunning = !NSRunningApplication.runningApplications(
             withBundleIdentifier: FinderReplacementStatus.appleFinderBundleIdentifier
         ).isEmpty
@@ -237,10 +236,8 @@ public struct ExternalAppLauncher: ExternalAppLauncherProtocol, Sendable {
             _ = try? await NSWorkspace.shared.openApplication(at: Self.appleFinderAppURL, configuration: launchConfig)
         }
 
-        // Dispatch direct `'misc'/'mvis'` (Reveal) + `'misc'/'actv'` (Activate) AppleEvents explicitly targeting `com.apple.finder`!
         let sentViaAppleEvent = Self.sendRevealAppleEventToAppleFinder(urls: targets)
         if !sentViaAppleEvent {
-            // Fallback: open parent directory explicitly with `/System/Library/CoreServices/Finder.app`.
             let parentDirs = Array(Set(targets.map { $0.deletingLastPathComponent() }))
             _ = try? await openURLs(parentDirs, withApplicationAt: Self.appleFinderAppURL)
         }
@@ -265,57 +262,79 @@ public struct ExternalAppLauncher: ExternalAppLauncherProtocol, Sendable {
         commandToExecute: [String]?
     ) async throws {
         if let commandToExecute, !commandToExecute.isEmpty {
-            // Launch CLI command (e.g. Neovim) inside the selected Terminal at `directoryURL`.
             switch terminal.id {
             case "com.mitchellh.ghostty":
                 if let bundleURL = terminal.appBundleURL {
                     var args = ["-na", bundleURL.path, "--args", "--working-directory=\(directoryURL.path)", "-e"]
                     args.append(contentsOf: commandToExecute)
-                    _ = try await ProcessRunner.run(
+                    let out = try await ProcessRunner.run(
                         executableURL: URL(fileURLWithPath: "/usr/bin/open"),
                         arguments: args
                     )
+                    guard out.terminationStatus == 0 else {
+                        throw FinderPlusError.externalLaunchFailed(
+                            out.stderrString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? "Failed to launch Ghostty (exit \(out.terminationStatus))"
+                                : out.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
+                    }
                     return
                 } else if let cli = terminal.cliExecutableURL {
-                    try ProcessRunner.spawnDetached(
-                        executableURL: cli,
-                        arguments: ["--working-directory=\(directoryURL.path)", "-e"] + commandToExecute,
-                        currentDirectoryURL: directoryURL
-                    )
-                    return
+                    do {
+                        try ProcessRunner.spawnDetached(
+                            executableURL: cli,
+                            arguments: ["--working-directory=\(directoryURL.path)", "-e"] + commandToExecute,
+                            currentDirectoryURL: directoryURL
+                        )
+                        return
+                    } catch {
+                        throw FinderPlusError.externalLaunchFailed(error.localizedDescription)
+                    }
                 }
 
             case "fun.tw93.kaku":
                 if let cli = terminal.cliExecutableURL {
-                    try ProcessRunner.spawnDetached(
-                        executableURL: cli,
-                        arguments: ["start", "--cwd", directoryURL.path, "--"] + commandToExecute,
-                        currentDirectoryURL: directoryURL
-                    )
-                    return
+                    do {
+                        try ProcessRunner.spawnDetached(
+                            executableURL: cli,
+                            arguments: ["start", "--cwd", directoryURL.path, "--"] + commandToExecute,
+                            currentDirectoryURL: directoryURL
+                        )
+                        return
+                    } catch {
+                        throw FinderPlusError.externalLaunchFailed(error.localizedDescription)
+                    }
                 }
 
             default:
                 break
             }
 
-            // Universal Apple Terminal / iTerm AppleScript fallback for running an interactive TUI command:
-            let shellCmd = (["cd", Self.shellSingleQuote(directoryURL.path), "&&", "exec"]
-                + commandToExecute.map(Self.shellSingleQuote)).joined(separator: " ")
-            let escapedForAppleScript = shellCmd
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-            _ = try await ProcessRunner.run(
+            // Parameterized `on run argv` AppleScript (ZERO string interpolation into AppleScript source!):
+            let shellCmd = Self.buildSafeShellExecCommand(directoryPath: directoryURL.path, commandArgs: commandToExecute)
+            let appleScript = """
+            on run argv
+                set cmd to item 1 of argv
+                tell application "Terminal"
+                    do script cmd
+                    activate
+                end tell
+            end run
+            """
+            let out = try await ProcessRunner.run(
                 executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
-                arguments: [
-                    "-e", "tell application \"Terminal\" to do script \"\(escapedForAppleScript)\"",
-                    "-e", "tell application \"Terminal\" to activate"
-                ]
+                arguments: ["-e", appleScript, "--", shellCmd]
             )
+            guard out.terminationStatus == 0 else {
+                throw FinderPlusError.externalLaunchFailed(
+                    out.stderrString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "Failed to open Terminal via AppleScript (exit \(out.terminationStatus))"
+                        : out.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
             return
         }
 
-        // Standard directory open in Terminal:
         if let bundleURL = terminal.appBundleURL {
             try await openURLs([directoryURL], withApplicationAt: bundleURL)
             return
@@ -338,6 +357,11 @@ public struct ExternalAppLauncher: ExternalAppLauncherProtocol, Sendable {
         }
 
         throw FinderPlusError.externalAppNotFound(terminal.name)
+    }
+
+    static func buildSafeShellExecCommand(directoryPath: String, commandArgs: [String]) -> String {
+        (["cd", "--", shellSingleQuote(directoryPath), "&&", "exec"] + commandArgs.map(shellSingleQuote))
+            .joined(separator: " ")
     }
 
     private func openURLs(_ urls: [URL], withApplicationAt appBundleURL: URL) async throws {
@@ -455,7 +479,7 @@ public struct ExternalAppLauncher: ExternalAppLauncherProtocol, Sendable {
         return nil
     }
 
-    private static func shellSingleQuote(_ value: String) -> String {
+    static func shellSingleQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

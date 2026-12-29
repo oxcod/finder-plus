@@ -433,7 +433,8 @@ public struct FinderPlusStatusBarView: View {
             }
 
             // 3. Cut Pending Indicator
-            if let clip = viewModel.clipboardOperation, clip.isCut, !clip.sourceURLs.isEmpty {
+            let cutCount = viewModel.activeAuthorizedCutCount
+            if cutCount > 0 {
                 statusDivider(theme: theme)
                 Button {
                     viewModel.cancelCut()
@@ -441,7 +442,7 @@ public struct FinderPlusStatusBarView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "scissors")
                             .font(.system(size: 10))
-                        Text("\(clip.sourceURLs.count) cut pending ×")
+                        Text("\(cutCount) cut pending ×")
                             .font(.system(size: 11, weight: .medium).monospacedDigit())
                     }
                     .foregroundStyle(theme.accentPrimary.swiftUIColor)
