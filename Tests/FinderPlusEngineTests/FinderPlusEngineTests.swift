@@ -1120,35 +1120,46 @@ struct FinderPlusEngineTests {
         #expect(Set(try await cliEngine.searchAll(rootedContentQuery).map(\.item.url)) == expectedRootedURLs)
         #expect(Set(try await nativeEngine.searchAll(rootedContentQuery).map(\.item.url)) == expectedRootedURLs)
 
-        // 4. Multi-root `.content` search with an inaccessible first root (`0o000`) continues searching
-        //    remaining healthy roots, flushes their matches, and then surfaces `FinderPlusError.permissionDenied`.
+        // 4. Multi-root `.content` search with an inaccessible root (`0o000` direct root AND child under `0o000` parent)
+        //    continues searching remaining healthy roots, flushes their matches, and surfaces `FinderPlusError.permissionDenied`
+        //    across both `nativeEngine` (independent of `rg` installation) and `cliEngine` (when `rg` is installed).
         if Darwin.geteuid() != 0 {
             let lockedRoot = try sandbox.makeDir("locked_root")
-            _ = try sandbox.writeText("locked_root/secret.txt", "ANCESTOR_ROOT_NEEDLE locked\n")
+            let lockedChildUnderParent = try sandbox.makeDir("locked_root/inaccessible_child")
+            _ = try sandbox.writeText("locked_root/inaccessible_child/secret.txt", "ANCESTOR_ROOT_NEEDLE locked\n")
             _ = lockedRoot.path.withCString { Darwin.chmod($0, 0o000) }
             defer {
                 _ = lockedRoot.path.withCString { Darwin.chmod($0, 0o755) }
             }
 
-            let multiRootQuery = SearchQuery(
-                text: "ANCESTOR_ROOT_NEEDLE",
-                mode: .content,
-                scope: .customRoots([lockedRoot, rootedInsideExcludedAncestor]),
-                rootURL: rootedInsideExcludedAncestor,
-                includeHidden: true,
-                excludedDirectoryNames: customExclusions
-            )
-            var streamedBeforeThrow: [URL] = []
-            var caughtError: Error?
-            do {
-                for try await batch in cliEngine.search(multiRootQuery) {
-                    streamedBeforeThrow.append(contentsOf: batch.map(\.item.url))
-                }
-            } catch {
-                caughtError = error
+            var enginesToVerify: [HybridSearchEngine] = [nativeEngine]
+            if cliEngine.rgExecutableURL != nil {
+                enginesToVerify.append(cliEngine)
             }
-            #expect(Set(streamedBeforeThrow) == expectedRootedURLs)
-            #expect((caughtError as? FinderPlusError) == .permissionDenied(lockedRoot))
+
+            for badRoot in [lockedRoot, lockedChildUnderParent] {
+                let multiRootQuery = SearchQuery(
+                    text: "ANCESTOR_ROOT_NEEDLE",
+                    mode: .content,
+                    scope: .customRoots([badRoot, rootedInsideExcludedAncestor]),
+                    rootURL: rootedInsideExcludedAncestor,
+                    includeHidden: true,
+                    excludedDirectoryNames: customExclusions
+                )
+                for engineUnderTest in enginesToVerify {
+                    var streamedBeforeThrow: [URL] = []
+                    var caughtError: Error?
+                    do {
+                        for try await batch in engineUnderTest.search(multiRootQuery) {
+                            streamedBeforeThrow.append(contentsOf: batch.map(\.item.url))
+                        }
+                    } catch {
+                        caughtError = error
+                    }
+                    #expect(Set(streamedBeforeThrow) == expectedRootedURLs)
+                    #expect((caughtError as? FinderPlusError) == .permissionDenied(badRoot))
+                }
+            }
         }
     }
 }

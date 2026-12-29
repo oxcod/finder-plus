@@ -343,121 +343,82 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         if query.maxResults <= 0 {
             return
         }
+        if query.mode == .content && query.text.isEmpty {
+            return
+        }
 
         let matcher = try PreparedMatcher(query: query)
         let (roots, maxDepth) = resolveRootsAndDepth(for: query)
-        let existingRoots = roots.filter { root in
+        var existingRoots: [URL] = []
+        var initialRootPermissionError: Error?
+        for root in roots {
             var st = Darwin.stat()
-            return root.path.withCString { fstatat(AT_FDCWD, $0, &st, 0) == 0 }
+            if root.path.withCString({ fstatat(AT_FDCWD, $0, &st, 0) == 0 }) {
+                existingRoots.append(root)
+            } else {
+                let err = Darwin.errno
+                if err == EACCES || err == EPERM {
+                    initialRootPermissionError = initialRootPermissionError
+                        ?? DarwinDirectoryScanner.mapErrno(err, for: root)
+                }
+            }
         }
         if existingRoots.isEmpty {
+            if let initialRootPermissionError, !registry.isCancelled(searchID) {
+                throw initialRootPermissionError
+            }
             return
         }
 
         let rootPrefixes = Self.buildRootPrefixes(for: existingRoots)
         var emitter = BatchEmitter(maxResults: query.maxResults, continuation: continuation)
+        var modeError: Error?
 
-        switch query.mode {
-        case .filename:
-            var emittedPaths = Set<String>()
-            var coveredDepth = 0
-            var initialFrontier: [QueueNode] = existingRoots.map { QueueNode(url: $0, depth: 0) }
-            var initialVisitedDirectories = Set<VisitedDirKey>()
-
-            if maxDepth == nil || maxDepth! >= 1 {
-                let phase0 = runPhase0ShallowFilenamePass(
-                    roots: existingRoots,
-                    maxDepth: maxDepth,
-                    matcher: matcher,
-                    searchID: searchID,
-                    emitter: &emitter
-                )
-                coveredDepth = phase0.coveredThroughDepth
-                emittedPaths = phase0.emittedPaths
-                initialFrontier = phase0.nextBFSFrontier
-                initialVisitedDirectories = phase0.visitedDirectories
-            }
-
-            if registry.isCancelled(searchID) || emitter.hasReachedLimit {
-                break
-            }
-            if let maxDepth, maxDepth <= coveredDepth {
-                break
-            }
-
-            if !preferNativeFallbacks, let fdURL = fdExecutableURL {
-                try runFdFilenameSearch(
-                    fdURL: fdURL,
-                    roots: existingRoots,
-                    rootPrefixes: rootPrefixes,
-                    minDepth: coveredDepth > 0 ? (coveredDepth + 1) : nil,
-                    maxDepth: maxDepth,
-                    matcher: matcher,
-                    emittedPaths: &emittedPaths,
-                    searchID: searchID,
-                    emitter: &emitter
-                )
-            } else if !initialFrontier.isEmpty {
-                try runNativeFilenameBFS(
-                    initialQueue: initialFrontier,
-                    initialVisitedDirectories: initialVisitedDirectories,
-                    maxDepth: maxDepth,
-                    matcher: matcher,
-                    emittedPaths: &emittedPaths,
-                    searchID: searchID,
-                    emitter: &emitter
-                )
-            }
-
-        case .content:
-            guard !query.text.isEmpty else { return }
-            if !preferNativeFallbacks, let rgURL = rgExecutableURL {
-                try runRipgrepContentSearch(
-                    rgURL: rgURL,
-                    roots: existingRoots,
-                    rootPrefixes: rootPrefixes,
-                    maxDepth: maxDepth,
-                    matcher: matcher,
-                    searchID: searchID,
-                    emitter: &emitter
-                )
-            } else {
-                try runNativeContentSearch(
-                    roots: existingRoots,
-                    maxDepth: maxDepth,
-                    matcher: matcher,
-                    searchID: searchID,
-                    emitter: &emitter
-                )
-            }
-
-        case .spotlight:
-            if let mdfindURL = mdfindExecutableURL {
-                try runSpotlightSearch(
-                    mdfindURL: mdfindURL,
-                    roots: existingRoots,
-                    maxDepth: maxDepth,
-                    matcher: matcher,
-                    searchID: searchID,
-                    emitter: &emitter
-                )
-            } else {
+        do {
+            switch query.mode {
+            case .filename:
                 var emittedPaths = Set<String>()
-                let phase0 = runPhase0ShallowFilenamePass(
-                    roots: existingRoots,
-                    maxDepth: maxDepth,
-                    matcher: matcher,
-                    searchID: searchID,
-                    emitter: &emitter
-                )
-                emittedPaths = phase0.emittedPaths
-                if !registry.isCancelled(searchID),
-                   !emitter.hasReachedLimit,
-                   (maxDepth == nil || maxDepth! > phase0.coveredThroughDepth),
-                   !phase0.nextBFSFrontier.isEmpty {
+                var coveredDepth = 0
+                var initialFrontier: [QueueNode] = existingRoots.map { QueueNode(url: $0, depth: 0) }
+                var initialVisitedDirectories = Set<VisitedDirKey>()
+
+                if maxDepth == nil || maxDepth! >= 1 {
+                    let phase0 = runPhase0ShallowFilenamePass(
+                        roots: existingRoots,
+                        maxDepth: maxDepth,
+                        matcher: matcher,
+                        searchID: searchID,
+                        emitter: &emitter
+                    )
+                    coveredDepth = phase0.coveredThroughDepth
+                    emittedPaths = phase0.emittedPaths
+                    initialFrontier = phase0.nextBFSFrontier
+                    initialVisitedDirectories = phase0.visitedDirectories
+                }
+
+                if registry.isCancelled(searchID) || emitter.hasReachedLimit {
+                    break
+                }
+                if let maxDepth, maxDepth <= coveredDepth {
+                    break
+                }
+
+                if !preferNativeFallbacks, let fdURL = fdExecutableURL {
+                    try runFdFilenameSearch(
+                        fdURL: fdURL,
+                        roots: existingRoots,
+                        rootPrefixes: rootPrefixes,
+                        minDepth: coveredDepth > 0 ? (coveredDepth + 1) : nil,
+                        maxDepth: maxDepth,
+                        matcher: matcher,
+                        emittedPaths: &emittedPaths,
+                        searchID: searchID,
+                        emitter: &emitter
+                    )
+                } else if !initialFrontier.isEmpty {
                     try runNativeFilenameBFS(
-                        initialQueue: phase0.nextBFSFrontier,
-                        initialVisitedDirectories: phase0.visitedDirectories,
+                        initialQueue: initialFrontier,
+                        initialVisitedDirectories: initialVisitedDirectories,
                         maxDepth: maxDepth,
                         matcher: matcher,
                         emittedPaths: &emittedPaths,
@@ -465,10 +426,73 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                         emitter: &emitter
                     )
                 }
+
+            case .content:
+                if !preferNativeFallbacks, let rgURL = rgExecutableURL {
+                    try runRipgrepContentSearch(
+                        rgURL: rgURL,
+                        roots: existingRoots,
+                        rootPrefixes: rootPrefixes,
+                        maxDepth: maxDepth,
+                        matcher: matcher,
+                        searchID: searchID,
+                        emitter: &emitter
+                    )
+                } else {
+                    try runNativeContentSearch(
+                        roots: existingRoots,
+                        maxDepth: maxDepth,
+                        matcher: matcher,
+                        searchID: searchID,
+                        emitter: &emitter
+                    )
+                }
+
+            case .spotlight:
+                if let mdfindURL = mdfindExecutableURL {
+                    try runSpotlightSearch(
+                        mdfindURL: mdfindURL,
+                        roots: existingRoots,
+                        maxDepth: maxDepth,
+                        matcher: matcher,
+                        searchID: searchID,
+                        emitter: &emitter
+                    )
+                } else {
+                    var emittedPaths = Set<String>()
+                    let phase0 = runPhase0ShallowFilenamePass(
+                        roots: existingRoots,
+                        maxDepth: maxDepth,
+                        matcher: matcher,
+                        searchID: searchID,
+                        emitter: &emitter
+                    )
+                    emittedPaths = phase0.emittedPaths
+                    if !registry.isCancelled(searchID),
+                       !emitter.hasReachedLimit,
+                       (maxDepth == nil || maxDepth! > phase0.coveredThroughDepth),
+                       !phase0.nextBFSFrontier.isEmpty {
+                        try runNativeFilenameBFS(
+                            initialQueue: phase0.nextBFSFrontier,
+                            initialVisitedDirectories: phase0.visitedDirectories,
+                            maxDepth: maxDepth,
+                            matcher: matcher,
+                            emittedPaths: &emittedPaths,
+                            searchID: searchID,
+                            emitter: &emitter
+                        )
+                    }
+                }
             }
+        } catch {
+            modeError = error
         }
 
         emitter.flush()
+        if !registry.isCancelled(searchID) && !emitter.hasReachedLimit,
+           let err = initialRootPermissionError ?? modeError {
+            throw err
+        }
     }
 
     private func resolveRootsAndDepth(for query: SearchQuery) -> (roots: [URL], maxDepth: Int?) {
@@ -964,7 +988,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             let isDirRoot = (st.st_mode & S_IFMT) == S_IFDIR
 
             if isDirRoot {
-                let canEnter = stdRootPath.withCString { Darwin.access($0, X_OK) == 0 }
+                let canEnter = stdRootPath.withCString { Darwin.access($0, R_OK | X_OK) == 0 }
                 if !canEnter {
                     let err = DarwinDirectoryScanner.mapErrno(Darwin.errno, for: root)
                     deferredError = deferredError ?? err
@@ -1080,6 +1104,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
 
         var queue: [QueueNode] = roots.map { QueueNode(url: $0, depth: 0) }
         var head = 0
+        var deferredError: Error?
         var visitedDirectories = Set<VisitedDirKey>()
         for root in roots {
             var rootStat = Darwin.stat()
@@ -1095,14 +1120,35 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             let node = queue[head]
             head += 1
 
-            guard let snapshot = try? DarwinDirectoryScanner.scanDirectorySync(
-                at: node.url,
-                includeHidden: query.includeHidden,
-                readTags: needTags,
-                currentUID: uid,
-                currentGID: gid
-            ) else {
-                continue
+            let snapshot: DirectorySnapshot
+            if node.depth == 0 {
+                do {
+                    let canTraverse = node.url.path.withCString { Darwin.access($0, R_OK | X_OK) == 0 }
+                    if !canTraverse {
+                        throw DarwinDirectoryScanner.mapErrno(Darwin.errno, for: node.url)
+                    }
+                    snapshot = try DarwinDirectoryScanner.scanDirectorySync(
+                        at: node.url,
+                        includeHidden: query.includeHidden,
+                        readTags: needTags,
+                        currentUID: uid,
+                        currentGID: gid
+                    )
+                } catch {
+                    deferredError = deferredError ?? error
+                    continue
+                }
+            } else {
+                guard let childSnapshot = try? DarwinDirectoryScanner.scanDirectorySync(
+                    at: node.url,
+                    includeHidden: query.includeHidden,
+                    readTags: needTags,
+                    currentUID: uid,
+                    currentGID: gid
+                ) else {
+                    continue
+                }
+                snapshot = childSnapshot
             }
 
             let canDescend = (maxDepth == nil) || (node.depth + 1 < maxDepth!)
@@ -1163,6 +1209,11 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                     }
                 }
             }
+        }
+
+        if let deferredError, !registry.isCancelled(searchID) && !emitter.hasReachedLimit {
+            emitter.flush()
+            throw deferredError
         }
     }
 
