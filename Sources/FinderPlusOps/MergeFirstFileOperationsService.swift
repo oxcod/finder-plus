@@ -1235,23 +1235,55 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             return stageBackupURL.appendingPathComponent(relativeSuffix).standardizedFileURL
         }
 
-        func storeBackupFile(_ stagedItemURL: URL, restoreTarget: URL) {
+        func storeTopLevelStageBackup(_ stagedRootURL: URL, restoreTarget: URL) {
             tracker.nextBackupSlot += 1
             let persistentBackupDir = tracker.backupDirectory
             let persistentBackupURL = persistentBackupDir
                 .appendingPathComponent("\(tracker.nextBackupSlot)-\(restoreTarget.lastPathComponent)")
             do {
                 try fm.createDirectory(at: persistentBackupDir, withIntermediateDirectories: true)
-                try fm.moveItem(at: stagedItemURL, to: persistentBackupURL)
+                try fm.moveItem(at: stagedRootURL, to: persistentBackupURL)
                 tracker.replacedBackups.append(ReplacedItemBackupEntry(
                     destinationURL: restoreTarget,
                     backupURL: persistentBackupURL
                 ))
             } catch {
+                // `stagedRootURL` is already an independent sibling backup path outside `cleanDst`.
                 tracker.replacedBackups.append(ReplacedItemBackupEntry(
                     destinationURL: restoreTarget,
-                    backupURL: stagedItemURL
+                    backupURL: stagedRootURL
                 ))
+            }
+        }
+
+        /// Moves a descendant item *outside* `stageBackupURL` before recording `ReplacedItemBackupEntry`,
+        /// falling back to an independent sibling `.fp-replace-child-bak-<uuid>` path if `persistentBackupDir` is unavailable.
+        /// Never records a path still inside `stageBackupURL` (which is relocated or deleted immediately afterward).
+        func rescueChildBackupOutsideStage(_ stagedChildURL: URL, restoreTarget: URL) -> Bool {
+            tracker.nextBackupSlot += 1
+            let persistentBackupDir = tracker.backupDirectory
+            let persistentBackupURL = persistentBackupDir
+                .appendingPathComponent("\(tracker.nextBackupSlot)-\(restoreTarget.lastPathComponent)")
+            do {
+                try fm.createDirectory(at: persistentBackupDir, withIntermediateDirectories: true)
+                try fm.moveItem(at: stagedChildURL, to: persistentBackupURL)
+                tracker.replacedBackups.append(ReplacedItemBackupEntry(
+                    destinationURL: restoreTarget,
+                    backupURL: persistentBackupURL
+                ))
+                return true
+            } catch {
+                let siblingFallbackURL = cleanDst.deletingLastPathComponent()
+                    .appendingPathComponent(".fp-replace-child-bak-\(UUID().uuidString)")
+                    .standardizedFileURL
+                if (try? fm.moveItem(at: stagedChildURL, to: siblingFallbackURL)) != nil {
+                    tracker.replacedBackups.append(ReplacedItemBackupEntry(
+                        destinationURL: restoreTarget,
+                        backupURL: siblingFallbackURL
+                    ))
+                    return true
+                }
+                return false
             }
         }
 
@@ -1261,6 +1293,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             .filter { $0.value.standardizedFileURL.path.hasPrefix(cleanDstPrefix) }
             .sorted { $0.value.pathComponents.count > $1.value.pathComponents.count }
 
+        var allMovedDescendantsRescued = true
         for (origSrc, movedDst) in descendantMovedEntries {
             let stagedChildURL = relocateIntoStageBackup(movedDst)
             if let childStat = POSIXFileHelpers.lstatInfo(at: stagedChildURL) {
@@ -1276,12 +1309,16 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                     if let pm = parentOrigMode, (pm & 0o700) != 0o700 {
                         _ = Darwin.chmod(parentURL.path, (pm & 0o7777) | 0o700)
                     }
-                    storeBackupFile(stagedChildURL, restoreTarget: origSrc)
+                    let rescued = rescueChildBackupOutsideStage(stagedChildURL, restoreTarget: origSrc)
                     if let pm = parentOrigMode, (pm & 0o700) != 0o700 {
                         _ = Darwin.chmod(parentURL.path, pm & 0o7777)
                     }
-                    tracker.movedPairs.removeValue(forKey: origSrc)
-                    tracker.movedDestinationInodes.removeValue(forKey: origSrc)
+                    if rescued {
+                        tracker.movedPairs.removeValue(forKey: origSrc)
+                        tracker.movedDestinationInodes.removeValue(forKey: origSrc)
+                    } else {
+                        allMovedDescendantsRescued = false
+                    }
                 }
             }
         }
@@ -1343,7 +1380,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         }
 
         // Case 1: `cleanDst` root itself was newly created earlier in this same batch (disposable intermediate):
-        if wasRootCreatedInThisBatch && displacedIntraBatchMoveSource == nil {
+        if wasRootCreatedInThisBatch && displacedIntraBatchMoveSource == nil && allMovedDescendantsRescued {
             if let st = POSIXFileHelpers.lstatInfo(at: stageBackupURL), st.isDirectory && !st.isSymlink {
                 _ = Darwin.chmod(stageBackupURL.path, mode_t(0o700))
             }
@@ -1367,7 +1404,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             backupRestoreTarget = cleanDst
         }
 
-        storeBackupFile(stageBackupURL, restoreTarget: backupRestoreTarget)
+        storeTopLevelStageBackup(stageBackupURL, restoreTarget: backupRestoreTarget)
     }
 
     private func estimateWorkload(for urls: [URL]) -> (fileCount: Int, byteCount: Int64) {

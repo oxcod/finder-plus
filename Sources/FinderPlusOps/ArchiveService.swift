@@ -322,13 +322,25 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
             path == canonicalRoot.path || path.hasPrefix(allowedPrefix)
         }
 
-        // O(N) memoized symlink resolution + active-stack cycle detection (prevents exponential O(2^K) symlink DAG blowup).
-        var resolvedLinkCache: [String: URL] = [:]
+        // O(N) memoized symlink resolution + active-stack cycle detection + bounded 64-hop POSIX MAXSYMLINKS cap
+        // (prevents both exponential O(2^K) symlink DAG blowup and stack overflow on deep linear acyclic chains).
+        let maxSymlinkHops = 64
+        var resolvedLinkCache: [String: (url: URL, hops: Int)] = [:]
         var currentlyResolving: Set<String> = []
 
-        func resolveSymlinkNode(at symlinkURL: URL) throws -> URL {
+        func resolveSymlinkNode(at symlinkURL: URL, depth: Int) throws -> (url: URL, hops: Int) {
+            if depth > maxSymlinkHops {
+                throw FinderPlusError.archiveOperationFailed(
+                    "Blocked symlink chain \"\(symlinkURL.lastPathComponent)\" exceeding maximum link depth (\(maxSymlinkHops))"
+                )
+            }
             let linkKey = symlinkURL.standardizedFileURL.path
             if let cached = resolvedLinkCache[linkKey] {
+                if depth + cached.hops - 1 > maxSymlinkHops {
+                    throw FinderPlusError.archiveOperationFailed(
+                        "Blocked symlink chain \"\(symlinkURL.lastPathComponent)\" exceeding maximum link depth (\(maxSymlinkHops))"
+                    )
+                }
                 return cached
             }
             if currentlyResolving.contains(linkKey) {
@@ -341,20 +353,23 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
 
             let rawTarget = try fm.destinationOfSymbolicLink(atPath: symlinkURL.path)
             let baseDir = symlinkURL.deletingLastPathComponent().standardizedFileURL
-            let resolved = try resolveTargetPath(
+            let (resolvedURL, childMaxHops) = try resolveTargetPath(
                 rawTarget,
                 fromDirectory: baseDir,
-                linkName: symlinkURL.lastPathComponent
+                linkName: symlinkURL.lastPathComponent,
+                depth: depth
             )
-            resolvedLinkCache[linkKey] = resolved
-            return resolved
+            let result = (url: resolvedURL, hops: 1 + childMaxHops)
+            resolvedLinkCache[linkKey] = result
+            return result
         }
 
         func resolveTargetPath(
             _ rawTarget: String,
             fromDirectory baseDir: URL,
-            linkName: String
-        ) throws -> URL {
+            linkName: String,
+            depth: Int
+        ) throws -> (url: URL, maxChildHops: Int) {
             // Strictly POSIX: only leading `/` is absolute; `\` is a literal filename character on macOS/Darwin!
             if rawTarget.hasPrefix("/") {
                 let absURL = URL(fileURLWithPath: rawTarget).standardizedFileURL
@@ -363,7 +378,7 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
                         "Blocked unsafe symlink \"\(linkName)\" escaping extraction directory"
                     )
                 }
-                return absURL
+                return (absURL, 0)
             }
 
             var cursor = baseDir.standardizedFileURL
@@ -372,6 +387,8 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
                     "Blocked unsafe symlink \"\(linkName)\" escaping extraction directory"
                 )
             }
+
+            var maxNestedHops = 0
 
             // Split strictly on POSIX `/` (never convert `\` to `/`, otherwise a literal folder `a\b` followed by `../..`
             // would be miscounted as 2 levels down instead of 1!).
@@ -388,7 +405,11 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
                 } else {
                     let nextURL = cursor.appendingPathComponent(String(segment))
                     if let nextStat = POSIXFileHelpers.lstatInfo(at: nextURL), nextStat.isSymlink {
-                        cursor = try resolveSymlinkNode(at: nextURL)
+                        let nested = try resolveSymlinkNode(at: nextURL, depth: depth + 1)
+                        cursor = nested.url
+                        if nested.hops > maxNestedHops {
+                            maxNestedHops = nested.hops
+                        }
                     } else {
                         cursor = nextURL.standardizedFileURL
                     }
@@ -399,7 +420,7 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
                     }
                 }
             }
-            return cursor
+            return (cursor, maxNestedHops)
         }
 
         guard let enumerator = fm.enumerator(
@@ -414,7 +435,7 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
             guard let st = POSIXFileHelpers.lstatInfo(at: itemURL) else { continue }
             if st.isSymlink {
                 enumerator.skipDescendants()
-                _ = try resolveSymlinkNode(at: itemURL)
+                _ = try resolveSymlinkNode(at: itemURL, depth: 1)
             }
         }
     }

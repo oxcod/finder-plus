@@ -850,6 +850,23 @@ struct FinderPlusOpsTests {
         }
         try ArchiveService.validateExtractedTreeContainsNoEscapingSymlinks(in: dagRoot)
 
+        // Deep linear acyclic symlink chain (>64 hops) must be bounded without stack overflow!
+        let deepChainRoot = sandbox.url("DeepLinearChain", isDirectory: true)
+        try FileManager.default.createDirectory(at: deepChainRoot, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: deepChainRoot.appendingPathComponent("C0").path,
+            withDestinationPath: "."
+        )
+        for hop in 1...70 {
+            try FileManager.default.createSymbolicLink(
+                atPath: deepChainRoot.appendingPathComponent("C\(hop)").path,
+                withDestinationPath: "C\(hop - 1)"
+            )
+        }
+        #expect(throws: FinderPlusError.self) {
+            try ArchiveService.validateExtractedTreeContainsNoEscapingSymlinks(in: deepChainRoot)
+        }
+
         // `.7z`, `.tar.xz`, `.tar.zst`, and plain `.tar` round-trip & `-slt` parser
         let rootFile1 = try sandbox.writeText("one", at: "FlatSrc/one.txt")
         let sevenZipURL = sandbox.url("Archives/pack.7z")
