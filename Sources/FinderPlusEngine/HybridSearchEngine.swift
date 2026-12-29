@@ -909,7 +909,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         emitter: inout BatchEmitter
     ) throws {
         let query = matcher.query
-        var args: [String] = [
+        var baseArgs: [String] = [
             "--null",
             "--line-number",
             "--no-heading",
@@ -918,91 +918,133 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             "--with-filename"
         ]
         if query.includeHidden {
-            args.append("--hidden")
+            baseArgs.append("--hidden")
         }
         for dirName in matcher.normalizedExcludedList {
-            // Escape glob metacharacters and match `**/dir/**` so `rg` excludes directories ONLY
-            // at any depth without hiding regular files named `target` or `dist`.
+            // Escape glob metacharacters and match `<dir>/**` & `**/<dir>/**` relative to each `root`
+            // (`currentDirectoryURL = root`, target `"."`) so `rg` excludes descendant directories ONLY
+            // and can NEVER match ancestor path components above `root`!
             let escapedDir = Self.escapeGlobLiteral(dirName)
-            args.append("--glob")
-            args.append("!**/\(escapedDir)/**")
+            baseArgs.append("--glob")
+            baseArgs.append("!\(escapedDir)/**")
+            baseArgs.append("--glob")
+            baseArgs.append("!**/\(escapedDir)/**")
         }
-        args.append(query.caseSensitive ? "--case-sensitive" : "--ignore-case")
+        baseArgs.append(query.caseSensitive ? "--case-sensitive" : "--ignore-case")
         if !query.useRegex {
-            args.append("--fixed-strings")
+            baseArgs.append("--fixed-strings")
         }
         if let maxDepth {
-            args.append("--max-depth")
-            args.append(String(maxDepth))
+            baseArgs.append("--max-depth")
+            baseArgs.append(String(maxDepth))
         }
-        args.append("-e")
-        args.append(query.text)
-        args.append("--")
-        for root in roots {
-            args.append(root.path)
-        }
+        baseArgs.append("-e")
+        baseArgs.append(query.text)
+        baseArgs.append("--")
 
         var itemCache: [String: FileItem?] = [:]
+        _ = rootPrefixes
 
-        try streamNewlineDelimitedProcessOutput(
-            executableURL: rgURL,
-            arguments: args,
-            allowedExitCodes: [0, 1],
-            searchID: searchID
-        ) { lineData in
-            if self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
-                return false
-            }
-            guard let nulIndex = lineData.firstIndex(of: 0) else {
-                return true
-            }
-            let pathBytes = lineData[..<nulIndex]
-            let restBytes = lineData[lineData.index(after: nulIndex)...]
-            guard let colonIndex = restBytes.firstIndex(of: 0x3A) else {
-                return true
-            }
-            let lineNumBytes = restBytes[..<colonIndex]
-            let previewBytes = restBytes[restBytes.index(after: colonIndex)...]
-
-            guard let filePath = String(bytes: pathBytes, encoding: .utf8),
-                  let lineNumStr = String(bytes: lineNumBytes, encoding: .utf8),
-                  let lineNum = Int(lineNumStr) else {
-                return true
+        for root in roots {
+            if registry.isCancelled(searchID) || emitter.hasReachedLimit {
+                break
             }
 
-            if !query.includeHidden && Self.hasHiddenRelativeComponent(path: filePath, roots: roots) {
-                return true
-            }
-            if Self.hasExcludedAncestorDirectory(path: filePath, rootPrefixes: rootPrefixes, matcher: matcher) {
-                return true
-            }
+            let stdRootPath = Self.stripTrailingSlash(root.standardizedFileURL.path)
+            let localPrefixes = Self.buildRootPrefixes(for: [root])
 
-            let resolvedItem: FileItem?
-            if let cached = itemCache[filePath] {
-                resolvedItem = cached
-            } else {
-                let statted = try? DarwinDirectoryScanner.statItemSync(at: URL(fileURLWithPath: filePath))
-                let validated = statted.flatMap { Self.passesAttributeFilters(item: $0, matcher: matcher, requireRegularFile: true) ? $0 : nil }
-                itemCache[filePath] = validated
-                resolvedItem = validated
+            var st = Darwin.stat()
+            let statOK = stdRootPath.withCString { fstatat(AT_FDCWD, $0, &st, 0) == 0 }
+            guard statOK else { continue }
+            let isDirRoot = (st.st_mode & S_IFMT) == S_IFDIR
+
+            if isDirRoot {
+                let canEnter = stdRootPath.withCString { Darwin.access($0, X_OK) == 0 }
+                if !canEnter {
+                    continue
+                }
             }
 
-            guard let item = resolvedItem else {
-                return true
+            let invocationArgs = isDirRoot ? (baseArgs + ["."]) : (baseArgs + [stdRootPath])
+            let workingDir: URL? = isDirRoot ? URL(fileURLWithPath: stdRootPath, isDirectory: true) : nil
+
+            try streamNewlineDelimitedProcessOutput(
+                executableURL: rgURL,
+                arguments: invocationArgs,
+                currentDirectoryURL: workingDir,
+                allowedExitCodes: [0, 1],
+                searchID: searchID
+            ) { lineData in
+                if self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
+                    return false
+                }
+                guard let nulIndex = lineData.firstIndex(of: 0) else {
+                    return true
+                }
+                let pathBytes = lineData[..<nulIndex]
+                let restBytes = lineData[lineData.index(after: nulIndex)...]
+                guard let colonIndex = restBytes.firstIndex(of: 0x3A) else {
+                    return true
+                }
+                let lineNumBytes = restBytes[..<colonIndex]
+                let previewBytes = restBytes[restBytes.index(after: colonIndex)...]
+
+                guard let rawFilePath = String(bytes: pathBytes, encoding: .utf8),
+                      let lineNumStr = String(bytes: lineNumBytes, encoding: .utf8),
+                      let lineNum = Int(lineNumStr) else {
+                    return true
+                }
+
+                let filePath: String
+                if rawFilePath.hasPrefix("/") {
+                    filePath = rawFilePath
+                } else {
+                    let rel = rawFilePath.hasPrefix("./")
+                        ? String(rawFilePath.dropFirst(2))
+                        : (rawFilePath == "." ? "" : rawFilePath)
+                    if rel.isEmpty {
+                        filePath = stdRootPath
+                    } else if stdRootPath == "/" {
+                        filePath = "/\(rel)"
+                    } else {
+                        filePath = "\(stdRootPath)/\(rel)"
+                    }
+                }
+
+                if !query.includeHidden && Self.hasHiddenRelativeComponent(path: filePath, rootPrefixes: localPrefixes) {
+                    return true
+                }
+                if Self.hasExcludedAncestorDirectory(path: filePath, rootPrefixes: localPrefixes, matcher: matcher) {
+                    return true
+                }
+
+                let resolvedItem: FileItem?
+                if let cached = itemCache[filePath] {
+                    resolvedItem = cached
+                } else {
+                    let statted = try? DarwinDirectoryScanner.statItemSync(at: URL(fileURLWithPath: filePath))
+                    let validated = statted.flatMap { Self.passesAttributeFilters(item: $0, matcher: matcher, requireRegularFile: true) ? $0 : nil }
+                    itemCache[filePath] = validated
+                    resolvedItem = validated
+                }
+
+                guard let item = resolvedItem else {
+                    return true
+                }
+
+                let rawPreview = String(decoding: previewBytes, as: UTF8.self)
+                    .trimmingCharacters(in: .newlines)
+                let preview = rawPreview.count > 240 ? String(rawPreview.prefix(240)) : rawPreview
+                let score = Self.scoreContentMatch(item: item, preview: preview, matcher: matcher)
+
+                let result = SearchResult(
+                    item: item,
+                    matchedLineNumber: lineNum,
+                    matchedLinePreview: preview,
+                    score: score
+                )
+                return emitter.push(result)
             }
-
-            let rawPreview = String(decoding: previewBytes, as: UTF8.self)
-                .trimmingCharacters(in: .newlines)
-            let preview = rawPreview.count > 240 ? String(rawPreview.prefix(240)) : rawPreview
-            let score = Self.scoreContentMatch(item: item, preview: preview, matcher: matcher)
-
-            let result = SearchResult(
-                item: item,
-                matchedLineNumber: lineNum,
-                matchedLinePreview: preview,
-                score: score
-            )
-            return emitter.push(result)
         }
     }
 
@@ -1202,6 +1244,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
     private func streamNullDelimitedProcessOutput(
         executableURL: URL,
         arguments: [String],
+        currentDirectoryURL: URL? = nil,
         allowedExitCodes: Set<Int32> = [0],
         searchID: UUID,
         onRecord: (String) -> Bool
@@ -1209,6 +1252,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         try streamDelimitedProcessBytes(
             executableURL: executableURL,
             arguments: arguments,
+            currentDirectoryURL: currentDirectoryURL,
             delimiter: 0x00,
             allowedExitCodes: allowedExitCodes,
             searchID: searchID
@@ -1223,6 +1267,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
     private func streamNewlineDelimitedProcessOutput(
         executableURL: URL,
         arguments: [String],
+        currentDirectoryURL: URL? = nil,
         allowedExitCodes: Set<Int32> = [0],
         searchID: UUID,
         onLine: (ArraySlice<UInt8>) -> Bool
@@ -1230,6 +1275,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         try streamDelimitedProcessBytes(
             executableURL: executableURL,
             arguments: arguments,
+            currentDirectoryURL: currentDirectoryURL,
             delimiter: 0x0A,
             allowedExitCodes: allowedExitCodes,
             searchID: searchID,
@@ -1240,6 +1286,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
     private func streamDelimitedProcessBytes(
         executableURL: URL,
         arguments: [String],
+        currentDirectoryURL: URL? = nil,
         delimiter: UInt8,
         allowedExitCodes: Set<Int32>,
         searchID: UUID,
@@ -1248,6 +1295,9 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
+        if let currentDirectoryURL {
+            process.currentDirectoryURL = currentDirectoryURL
+        }
         process.standardInput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
 

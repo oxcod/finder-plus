@@ -1088,5 +1088,36 @@ struct FinderPlusEngineTests {
         let nativeContentHits = try await nativeEngine.searchAll(contentQuery)
         #expect(Set(cliContentHits.map(\.item.url)) == expectedURLs)
         #expect(Set(nativeContentHits.map(\.item.url)) == expectedURLs)
+
+        // 3. Searching when `rootURL` itself sits BELOW an excluded ancestor component (`<sandbox>/rust_workspace/target/src`)
+        //    MUST find descendants under `rootURL` while still excluding nested `<sandbox>/rust_workspace/target/src/target/**`!
+        let rootedInsideExcludedAncestor = try sandbox.makeDir("rust_workspace/target/src")
+        let insideRootEngine = try sandbox.writeText("rust_workspace/target/src/engine_core.rs", "ANCESTOR_ROOT_NEEDLE top\n")
+        let insideRootNested = try sandbox.writeText("rust_workspace/target/src/nested/engine_sub.rs", "ANCESTOR_ROOT_NEEDLE nested\n")
+        _ = try sandbox.writeText("rust_workspace/target/src/target/engine_buried.rs", "ANCESTOR_ROOT_NEEDLE excluded below root\n")
+
+        let expectedRootedURLs: Set<URL> = [insideRootEngine, insideRootNested]
+
+        let rootedFilenameQuery = SearchQuery(
+            text: "engine_",
+            mode: .filename,
+            scope: .currentSubtree,
+            rootURL: rootedInsideExcludedAncestor,
+            includeHidden: true,
+            excludedDirectoryNames: customExclusions
+        )
+        #expect(Set(try await cliEngine.searchAll(rootedFilenameQuery).map(\.item.url)) == expectedRootedURLs)
+        #expect(Set(try await nativeEngine.searchAll(rootedFilenameQuery).map(\.item.url)) == expectedRootedURLs)
+
+        let rootedContentQuery = SearchQuery(
+            text: "ANCESTOR_ROOT_NEEDLE",
+            mode: .content,
+            scope: .currentSubtree,
+            rootURL: rootedInsideExcludedAncestor,
+            includeHidden: true,
+            excludedDirectoryNames: customExclusions
+        )
+        #expect(Set(try await cliEngine.searchAll(rootedContentQuery).map(\.item.url)) == expectedRootedURLs)
+        #expect(Set(try await nativeEngine.searchAll(rootedContentQuery).map(\.item.url)) == expectedRootedURLs)
     }
 }
