@@ -2,10 +2,17 @@ import Foundation
 import FinderPlusCore
 
 /// Factory entry point for `FinderPlusEngine` (owned by `engine` worker).
-/// `engine` worker replaces the mock return values here with live `getattrlistbulk`, `FSEvents`,
-/// Everything-grade `SearchEngine`, `GitStatusService`, and `VolumeManager` implementations.
+/// Constructs live instances of all 6 high-performance Darwin filesystem, FSEvents,
+/// Everything-grade search, Git status, and volume management services.
 public enum FinderPlusEngineFactory {
     public static func makeServices() -> EngineServiceBundle {
-        .mock()
+        EngineServiceBundle(
+            scanner: DarwinDirectoryScanner(),
+            folderSizes: DarwinFolderSizeService(),
+            watcher: FSEventsDirectoryWatcher(),
+            search: HybridSearchEngine(),
+            gitStatus: GitStatusService(),
+            volumes: MacVolumeManager()
+        )
     }
 }

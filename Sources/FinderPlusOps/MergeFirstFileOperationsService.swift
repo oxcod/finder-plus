@@ -1,0 +1,1134 @@
+import Foundation
+import Darwin
+import CryptoKit
+import FinderPlusCore
+
+/// Safe non-destructive Merge-First file operations engine with APFS Copy-on-Write instant clones
+/// (`COPYFILE_ALL | COPYFILE_CLONE`), Footprints undo history, streaming 256 KB checksums,
+/// Finder tags xattr sync, and `.DS_Store` stripping.
+public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Sendable {
+    public let journal: FootprintsJournal
+
+    public init(journal: FootprintsJournal = FootprintsJournal()) {
+        self.journal = journal
+    }
+
+    public init(historyFileURL: URL) {
+        self.journal = FootprintsJournal(fileURL: historyFileURL)
+    }
+
+    // MARK: - Create & Rename
+
+    public func createFolder(named name: String, in directory: URL) async throws -> URL {
+        try POSIXFileHelpers.validateFilename(name)
+        let dirURL = directory.standardizedFileURL
+        guard let dirStat = POSIXFileHelpers.lstatInfo(at: dirURL), dirStat.isDirectory || dirStat.isSymlink else {
+            if !FileManager.default.fileExists(atPath: dirURL.path) {
+                throw FinderPlusError.itemNotFound(dirURL)
+            }
+            throw FinderPlusError.ioFailure("Destination \(dirURL.path) is not a directory")
+        }
+
+        let targetURL = dirURL.appendingPathComponent(name, isDirectory: true).standardizedFileURL
+        if POSIXFileHelpers.existsNoFollow(at: targetURL) {
+            throw FinderPlusError.destinationAlreadyExists(targetURL)
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: targetURL, withIntermediateDirectories: false)
+        } catch {
+            throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: targetURL)
+        }
+
+        await journal.record(OperationRecord(
+            kind: .createFolder,
+            summary: "Created folder \"\(name)\"",
+            resultURLs: [targetURL]
+        ))
+        return targetURL
+    }
+
+    public func createFile(named name: String, template: NewFileTemplate, in directory: URL) async throws -> URL {
+        try POSIXFileHelpers.validateFilename(name)
+        let dirURL = directory.standardizedFileURL
+        guard FileManager.default.fileExists(atPath: dirURL.path) else {
+            throw FinderPlusError.itemNotFound(dirURL)
+        }
+
+        let targetURL = dirURL.appendingPathComponent(name, isDirectory: false).standardizedFileURL
+        if POSIXFileHelpers.existsNoFollow(at: targetURL) {
+            throw FinderPlusError.destinationAlreadyExists(targetURL)
+        }
+
+        let data = Data(template.initialContents.utf8)
+        do {
+            try data.write(to: targetURL, options: .withoutOverwriting)
+        } catch {
+            throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: targetURL)
+        }
+
+        if template.makeExecutable {
+            if Darwin.chmod(targetURL.path, mode_t(0o755)) != 0 {
+                let err = errno
+                throw FinderPlusError.ioFailure("chmod +x failed: \(String(cString: strerror(err)))")
+            }
+        }
+
+        await journal.record(OperationRecord(
+            kind: .createFile,
+            summary: "Created file \"\(name)\"",
+            resultURLs: [targetURL]
+        ))
+        return targetURL
+    }
+
+    public func renameItem(at url: URL, to newName: String) async throws -> URL {
+        try POSIXFileHelpers.validateFilename(newName)
+        let srcURL = url.standardizedFileURL
+        guard let srcStat = POSIXFileHelpers.lstatInfo(at: srcURL) else {
+            throw FinderPlusError.itemNotFound(srcURL)
+        }
+
+        if srcURL.lastPathComponent == newName {
+            return srcURL
+        }
+
+        let dstURL = srcURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(newName, isDirectory: srcStat.isDirectory)
+            .standardizedFileURL
+
+        try POSIXFileHelpers.renameSingleItem(from: srcURL, to: dstURL)
+
+        await journal.record(OperationRecord(
+            kind: .rename,
+            summary: "Renamed \"\(srcURL.lastPathComponent)\" to \"\(newName)\"",
+            sourceURLs: [srcURL],
+            resultURLs: [dstURL],
+            urlPairs: [srcURL: dstURL]
+        ))
+        return dstURL
+    }
+
+    // MARK: - Non-Destructive Merge-First Copy, Move & Paste
+
+    public func copyItems(
+        from sources: [URL],
+        to destinationDirectory: URL,
+        conflictHandler: ConflictHandler?,
+        progressHandler: (@Sendable (FileOperationProgress) -> Void)?
+    ) async throws -> [URL] {
+        try await executeTransfer(
+            sources: sources,
+            destinationDirectory: destinationDirectory,
+            isMove: false,
+            operationKind: .copy,
+            conflictHandler: conflictHandler,
+            progressHandler: progressHandler
+        )
+    }
+
+    public func moveItems(
+        from sources: [URL],
+        to destinationDirectory: URL,
+        conflictHandler: ConflictHandler?,
+        progressHandler: (@Sendable (FileOperationProgress) -> Void)?
+    ) async throws -> [URL] {
+        try await executeTransfer(
+            sources: sources,
+            destinationDirectory: destinationDirectory,
+            isMove: true,
+            operationKind: .move,
+            conflictHandler: conflictHandler,
+            progressHandler: progressHandler
+        )
+    }
+
+    public func executePaste(
+        _ operation: ClipboardOperation,
+        into destinationDirectory: URL,
+        conflictHandler: ConflictHandler?,
+        progressHandler: (@Sendable (FileOperationProgress) -> Void)?
+    ) async throws -> [URL] {
+        switch operation.mode {
+        case .copy:
+            return try await executeTransfer(
+                sources: operation.sourceURLs,
+                destinationDirectory: destinationDirectory,
+                isMove: false,
+                operationKind: .copy,
+                conflictHandler: conflictHandler,
+                progressHandler: progressHandler
+            )
+        case .cut:
+            return try await executeTransfer(
+                sources: operation.sourceURLs,
+                destinationDirectory: destinationDirectory,
+                isMove: true,
+                operationKind: .cutPaste,
+                conflictHandler: conflictHandler,
+                progressHandler: progressHandler
+            )
+        }
+    }
+
+    public func duplicateItems(at urls: [URL]) async throws -> [URL] {
+        guard !urls.isEmpty else { return [] }
+        let standardized = urls.map(\.standardizedFileURL)
+        for src in standardized {
+            guard POSIXFileHelpers.existsNoFollow(at: src) else {
+                throw FinderPlusError.itemNotFound(src)
+            }
+        }
+
+        let workload = estimateWorkload(for: standardized)
+        var tracker = TransferTracker(
+            kind: .duplicate,
+            totalFiles: workload.fileCount,
+            totalBytes: workload.byteCount,
+            progressHandler: nil
+        )
+
+        var duplicatedTopURLs: [URL] = []
+        var createdArtifacts: [URL] = []
+
+        for src in standardized {
+            let parent = src.deletingLastPathComponent()
+            let dst = POSIXFileHelpers.disambiguatedDuplicateURL(for: src, in: parent)
+            try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
+            duplicatedTopURLs.append(dst)
+            createdArtifacts.append(dst)
+        }
+
+        if !createdArtifacts.isEmpty {
+            await journal.record(OperationRecord(
+                kind: .duplicate,
+                summary: "Duplicated \(duplicatedTopURLs.count) item(s)",
+                sourceURLs: standardized,
+                resultURLs: createdArtifacts
+            ))
+        }
+        return duplicatedTopURLs
+    }
+
+    // MARK: - Trash, Permanent Delete & Symlinks
+
+    public func trashItems(at urls: [URL]) async throws -> [TrashRecord] {
+        guard !urls.isEmpty else { return [] }
+        let fm = FileManager.default
+        let standardized = urls.map(\.standardizedFileURL)
+
+        for url in standardized {
+            guard POSIXFileHelpers.existsNoFollow(at: url) else {
+                throw FinderPlusError.itemNotFound(url)
+            }
+        }
+
+        var records: [TrashRecord] = []
+        records.reserveCapacity(standardized.count)
+        for url in standardized {
+            var resultingNSURL: NSURL?
+            do {
+                try fm.trashItem(at: url, resultingItemURL: &resultingNSURL)
+            } catch {
+                throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: url)
+            }
+            let trashedURL = (resultingNSURL as URL?)?.standardizedFileURL ?? url
+            records.append(TrashRecord(originalURL: url, trashedURL: trashedURL))
+        }
+
+        await journal.record(OperationRecord(
+            kind: .trash,
+            summary: "Moved \(records.count) item(s) to Trash",
+            sourceURLs: standardized,
+            resultURLs: records.map(\.trashedURL),
+            trashRecords: records
+        ))
+        return records
+    }
+
+    public func deletePermanently(at urls: [URL]) async throws {
+        guard !urls.isEmpty else { return }
+        let fm = FileManager.default
+        let standardized = urls.map(\.standardizedFileURL)
+        for url in standardized {
+            guard POSIXFileHelpers.existsNoFollow(at: url) else {
+                throw FinderPlusError.itemNotFound(url)
+            }
+        }
+
+        for url in standardized {
+            do {
+                try fm.removeItem(at: url)
+            } catch {
+                throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: url)
+            }
+        }
+
+        await journal.record(OperationRecord(
+            kind: .permanentDelete,
+            summary: "Permanently deleted \(standardized.count) item(s)",
+            sourceURLs: standardized,
+            isUndoable: false
+        ))
+    }
+
+    public func createSymlink(at linkURL: URL, pointingTo destinationURL: URL) async throws {
+        let link = linkURL.standardizedFileURL
+        if POSIXFileHelpers.existsNoFollow(at: link) {
+            throw FinderPlusError.destinationAlreadyExists(link)
+        }
+        do {
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: destinationURL)
+        } catch {
+            throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: link)
+        }
+
+        await journal.record(OperationRecord(
+            kind: .createSymlink,
+            summary: "Created symlink \"\(link.lastPathComponent)\"",
+            sourceURLs: [destinationURL],
+            resultURLs: [link]
+        ))
+    }
+
+    // MARK: - Finder Tags & Permissions
+
+    public func setFinderTags(_ tags: [FinderTag], for urls: [URL]) async throws {
+        let xattrName = "com.apple.metadata:_kMDItemUserTags"
+        let serializedLabels = tags.map(\.xattrRepresentation)
+        let plistData: Data? = if tags.isEmpty {
+            nil
+        } else {
+            try PropertyListSerialization.data(
+                fromPropertyList: serializedLabels,
+                format: .binary,
+                options: 0
+            )
+        }
+
+        for rawURL in urls {
+            let url = rawURL.standardizedFileURL
+            guard let stat = POSIXFileHelpers.lstatInfo(at: url) else {
+                throw FinderPlusError.itemNotFound(url)
+            }
+
+            // 1. Update NSURLTagNamesKey for regular files/folders (skipping symlinks so target is not mutated).
+            if !stat.isSymlink {
+                try? (url as NSURL).setResourceValue(tags.map(\.name), forKey: .tagNamesKey)
+            }
+
+            // 2. Write authoritative `com.apple.metadata:_kMDItemUserTags` binary plist xattr (including color code `\n0..7`).
+            if let plistData {
+                let writeResult = plistData.withUnsafeBytes { rawBuf -> Int32 in
+                    Darwin.setxattr(
+                        url.path,
+                        xattrName,
+                        rawBuf.baseAddress,
+                        plistData.count,
+                        0,
+                        XATTR_NOFOLLOW
+                    )
+                }
+                if writeResult != 0 {
+                    let err = errno
+                    if err == EACCES || err == EPERM {
+                        throw FinderPlusError.permissionDenied(url)
+                    }
+                    throw FinderPlusError.ioFailure("Failed to write Finder tags xattr: \(String(cString: strerror(err)))")
+                }
+            } else {
+                let removeResult = Darwin.removexattr(url.path, xattrName, XATTR_NOFOLLOW)
+                if removeResult != 0 && errno != ENOATTR {
+                    let err = errno
+                    if err == EACCES || err == EPERM {
+                        throw FinderPlusError.permissionDenied(url)
+                    }
+                }
+            }
+        }
+    }
+
+    public func setPermissions(_ posixMode: UInt16, for url: URL) async throws {
+        let target = url.standardizedFileURL
+        guard POSIXFileHelpers.existsNoFollow(at: target) else {
+            throw FinderPlusError.itemNotFound(target)
+        }
+        let masked = mode_t(posixMode & 0o7777)
+        if Darwin.chmod(target.path, masked) != 0 {
+            let err = errno
+            switch err {
+            case ENOENT:
+                throw FinderPlusError.itemNotFound(target)
+            case EACCES, EPERM:
+                throw FinderPlusError.permissionDenied(target)
+            default:
+                throw FinderPlusError.ioFailure("chmod failed: \(String(cString: strerror(err)))")
+            }
+        }
+    }
+
+    // MARK: - Zero-.DS_Store Stripper
+
+    public func stripDSStoreFiles(in directory: URL, recursive: Bool) async throws -> Int {
+        let dirURL = directory.standardizedFileURL
+        guard let stat = POSIXFileHelpers.lstatInfo(at: dirURL), stat.isDirectory else {
+            if !POSIXFileHelpers.existsNoFollow(at: dirURL) {
+                throw FinderPlusError.itemNotFound(dirURL)
+            }
+            return 0
+        }
+
+        var removedCount = 0
+        let rootDSStore = dirURL.appendingPathComponent(".DS_Store")
+        if let dsStat = POSIXFileHelpers.lstatInfo(at: rootDSStore), dsStat.isRegularFile {
+            if Darwin.unlink(rootDSStore.path) == 0 {
+                removedCount += 1
+            }
+        }
+
+        guard recursive else {
+            return removedCount
+        }
+
+        let fm = FileManager.default
+        if let enumerator = fm.enumerator(
+            at: dirURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: []
+        ) {
+            while let nextURL = enumerator.nextObject() as? URL {
+                if let linkStat = POSIXFileHelpers.lstatInfo(at: nextURL), linkStat.isSymlink {
+                    continue
+                }
+                if nextURL.lastPathComponent == ".DS_Store",
+                   let itemStat = POSIXFileHelpers.lstatInfo(at: nextURL),
+                   itemStat.isRegularFile {
+                    if Darwin.unlink(nextURL.path) == 0 {
+                        removedCount += 1
+                    }
+                }
+            }
+        }
+
+        return removedCount
+    }
+
+    // MARK: - Streaming 256 KB Checksums (SHA-256, SHA-512, SHA-1, MD5, IEEE CRC32)
+
+    public func computeChecksum(for url: URL, algorithm: ChecksumAlgorithm) async throws -> ChecksumResult {
+        try Task.checkCancellation()
+        let target = url.standardizedFileURL
+        guard let stat = POSIXFileHelpers.lstatInfo(at: target) else {
+            throw FinderPlusError.itemNotFound(target)
+        }
+        if stat.isDirectory && !stat.isSymlink {
+            throw FinderPlusError.ioFailure("Cannot compute file checksum on directory \(target.lastPathComponent)")
+        }
+
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let fd = Darwin.open(target.path, O_RDONLY | O_CLOEXEC)
+        if fd < 0 {
+            let err = errno
+            switch err {
+            case ENOENT:
+                throw FinderPlusError.itemNotFound(target)
+            case EACCES, EPERM:
+                throw FinderPlusError.permissionDenied(target)
+            default:
+                throw FinderPlusError.ioFailure("Unable to open \(target.lastPathComponent): \(String(cString: strerror(err)))")
+            }
+        }
+        defer { Darwin.close(fd) }
+
+        let chunkSize = 256 * 1024 // 256 KB streaming buffer
+        let rawBuffer = UnsafeMutableRawBufferPointer.allocate(byteCount: chunkSize, alignment: 16)
+        defer { rawBuffer.deallocate() }
+
+        var totalBytes: Int64 = 0
+
+        let hexDigest: String
+        switch algorithm {
+        case .sha256:
+            var hasher = SHA256()
+            while true {
+                try Task.checkCancellation()
+                let bytesRead = Darwin.read(fd, rawBuffer.baseAddress, chunkSize)
+                if bytesRead < 0 {
+                    if errno == EINTR { continue }
+                    throw FinderPlusError.ioFailure("Read failure: \(String(cString: strerror(errno)))")
+                }
+                if bytesRead == 0 { break }
+                totalBytes += Int64(bytesRead)
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: rawBuffer.baseAddress, count: bytesRead))
+            }
+            hexDigest = Self.hexString(from: hasher.finalize())
+
+        case .sha512:
+            var hasher = SHA512()
+            while true {
+                try Task.checkCancellation()
+                let bytesRead = Darwin.read(fd, rawBuffer.baseAddress, chunkSize)
+                if bytesRead < 0 {
+                    if errno == EINTR { continue }
+                    throw FinderPlusError.ioFailure("Read failure: \(String(cString: strerror(errno)))")
+                }
+                if bytesRead == 0 { break }
+                totalBytes += Int64(bytesRead)
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: rawBuffer.baseAddress, count: bytesRead))
+            }
+            hexDigest = Self.hexString(from: hasher.finalize())
+
+        case .sha1:
+            var hasher = Insecure.SHA1()
+            while true {
+                try Task.checkCancellation()
+                let bytesRead = Darwin.read(fd, rawBuffer.baseAddress, chunkSize)
+                if bytesRead < 0 {
+                    if errno == EINTR { continue }
+                    throw FinderPlusError.ioFailure("Read failure: \(String(cString: strerror(errno)))")
+                }
+                if bytesRead == 0 { break }
+                totalBytes += Int64(bytesRead)
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: rawBuffer.baseAddress, count: bytesRead))
+            }
+            hexDigest = Self.hexString(from: hasher.finalize())
+
+        case .md5:
+            var hasher = Insecure.MD5()
+            while true {
+                try Task.checkCancellation()
+                let bytesRead = Darwin.read(fd, rawBuffer.baseAddress, chunkSize)
+                if bytesRead < 0 {
+                    if errno == EINTR { continue }
+                    throw FinderPlusError.ioFailure("Read failure: \(String(cString: strerror(errno)))")
+                }
+                if bytesRead == 0 { break }
+                totalBytes += Int64(bytesRead)
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: rawBuffer.baseAddress, count: bytesRead))
+            }
+            hexDigest = Self.hexString(from: hasher.finalize())
+
+        case .crc32:
+            var crc = IEEECRC32()
+            while true {
+                try Task.checkCancellation()
+                let bytesRead = Darwin.read(fd, rawBuffer.baseAddress, chunkSize)
+                if bytesRead < 0 {
+                    if errno == EINTR { continue }
+                    throw FinderPlusError.ioFailure("Read failure: \(String(cString: strerror(errno)))")
+                }
+                if bytesRead == 0 { break }
+                totalBytes += Int64(bytesRead)
+                crc.update(UnsafeRawBufferPointer(start: rawBuffer.baseAddress, count: bytesRead))
+            }
+            hexDigest = crc.finalizeHex()
+        }
+
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+        return ChecksumResult(
+            url: target,
+            algorithm: algorithm,
+            hexDigest: hexDigest,
+            byteCount: totalBytes,
+            durationMilliseconds: elapsedMs
+        )
+    }
+
+    // MARK: - Footprints History & Undo
+
+    public func operationHistory() async -> [OperationRecord] {
+        await journal.history()
+    }
+
+    public func undoLastOperation() async throws -> OperationRecord? {
+        try await journal.undoLastOperation()
+    }
+
+    // MARK: - Private Merge-First Transfer Engine
+
+    private struct TransferTracker {
+        let id = UUID()
+        let kind: FileOperationKind
+        var completedFiles: Int = 0
+        let totalFiles: Int
+        var completedBytes: Int64 = 0
+        let totalBytes: Int64
+        let startNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+        let progressHandler: (@Sendable (FileOperationProgress) -> Void)?
+
+        var stickyDirectoryResolution: ConflictResolution?
+        var stickyFileResolution: ConflictResolution?
+
+        /// Newly created files or newly created directories (for safe undo of copies & cleanup of merged moves).
+        var createdArtifacts: [URL] = []
+        /// `originalSourceURL -> finalDestinationURL` pairs for safe undo of moves / cut-pastes.
+        var movedPairs: [URL: URL] = [:]
+
+        mutating func report(currentItemURL: URL?) {
+            guard let progressHandler else { return }
+            let elapsedSeconds = max(0.000_1, Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000_000.0)
+            let rate = completedBytes > 0 ? Double(completedBytes) / elapsedSeconds : nil
+            progressHandler(FileOperationProgress(
+                id: id,
+                kind: kind,
+                completedFiles: completedFiles,
+                totalFiles: totalFiles,
+                completedBytes: completedBytes,
+                totalBytes: totalBytes,
+                currentItemURL: currentItemURL,
+                bytesPerSecond: rate
+            ))
+        }
+    }
+
+    private func executeTransfer(
+        sources: [URL],
+        destinationDirectory: URL,
+        isMove: Bool,
+        operationKind: FileOperationKind,
+        conflictHandler: ConflictHandler?,
+        progressHandler: (@Sendable (FileOperationProgress) -> Void)?
+    ) async throws -> [URL] {
+        guard !sources.isEmpty else { return [] }
+
+        let dstDir = destinationDirectory.standardizedFileURL
+        guard FileManager.default.fileExists(atPath: dstDir.path) else {
+            throw FinderPlusError.itemNotFound(dstDir)
+        }
+        let canonicalDstDir = dstDir.resolvingSymlinksInPath().standardizedFileURL
+
+        let standardizedSources = sources.map(\.standardizedFileURL)
+
+        // Pre-flight validation: ensure every source exists AND guard against copying/moving a folder into itself or its descendant!
+        for src in standardizedSources {
+            guard let srcStat = POSIXFileHelpers.lstatInfo(at: src) else {
+                throw FinderPlusError.itemNotFound(src)
+            }
+            if srcStat.isDirectory && !srcStat.isSymlink {
+                let canonicalSrc = src.resolvingSymlinksInPath().standardizedFileURL
+                let srcPrefix = canonicalSrc.path.hasSuffix("/") ? canonicalSrc.path : canonicalSrc.path + "/"
+                if canonicalDstDir.path == canonicalSrc.path || canonicalDstDir.path.hasPrefix(srcPrefix) {
+                    throw FinderPlusError.ioFailure(
+                        "Cannot \(isMove ? "move" : "copy") folder \"\(src.lastPathComponent)\" into itself or one of its subfolders."
+                    )
+                }
+            }
+        }
+
+        let workload = estimateWorkload(for: standardizedSources)
+        var tracker = TransferTracker(
+            kind: operationKind,
+            totalFiles: workload.fileCount,
+            totalBytes: workload.byteCount,
+            progressHandler: progressHandler
+        )
+        tracker.report(currentItemURL: standardizedSources.first)
+
+        var topLevelResults: [URL] = []
+        topLevelResults.reserveCapacity(standardizedSources.count)
+
+        for (idx, src) in standardizedSources.enumerated() {
+            try Task.checkCancellation()
+            let srcParent = src.deletingLastPathComponent().standardizedFileURL
+
+            // Same-folder Paste / Move / Copy handling:
+            if srcParent.resolvingSymlinksInPath().path == canonicalDstDir.path {
+                if isMove {
+                    // Same-folder cut/move is a safe no-op!
+                    topLevelResults.append(src)
+                    continue
+                } else {
+                    // Same-folder copy auto-disambiguates (`name copy.ext` / `name (2).ext`).
+                    let disambiguatedDst = POSIXFileHelpers.disambiguatedDuplicateURL(for: src, in: dstDir)
+                    try cloneTreeNonColliding(from: src, to: disambiguatedDst, tracker: &tracker)
+                    tracker.createdArtifacts.append(disambiguatedDst)
+                    topLevelResults.append(disambiguatedDst)
+                    continue
+                }
+            }
+
+            let srcStat = POSIXFileHelpers.lstatInfo(at: src)
+            let isDir = (srcStat?.isDirectory ?? false) && !(srcStat?.isSymlink ?? false)
+            let targetURL = dstDir.appendingPathComponent(src.lastPathComponent, isDirectory: isDir).standardizedFileURL
+            let remainingHint = max(0, standardizedSources.count - idx - 1)
+
+            if let finalURL = try await transferNode(
+                from: src,
+                to: targetURL,
+                isMove: isMove,
+                isTopLevel: true,
+                remainingHint: remainingHint,
+                conflictHandler: conflictHandler,
+                tracker: &tracker
+            ) {
+                topLevelResults.append(finalURL)
+            }
+        }
+
+        tracker.report(currentItemURL: nil)
+
+        // Record Footprints undo entry if disk mutations occurred.
+        if isMove {
+            if !tracker.movedPairs.isEmpty {
+                await journal.record(OperationRecord(
+                    kind: operationKind,
+                    summary: "\(operationKind == .cutPaste ? "Cut & pasted" : "Moved") \(topLevelResults.count) item(s) to \"\(dstDir.lastPathComponent)\"",
+                    sourceURLs: standardizedSources,
+                    resultURLs: tracker.createdArtifacts.isEmpty ? topLevelResults : tracker.createdArtifacts,
+                    urlPairs: tracker.movedPairs
+                ))
+            }
+        } else {
+            if !tracker.createdArtifacts.isEmpty {
+                await journal.record(OperationRecord(
+                    kind: operationKind,
+                    summary: "Copied \(topLevelResults.count) item(s) to \"\(dstDir.lastPathComponent)\"",
+                    sourceURLs: standardizedSources,
+                    resultURLs: tracker.createdArtifacts
+                ))
+            }
+        }
+
+        return topLevelResults
+    }
+
+    private func transferNode(
+        from src: URL,
+        to dst: URL,
+        isMove: Bool,
+        isTopLevel: Bool,
+        remainingHint: Int,
+        conflictHandler: ConflictHandler?,
+        tracker: inout TransferTracker
+    ) async throws -> URL? {
+        try Task.checkCancellation()
+        guard let srcStat = POSIXFileHelpers.lstatInfo(at: src) else {
+            throw FinderPlusError.itemNotFound(src)
+        }
+
+        let srcIsRealDir = srcStat.isDirectory && !srcStat.isSymlink && !POSIXFileHelpers.isPackageURL(src, isDirectory: true)
+
+        // Fast path: No collision at `dst`!
+        guard let dstStat = POSIXFileHelpers.lstatInfo(at: dst) else {
+            if isMove {
+                try moveNonColliding(from: src, to: dst, srcStat: srcStat, tracker: &tracker)
+                tracker.movedPairs[src] = dst
+            } else {
+                try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
+                tracker.createdArtifacts.append(dst)
+            }
+            return dst
+        }
+
+        // Collision exists at `dst`!
+        let dstIsRealDir = dstStat.isDirectory && !dstStat.isSymlink && !POSIXFileHelpers.isPackageURL(dst, isDirectory: true)
+        let isDirectoryConflict = srcIsRealDir && dstIsRealDir
+
+        let resolution = await resolveConflict(
+            src: src,
+            srcStat: srcStat,
+            dst: dst,
+            dstStat: dstStat,
+            isDirectoryConflict: isDirectoryConflict,
+            remainingHint: remainingHint,
+            conflictHandler: conflictHandler,
+            tracker: &tracker
+        )
+
+        switch resolution {
+        case .skip:
+            return nil
+
+        case .keepBoth:
+            let disambiguated = POSIXFileHelpers.disambiguatedKeepBothURL(for: dst)
+            if isMove {
+                try moveNonColliding(from: src, to: disambiguated, srcStat: srcStat, tracker: &tracker)
+                tracker.movedPairs[src] = disambiguated
+            } else {
+                try cloneTreeNonColliding(from: src, to: disambiguated, tracker: &tracker)
+                tracker.createdArtifacts.append(disambiguated)
+            }
+            return disambiguated
+
+        case .replace:
+            try replaceDestination(from: src, srcStat: srcStat, at: dst, isMove: isMove, tracker: &tracker)
+            return dst
+
+        case .merge:
+            guard isDirectoryConflict else {
+                // Safety fallback: if `.merge` was returned for a leaf file collision, never overwrite — keep both!
+                let disambiguated = POSIXFileHelpers.disambiguatedKeepBothURL(for: dst)
+                if isMove {
+                    try moveNonColliding(from: src, to: disambiguated, srcStat: srcStat, tracker: &tracker)
+                    tracker.movedPairs[src] = disambiguated
+                } else {
+                    try cloneTreeNonColliding(from: src, to: disambiguated, tracker: &tracker)
+                    tracker.createdArtifacts.append(disambiguated)
+                }
+                return disambiguated
+            }
+
+            // NON-DESTRUCTIVE RECURSIVE FOLDER MERGE:
+            // NEVER delete `dst`! Preserve all pre-existing files/folders in `dst` and merge `src`'s children.
+            let fm = FileManager.default
+            let children: [URL]
+            do {
+                children = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil, options: [])
+                    .map(\.standardizedFileURL)
+                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            } catch {
+                throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: src)
+            }
+
+            for (childIdx, srcChild) in children.enumerated() {
+                let childStat = POSIXFileHelpers.lstatInfo(at: srcChild)
+                let childIsDir = (childStat?.isDirectory ?? false) && !(childStat?.isSymlink ?? false)
+                let dstChild = dst.appendingPathComponent(srcChild.lastPathComponent, isDirectory: childIsDir).standardizedFileURL
+                let childRemaining = remainingHint + max(0, children.count - childIdx - 1)
+                _ = try await transferNode(
+                    from: srcChild,
+                    to: dstChild,
+                    isMove: isMove,
+                    isTopLevel: false,
+                    remainingHint: childRemaining,
+                    conflictHandler: conflictHandler,
+                    tracker: &tracker
+                )
+            }
+
+            // If moving, clean up `src` directory ONLY if all children were moved out (i.e. none were `.skip`ped!).
+            if isMove {
+                if let remaining = try? fm.contentsOfDirectory(atPath: src.path), remaining.isEmpty {
+                    try? fm.removeItem(at: src)
+                }
+            }
+
+            return dst
+        }
+    }
+
+    private func resolveConflict(
+        src: URL,
+        srcStat: POSIXFileHelpers.StatMetadata,
+        dst: URL,
+        dstStat: POSIXFileHelpers.StatMetadata,
+        isDirectoryConflict: Bool,
+        remainingHint: Int,
+        conflictHandler: ConflictHandler?,
+        tracker: inout TransferTracker
+    ) async -> ConflictResolution {
+        if isDirectoryConflict, let stickyDir = tracker.stickyDirectoryResolution {
+            return stickyDir
+        }
+        if !isDirectoryConflict, let stickyFile = tracker.stickyFileResolution {
+            return stickyFile
+        }
+
+        guard let conflictHandler else {
+            // Crucial Merge-First Guarantee: Folder collisions default to `.merge` when `conflictHandler == nil`!
+            return isDirectoryConflict ? .merge : .keepBoth
+        }
+
+        let conflict = FileConflict(
+            sourceURL: src,
+            destinationURL: dst,
+            isDirectoryConflict: isDirectoryConflict,
+            sourceSize: srcStat.size,
+            destinationSize: dstStat.size,
+            sourceModificationDate: srcStat.modificationDate,
+            destinationModificationDate: dstStat.modificationDate,
+            remainingConflictsCount: remainingHint
+        )
+        let decision = await conflictHandler(conflict)
+        if decision.applyToAll {
+            if isDirectoryConflict {
+                tracker.stickyDirectoryResolution = decision.resolution
+                if decision.resolution != .merge {
+                    tracker.stickyFileResolution = decision.resolution
+                }
+            } else {
+                tracker.stickyFileResolution = decision.resolution
+            }
+        }
+        return decision.resolution
+    }
+
+    // MARK: - APFS CoW File & Tree Cloning (`Darwin.copyfile` with `COPYFILE_ALL | COPYFILE_CLONE`)
+
+    private func cloneTreeNonColliding(
+        from src: URL,
+        to dst: URL,
+        tracker: inout TransferTracker
+    ) throws {
+        guard let srcStat = POSIXFileHelpers.lstatInfo(at: src) else {
+            throw FinderPlusError.itemNotFound(src)
+        }
+
+        let fm = FileManager.default
+        if srcStat.isSymlink {
+            let linkTarget = try fm.destinationOfSymbolicLink(atPath: src.path)
+            if Darwin.symlink(linkTarget, dst.path) != 0 {
+                throw FinderPlusError.ioFailure("symlink failed: \(String(cString: strerror(errno)))")
+            }
+            tracker.completedFiles += 1
+            tracker.report(currentItemURL: src)
+            return
+        }
+
+        if srcStat.isDirectory {
+            do {
+                try fm.createDirectory(at: dst, withIntermediateDirectories: false)
+            } catch {
+                throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: dst)
+            }
+            _ = Darwin.chmod(dst.path, srcStat.mode & 0o7777)
+
+            let children: [URL]
+            do {
+                children = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil, options: [])
+                    .map(\.standardizedFileURL)
+            } catch {
+                throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: src)
+            }
+
+            for child in children {
+                let childStat = POSIXFileHelpers.lstatInfo(at: child)
+                let childIsDir = (childStat?.isDirectory ?? false) && !(childStat?.isSymlink ?? false)
+                let dstChild = dst.appendingPathComponent(child.lastPathComponent, isDirectory: childIsDir).standardizedFileURL
+                try cloneTreeNonColliding(from: child, to: dstChild, tracker: &tracker)
+            }
+            return
+        }
+
+        try cloneSingleFile(from: src, to: dst, fileSize: srcStat.size, tracker: &tracker)
+    }
+
+    private func cloneSingleFile(
+        from src: URL,
+        to dst: URL,
+        fileSize: Int64,
+        tracker: inout TransferTracker
+    ) throws {
+        let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE)
+        let state = copyfile_state_alloc()
+        defer { _ = copyfile_state_free(state) }
+
+        let baseBytesBeforeFile = tracker.completedBytes
+
+        final class CallbackContext {
+            let baseBytes: Int64
+            let fileURL: URL
+            var latestCopiedInFile: Int64 = 0
+            let reportDelta: (Int64, URL) -> Void
+
+            init(baseBytes: Int64, fileURL: URL, reportDelta: @escaping (Int64, URL) -> Void) {
+                self.baseBytes = baseBytes
+                self.fileURL = fileURL
+                self.reportDelta = reportDelta
+            }
+        }
+
+        let id = tracker.id
+        let kind = tracker.kind
+        let completedFilesSnapshot = tracker.completedFiles
+        let totalFiles = tracker.totalFiles
+        let totalBytes = tracker.totalBytes
+        let startNs = tracker.startNs
+        let handler = tracker.progressHandler
+
+        let context = CallbackContext(baseBytes: baseBytesBeforeFile, fileURL: src) { copiedSoFar, currentURL in
+            guard let handler else { return }
+            let elapsed = max(0.000_1, Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000_000.0)
+            let cumulative = baseBytesBeforeFile + copiedSoFar
+            handler(FileOperationProgress(
+                id: id,
+                kind: kind,
+                completedFiles: completedFilesSnapshot,
+                totalFiles: totalFiles,
+                completedBytes: cumulative,
+                totalBytes: totalBytes,
+                currentItemURL: currentURL,
+                bytesPerSecond: cumulative > 0 ? Double(cumulative) / elapsed : nil
+            ))
+        }
+
+        if state != nil && handler != nil {
+            let callback: copyfile_callback_t = { what, stage, cState, _, _, ctx in
+                guard what == COPYFILE_COPY_DATA,
+                      stage == COPYFILE_PROGRESS,
+                      let cState,
+                      let ctx else {
+                    return Int32(COPYFILE_CONTINUE)
+                }
+                var copied: off_t = 0
+                if copyfile_state_get(cState, UInt32(COPYFILE_STATE_COPIED), &copied) == 0 {
+                    let box = Unmanaged<CallbackContext>.fromOpaque(ctx).takeUnretainedValue()
+                    box.latestCopiedInFile = Int64(copied)
+                    box.reportDelta(Int64(copied), box.fileURL)
+                }
+                return Int32(COPYFILE_CONTINUE)
+            }
+            var cb: copyfile_callback_t? = callback
+            withUnsafeMutablePointer(to: &cb) { cbPtr in
+                _ = copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), UnsafeRawPointer(cbPtr).assumingMemoryBound(to: UnsafeRawPointer?.self).pointee)
+            }
+            let rawCtx = Unmanaged.passUnretained(context).toOpaque()
+            _ = copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), rawCtx)
+        }
+
+        let rc = withExtendedLifetime(context) {
+            Darwin.copyfile(src.path, dst.path, state, flags)
+        }
+
+        if rc != 0 {
+            let err = errno
+            switch err {
+            case ENOENT:
+                throw FinderPlusError.itemNotFound(src)
+            case EACCES, EPERM:
+                throw FinderPlusError.permissionDenied(dst)
+            case EEXIST:
+                throw FinderPlusError.destinationAlreadyExists(dst)
+            default:
+                throw FinderPlusError.ioFailure("copyfile failed for \(src.lastPathComponent): \(String(cString: strerror(err)))")
+            }
+        }
+
+        tracker.completedFiles += 1
+        tracker.completedBytes = baseBytesBeforeFile + fileSize
+        tracker.report(currentItemURL: src)
+    }
+
+    private func moveNonColliding(
+        from src: URL,
+        to dst: URL,
+        srcStat: POSIXFileHelpers.StatMetadata,
+        tracker: inout TransferTracker
+    ) throws {
+        let subtreeStats = estimateWorkload(for: [src])
+        do {
+            try FileManager.default.moveItem(at: src, to: dst)
+        } catch {
+            throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: src)
+        }
+        tracker.completedFiles += max(1, subtreeStats.fileCount)
+        tracker.completedBytes += subtreeStats.byteCount
+        tracker.report(currentItemURL: src)
+    }
+
+    private func replaceDestination(
+        from src: URL,
+        srcStat: POSIXFileHelpers.StatMetadata,
+        at dst: URL,
+        isMove: Bool,
+        tracker: inout TransferTracker
+    ) throws {
+        let fm = FileManager.default
+        let backupURL = dst.deletingLastPathComponent().appendingPathComponent(".fp-replace-bak-\(UUID().uuidString)")
+        do {
+            try fm.moveItem(at: dst, to: backupURL)
+        } catch {
+            throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: dst)
+        }
+
+        do {
+            if isMove {
+                try moveNonColliding(from: src, to: dst, srcStat: srcStat, tracker: &tracker)
+            } else {
+                try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
+            }
+            try? fm.removeItem(at: backupURL)
+        } catch {
+            try? fm.removeItem(at: dst)
+            try? fm.moveItem(at: backupURL, to: dst)
+            throw error
+        }
+    }
+
+    private func estimateWorkload(for urls: [URL]) -> (fileCount: Int, byteCount: Int64) {
+        var files = 0
+        var bytes: Int64 = 0
+        let fm = FileManager.default
+
+        for url in urls {
+            guard let st = POSIXFileHelpers.lstatInfo(at: url) else { continue }
+            if st.isSymlink || !st.isDirectory {
+                files += 1
+                bytes += st.isRegularFile ? st.size : 0
+            } else {
+                if let enumerator = fm.enumerator(
+                    at: url,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                ) {
+                    var sawAny = false
+                    while let child = enumerator.nextObject() as? URL {
+                        guard let cst = POSIXFileHelpers.lstatInfo(at: child) else { continue }
+                        if cst.isSymlink {
+                            enumerator.skipDescendants()
+                            files += 1
+                            sawAny = true
+                        } else if cst.isRegularFile {
+                            files += 1
+                            bytes += cst.size
+                            sawAny = true
+                        }
+                    }
+                    if !sawAny {
+                        files += 1
+                    }
+                }
+            }
+        }
+        return (max(1, files), bytes)
+    }
+
+    private static func hexString<D: Digest>(from digest: D) -> String {
+        var out = ""
+        out.reserveCapacity(D.byteCount * 2)
+        let hexDigits: [Character] = Array("0123456789abcdef")
+        for byte in digest {
+            out.append(hexDigits[Int(byte >> 4)])
+            out.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return out
+    }
+}
+
+// MARK: - Table-Driven IEEE 802.3 CRC-32
+
+private struct IEEECRC32: Sendable {
+    private static let table: [UInt32] = {
+        (0..<256).map { i -> UInt32 in
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                if (c & 1) != 0 {
+                    c = 0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >>= 1
+                }
+            }
+            return c
+        }
+    }()
+
+    private var state: UInt32 = 0xFFFF_FFFF
+
+    mutating func update(_ buffer: UnsafeRawBufferPointer) {
+        var crc = state
+        for byte in buffer {
+            let idx = Int((crc ^ UInt32(byte)) & 0xFF)
+            crc = Self.table[idx] ^ (crc >> 8)
+        }
+        state = crc
+    }
+
+    func finalize() -> UInt32 {
+        state ^ 0xFFFF_FFFF
+    }
+
+    func finalizeHex() -> String {
+        String(format: "%08x", finalize())
+    }
+}
