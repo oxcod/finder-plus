@@ -10,7 +10,13 @@ import FinderPlusChrome
 
 enum CLILaunchAction: Sendable {
     case exitImmediately(Int32)
-    case launchGUI(initialURLs: [URL], initialLayout: PaneLayout?, windowSize: CGSize?)
+    case launchGUI(
+        initialURLs: [URL],
+        initialLayout: PaneLayout?,
+        windowSize: CGSize?,
+        initialSearchQuery: String?,
+        openExcludedSettings: Bool
+    )
 }
 
 enum FinderPlusCLI {
@@ -23,6 +29,8 @@ enum FinderPlusCLI {
       fp                           Open current working directory (or saved session)
       fp [paths...]                Open folder(s) or reveal file(s) in FinderPlus
       fp -d <dirA> <dirB>          Open <dirA> and <dirB> side-by-side in Dual Horizontal mode
+      fp --search <query>          Open Everything Search (⌘F) immediately with <query>
+      fp --settings-excluded       Open Settings directly on Excluded Scan Directories
       fp --window-size <WxH>       Set initial main window size (default: 1280x800)
       fp --activate-default        Set FinderPlus as default macOS file manager & exit 0
       fp --restore-finder          Atomically restore Apple Finder as default & exit 0
@@ -41,6 +49,8 @@ enum FinderPlusCLI {
         var optionsTerminated = false
         var dualModeRequested = false
         var parsedWindowSize: CGSize?
+        var parsedSearchQuery: String?
+        var openExcludedSettings = false
         var userPaths: [URL] = []
 
         var idx = 0
@@ -71,6 +81,26 @@ enum FinderPlusCLI {
                 }
                 if token == "-d" || token == "--dual" {
                     dualModeRequested = true
+                    idx += 1
+                    continue
+                }
+                if token == "--search" {
+                    if idx + 1 < args.count {
+                        parsedSearchQuery = args[idx + 1]
+                        idx += 2
+                    } else {
+                        parsedSearchQuery = ""
+                        idx += 1
+                    }
+                    continue
+                }
+                if token.hasPrefix("--search=") {
+                    parsedSearchQuery = String(token.dropFirst("--search=".count))
+                    idx += 1
+                    continue
+                }
+                if token == "--settings-excluded" {
+                    openExcludedSettings = true
                     idx += 1
                     continue
                 }
@@ -113,7 +143,9 @@ enum FinderPlusCLI {
             return .launchGUI(
                 initialURLs: Array(userPaths.prefix(2)),
                 initialLayout: .dualHorizontal,
-                windowSize: parsedWindowSize
+                windowSize: parsedWindowSize,
+                initialSearchQuery: parsedSearchQuery,
+                openExcludedSettings: openExcludedSettings
             )
         }
 
@@ -124,15 +156,29 @@ enum FinderPlusCLI {
             return .launchGUI(
                 initialURLs: userPaths,
                 initialLayout: layout,
-                windowSize: parsedWindowSize
+                windowSize: parsedWindowSize,
+                initialSearchQuery: parsedSearchQuery,
+                openExcludedSettings: openExcludedSettings
             )
         }
 
         if executableName == "fp" && pwdPath != "/" {
-            return .launchGUI(initialURLs: [pwdURL], initialLayout: nil, windowSize: parsedWindowSize)
+            return .launchGUI(
+                initialURLs: [pwdURL],
+                initialLayout: nil,
+                windowSize: parsedWindowSize,
+                initialSearchQuery: parsedSearchQuery,
+                openExcludedSettings: openExcludedSettings
+            )
         }
 
-        return .launchGUI(initialURLs: [], initialLayout: nil, windowSize: parsedWindowSize)
+        return .launchGUI(
+            initialURLs: [],
+            initialLayout: nil,
+            windowSize: parsedWindowSize,
+            initialSearchQuery: parsedSearchQuery,
+            openExcludedSettings: openExcludedSettings
+        )
     }
 
     private static func parseWindowSize(_ raw: String) -> CGSize? {
@@ -212,6 +258,9 @@ final class FinderPlusAppController {
     let services: FinderPlusServices
     let workspace: WorkspaceViewModel
     let initialWindowSize: NSSize
+    private let initialSearchQuery: String?
+    private let openExcludedSettingsOnLaunch: Bool
+    private var didApplyInitialCLIOverlays = false
     private var mainWindow: NSWindow?
 
     private init() {
@@ -225,9 +274,11 @@ final class FinderPlusAppController {
         switch launchAction {
         case .exitImmediately(let exitCode):
             Darwin.exit(exitCode)
-        case .launchGUI(let initialURLs, let initialLayout, let customSize):
+        case .launchGUI(let initialURLs, let initialLayout, let customSize, let searchQuery, let openExcludedSettings):
             self.initialWindowSize = customSize.map { NSSize(width: $0.width, height: $0.height) }
                 ?? Self.defaultWindowSize
+            self.initialSearchQuery = searchQuery
+            self.openExcludedSettingsOnLaunch = openExcludedSettings
             self.workspace = WorkspaceViewModel(
                 services: liveServices,
                 initialURLs: initialURLs,
@@ -295,6 +346,29 @@ final class FinderPlusAppController {
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
         UnifiedWindowChromeLayout.alignTrafficLights(in: window)
+        applyInitialCLIOverlaysIfNeeded()
+    }
+
+    private func applyInitialCLIOverlaysIfNeeded() {
+        guard !didApplyInitialCLIOverlays else { return }
+        didApplyInitialCLIOverlays = true
+
+        if let query = initialSearchQuery {
+            workspace.presentCommandPalette(tab: .search)
+            workspace.commandPaletteQuery = query
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                workspace.triggerLiveSearch()
+            }
+        }
+
+        if openExcludedSettingsOnLaunch {
+            workspace.selectedSettingsSection = .excludedDirectories
+            workspace.refreshFinderReplacementStatus()
+            DispatchQueue.main.async { [workspace] in
+                workspace.selectedSettingsSection = .excludedDirectories
+                workspace.isSettingsPresented = true
+            }
+        }
     }
 
     func toggleGlobalSummon() {

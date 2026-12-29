@@ -62,13 +62,13 @@ A follow-up `codex review --commit ee27539` identified 4 residual edge cases in 
 ### 3.2 Phase-2 Enhancements Audited (Excluded Scan Directories, Shallow-First Search & Bilingual `简体中文 / English` UI)
 
 - **Configurable Excluded Scan Directories (`24` default presets)**: `DarwinFolderSizeService.setExcludedDirectories(_:)` skips excluded folders (`node_modules`, `.git`, `.cache`, `.venv`, `target`, `.build`, `DerivedData`, `Pods`, etc.) with `0` disk I/O (`已跳过 / Skipped` badge), and `SettingsSheetView` provides full chip management + independent Search / Folder-Size toggles.
-- **Phase-0 Shallow-First Search & Depth-Aware Ranking (`HybridSearchEngine.swift`, `WorkspaceViewModel.swift`, `CommandAndSearchPaletteView.swift`)**: Immediate Depth-1 & Depth-2 `DarwinDirectoryScanner` pass + depth/folder priority bonus + `fd --min-depth 3 --exclude ...` (`allowedExitCodes: [0, 1]`) + `rg --glob !<dir>/**` + per-search `已跳过排除目录 / Skip Excluded` override chip + dedicated toolbar `🔍 搜索 ⌘F` button.
+- **Phase-0 Shallow-First Search & Depth-Aware Ranking (`HybridSearchEngine.swift`, `WorkspaceViewModel.swift`, `CommandAndSearchPaletteView.swift`)**: Immediate Depth-1 & Depth-2 `DarwinDirectoryScanner` pass (tracking `(st_dev, st_ino)` across filesystems) + depth/folder priority bonus + glob-escaped directory-only exclusions (`fd --min-depth 3 --exclude <escaped>/`, `rg --glob !<escaped>/**`, Spotlight ancestor-directory filter) + comma-delimited excluded names preserving internal spaces (`Application Support`) + per-search `已跳过排除目录 / Skip Excluded` override chip + dedicated toolbar `🔍 搜索 ⌘F` button.
 - **Zero-Restart Bilingual Localization (`Localization.swift`, `BrowserUI`, `Chrome`, `App`)**: `AppLanguage` (`.chineseSimplified`, `.english`, `.system`), 1-click toolbar `中 / EN` pill, and live localization across all AppKit/SwiftUI views, `NSMenu` context menus, QuickLook Inspector, sheets, and macOS menus.
 
 ---
 
 ## 4. Verification Summary
 
-- **Unit & Regression Test Suites**: **`37/37` passing (`100%` green)** across `FinderPlusCoreTests` (`11`), `FinderPlusEngineTests` (`14`), and `FinderPlusOpsTests` (`12`).
+- **Unit & Regression Test Suites**: **`38/38` passing (`100%` green)** across `FinderPlusCoreTests` (`11`), `FinderPlusEngineTests` (`15`), and `FinderPlusOpsTests` (`12`).
 - **Compiler & Packaging**: `0` errors and `0` Swift 6.4 strict-concurrency warnings across Debug and Release builds; `/Applications/FinderPlus.app` passes `codesign --verify --deep --strict`.
 - **Final Post-Fix Codex Review (`codex review --commit HEAD`)**: Verified clean across all targets.

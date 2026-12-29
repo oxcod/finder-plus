@@ -1027,4 +1027,66 @@ struct FinderPlusEngineTests {
         #expect(fullInfo.logicalBytes == 510_000)
         #expect(fullInfo.fileCount == 4)
     }
+
+    @Test("Regular files sharing excluded names (target/dist) remain searchable and glob metacharacter dirs (build[1], foo*) behave identically across CLI and native search")
+    func regularFilesNamedTargetAndGlobMetacharacterExcludedDirectories() async throws {
+        let sandbox = try TempSandbox(prefix: "fp-glob-dir-only")
+        defer { sandbox.cleanup() }
+
+        // Regular files named `target` at Depth 1 and Depth 4 MUST remain searchable!
+        let rootTargetFile = try sandbox.writeText("target", "GLOB_DIR_ONLY_NEEDLE root target file\n")
+        let deepTargetFile = try sandbox.writeText("app/src/deep/target", "GLOB_DIR_ONLY_NEEDLE deep target file\n")
+
+        // Directory named `target` and its contents MUST be excluded!
+        _ = try sandbox.writeText("app/target/buried_target_artifact.txt", "GLOB_DIR_ONLY_NEEDLE buried in target dir\n")
+
+        // Literal glob-metacharacter excluded directories `build[1]` and `foo*` MUST be excluded,
+        // while non-excluded siblings `build1` and `foobar` MUST NOT be falsely matched by unescaped globs!
+        _ = try sandbox.writeText("app/src/build[1]/buried_target_bracket.txt", "GLOB_DIR_ONLY_NEEDLE inside build[1]\n")
+        let keptBuild1File = try sandbox.writeText("app/src/build1/kept_target_one.txt", "GLOB_DIR_ONLY_NEEDLE inside build1\n")
+        _ = try sandbox.writeText("app/src/foo*/buried_target_star.txt", "GLOB_DIR_ONLY_NEEDLE inside foo*\n")
+        let keptFoobarFile = try sandbox.writeText("app/src/foobar/kept_target_bar.txt", "GLOB_DIR_ONLY_NEEDLE inside foobar\n")
+
+        var customExclusions = Set(AppSettings.defaultExcludedDirectoryNames)
+        customExclusions.insert("build[1]")
+        customExclusions.insert("foo*")
+
+        let expectedURLs: Set<URL> = [
+            rootTargetFile,
+            deepTargetFile,
+            keptBuild1File,
+            keptFoobarFile
+        ]
+
+        let cliEngine = HybridSearchEngine(preferNativeFallbacks: false)
+        let nativeEngine = HybridSearchEngine(preferNativeFallbacks: true)
+
+        // 1. `.filename` parity between `fd` and native BFS
+        let filenameQuery = SearchQuery(
+            text: "target",
+            mode: .filename,
+            scope: .currentSubtree,
+            rootURL: sandbox.url,
+            includeHidden: true,
+            excludedDirectoryNames: customExclusions
+        )
+        let cliFilenameHits = try await cliEngine.searchAll(filenameQuery)
+        let nativeFilenameHits = try await nativeEngine.searchAll(filenameQuery)
+        #expect(Set(cliFilenameHits.map(\.item.url)) == expectedURLs)
+        #expect(Set(nativeFilenameHits.map(\.item.url)) == expectedURLs)
+
+        // 2. `.content` parity between `rg` and native file reader
+        let contentQuery = SearchQuery(
+            text: "GLOB_DIR_ONLY_NEEDLE",
+            mode: .content,
+            scope: .currentSubtree,
+            rootURL: sandbox.url,
+            includeHidden: true,
+            excludedDirectoryNames: customExclusions
+        )
+        let cliContentHits = try await cliEngine.searchAll(contentQuery)
+        let nativeContentHits = try await nativeEngine.searchAll(contentQuery)
+        #expect(Set(cliContentHits.map(\.item.url)) == expectedURLs)
+        #expect(Set(nativeContentHits.map(\.item.url)) == expectedURLs)
+    }
 }

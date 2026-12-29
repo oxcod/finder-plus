@@ -1574,26 +1574,35 @@ public final class WorkspaceViewModel {
         )
     }
 
+    private static func normalizeExcludedDirectoryToken(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count >= 2 {
+            if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
+                s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        s = s
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return s
+    }
+
     public func addExcludedDirectoryNames(_ rawInput: String) {
-        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;、"))
+        let separators = CharacterSet(charactersIn: ",;、\n\r")
         let candidates = rawInput.components(separatedBy: separators)
         var seen = Set<String>()
         var updated: [String] = []
         var added: [String] = []
 
         for existing in settings.excludedDirectoryNames {
-            let cleaned = existing
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let cleaned = Self.normalizeExcludedDirectoryToken(existing)
             if !cleaned.isEmpty, cleaned != ".", cleaned != "..", seen.insert(cleaned).inserted {
                 updated.append(cleaned)
             }
         }
 
         for part in candidates {
-            let cleaned = part
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let cleaned = Self.normalizeExcludedDirectoryToken(part)
             guard !cleaned.isEmpty,
                   cleaned != ".",
                   cleaned != "..",
@@ -1619,15 +1628,11 @@ public final class WorkspaceViewModel {
     }
 
     public func removeExcludedDirectoryName(_ name: String) {
-        let normalizedTarget = name
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let normalizedTarget = Self.normalizeExcludedDirectoryToken(name)
         let beforeCount = settings.excludedDirectoryNames.count
         settings.excludedDirectoryNames.removeAll { entry in
             if entry == name { return true }
-            let trimmed = entry
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let trimmed = Self.normalizeExcludedDirectoryToken(entry)
             return !normalizedTarget.isEmpty && trimmed == normalizedTarget
         }
         if settings.excludedDirectoryNames.count < beforeCount {

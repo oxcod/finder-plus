@@ -207,10 +207,15 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         let depth: Int
     }
 
+    private struct VisitedDirKey: Hashable, Sendable {
+        let dev: Int32
+        let ino: UInt64
+    }
+
     private struct Phase0PassOutcome {
         let coveredThroughDepth: Int
         let nextBFSFrontier: [QueueNode]
-        let visitedInodes: Set<UInt64>
+        let visitedDirectories: Set<VisitedDirKey>
         let emittedPaths: Set<String>
     }
 
@@ -357,7 +362,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             var emittedPaths = Set<String>()
             var coveredDepth = 0
             var initialFrontier: [QueueNode] = existingRoots.map { QueueNode(url: $0, depth: 0) }
-            var initialVisitedInodes = Set<UInt64>()
+            var initialVisitedDirectories = Set<VisitedDirKey>()
 
             if maxDepth == nil || maxDepth! >= 1 {
                 let phase0 = runPhase0ShallowFilenamePass(
@@ -370,7 +375,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 coveredDepth = phase0.coveredThroughDepth
                 emittedPaths = phase0.emittedPaths
                 initialFrontier = phase0.nextBFSFrontier
-                initialVisitedInodes = phase0.visitedInodes
+                initialVisitedDirectories = phase0.visitedDirectories
             }
 
             if registry.isCancelled(searchID) || emitter.hasReachedLimit {
@@ -395,7 +400,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             } else if !initialFrontier.isEmpty {
                 try runNativeFilenameBFS(
                     initialQueue: initialFrontier,
-                    initialVisitedInodes: initialVisitedInodes,
+                    initialVisitedDirectories: initialVisitedDirectories,
                     maxDepth: maxDepth,
                     matcher: matcher,
                     emittedPaths: &emittedPaths,
@@ -452,7 +457,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                    !phase0.nextBFSFrontier.isEmpty {
                     try runNativeFilenameBFS(
                         initialQueue: phase0.nextBFSFrontier,
-                        initialVisitedInodes: phase0.visitedInodes,
+                        initialVisitedDirectories: phase0.visitedDirectories,
                         maxDepth: maxDepth,
                         matcher: matcher,
                         emittedPaths: &emittedPaths,
@@ -503,7 +508,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         let gid = Darwin.getgid()
         let needTags = (query.tagFilter != nil)
 
-        var visitedInodes = Set<UInt64>()
+        var visitedDirectories = Set<VisitedDirKey>()
         var candidatesByPath: [String: Candidate] = [:]
         var depth1Dirs: [QueueNode] = []
 
@@ -521,7 +526,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             }
             var rootStat = Darwin.stat()
             if rootPath.withCString({ fstatat(AT_FDCWD, $0, &rootStat, 0) == 0 }), rootStat.st_ino != 0 {
-                visitedInodes.insert(rootStat.st_ino)
+                visitedDirectories.insert(VisitedDirKey(dev: rootStat.st_dev, ino: rootStat.st_ino))
             }
 
             guard let snapshot = try? DarwinDirectoryScanner.scanDirectorySync(
@@ -564,7 +569,11 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                    !matcher.isExcludedDirectoryName(item.name) {
                     let childPath = item.url.path
                     if childPath != "/dev" && childPath != "/System/Volumes/Data" {
-                        if item.inode == 0 || visitedInodes.insert(item.inode).inserted {
+                        if Self.shouldVisitDirectory(
+                            atPath: childPath,
+                            fallbackInode: item.inode,
+                            visitedDirectories: &visitedDirectories
+                        ) {
                             depth1Dirs.append(QueueNode(url: item.url, depth: 1))
                         }
                     }
@@ -632,7 +641,11 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                     if allowDescendToDepth3 && item.isDirectory && !item.isSymlink {
                         let childPath = item.url.path
                         if childPath != "/dev" && childPath != "/System/Volumes/Data" {
-                            if item.inode == 0 || visitedInodes.insert(item.inode).inserted {
+                            if Self.shouldVisitDirectory(
+                                atPath: childPath,
+                                fallbackInode: item.inode,
+                                visitedDirectories: &visitedDirectories
+                            ) {
                                 depth2Dirs.append(QueueNode(url: item.url, depth: 2))
                             }
                         }
@@ -650,7 +663,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             return Phase0PassOutcome(
                 coveredThroughDepth: coveredThroughDepth,
                 nextBFSFrontier: [],
-                visitedInodes: visitedInodes,
+                visitedDirectories: visitedDirectories,
                 emittedPaths: []
             )
         }
@@ -694,7 +707,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         return Phase0PassOutcome(
             coveredThroughDepth: coveredThroughDepth,
             nextBFSFrontier: nextBFSFrontier,
-            visitedInodes: visitedInodes,
+            visitedDirectories: visitedDirectories,
             emittedPaths: emittedPaths
         )
     }
@@ -731,11 +744,14 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             args.append(String(maxDepth))
         }
         for dirName in matcher.normalizedExcludedList {
-            if dirName.hasPrefix("-") {
-                args.append("--exclude=\(dirName)")
+            // Escape glob metacharacters and append trailing `/` so `fd` excludes directories ONLY
+            // (never regular files sharing an excluded name such as `target` or `dist`).
+            let dirGlob = "\(Self.escapeGlobLiteral(dirName))/"
+            if dirGlob.hasPrefix("-") {
+                args.append("--exclude=\(dirGlob)")
             } else {
                 args.append("--exclude")
-                args.append(dirName)
+                args.append(dirGlob)
             }
         }
         for ext in matcher.normalizedExtensions.sorted() {
@@ -803,7 +819,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
 
     private func runNativeFilenameBFS(
         initialQueue: [QueueNode],
-        initialVisitedInodes: Set<UInt64>,
+        initialVisitedDirectories: Set<VisitedDirKey>,
         maxDepth: Int?,
         matcher: PreparedMatcher,
         emittedPaths: inout Set<String>,
@@ -817,7 +833,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
 
         var queue: [QueueNode] = initialQueue
         var head = 0
-        var visitedInodes = initialVisitedInodes
+        var visitedDirectories = initialVisitedDirectories
 
         while head < queue.count {
             if registry.isCancelled(searchID) || emitter.hasReachedLimit {
@@ -869,7 +885,11 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 }
 
                 if canDescend && item.isDirectory && !item.isSymlink && !isExcludedDir {
-                    if item.inode == 0 || visitedInodes.insert(item.inode).inserted {
+                    if Self.shouldVisitDirectory(
+                        atPath: item.url.path,
+                        fallbackInode: item.inode,
+                        visitedDirectories: &visitedDirectories
+                    ) {
                         queue.append(QueueNode(url: item.url, depth: itemDepth))
                     }
                 }
@@ -901,10 +921,11 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             args.append("--hidden")
         }
         for dirName in matcher.normalizedExcludedList {
+            // Escape glob metacharacters and match `**/dir/**` so `rg` excludes directories ONLY
+            // at any depth without hiding regular files named `target` or `dist`.
+            let escapedDir = Self.escapeGlobLiteral(dirName)
             args.append("--glob")
-            args.append("!\(dirName)/**")
-            args.append("--glob")
-            args.append("!\(dirName)")
+            args.append("!**/\(escapedDir)/**")
         }
         args.append(query.caseSensitive ? "--case-sensitive" : "--ignore-case")
         if !query.useRegex {
@@ -1001,6 +1022,13 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
 
         var queue: [QueueNode] = roots.map { QueueNode(url: $0, depth: 0) }
         var head = 0
+        var visitedDirectories = Set<VisitedDirKey>()
+        for root in roots {
+            var rootStat = Darwin.stat()
+            if root.path.withCString({ fstatat(AT_FDCWD, $0, &rootStat, 0) == 0 }), rootStat.st_ino != 0 {
+                visitedDirectories.insert(VisitedDirKey(dev: rootStat.st_dev, ino: rootStat.st_ino))
+            }
+        }
 
         while head < queue.count {
             if registry.isCancelled(searchID) || emitter.hasReachedLimit {
@@ -1027,7 +1055,13 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 }
                 if item.isDirectory {
                     if canDescend && !item.isSymlink && !matcher.isExcludedDirectoryName(item.name) {
-                        queue.append(QueueNode(url: item.url, depth: node.depth + 1))
+                        if Self.shouldVisitDirectory(
+                            atPath: item.url.path,
+                            fallbackInode: item.inode,
+                            visitedDirectories: &visitedDirectories
+                        ) {
+                            queue.append(QueueNode(url: item.url, depth: node.depth + 1))
+                        }
                     }
                     continue
                 }
@@ -1128,11 +1162,15 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                     return true
                 }
 
-                if Self.hasAnyExcludedRelativeComponent(path: cleaned, rootPrefixes: localPrefixes, matcher: matcher) {
+                if Self.hasExcludedAncestorDirectory(path: cleaned, rootPrefixes: localPrefixes, matcher: matcher) {
                     return true
                 }
 
                 guard let item = try? DarwinDirectoryScanner.statItemSync(at: URL(fileURLWithPath: cleaned)) else {
+                    return true
+                }
+
+                if item.isDirectory && matcher.isExcludedDirectoryName(item.name) {
                     return true
                 }
 
@@ -1530,6 +1568,42 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         return slashes + 1
     }
 
+    private static func escapeGlobLiteral(_ raw: String) -> String {
+        var escaped = ""
+        escaped.reserveCapacity(raw.count + 4)
+        for ch in raw {
+            switch ch {
+            case "\\", "*", "?", "[", "]", "{", "}", "!", "#":
+                escaped.append("\\")
+                escaped.append(ch)
+            default:
+                escaped.append(ch)
+            }
+        }
+        return escaped
+    }
+
+    @inline(__always)
+    private static func shouldVisitDirectory(
+        atPath path: String,
+        fallbackInode: UInt64,
+        visitedDirectories: inout Set<VisitedDirKey>
+    ) -> Bool {
+        var st = Darwin.stat()
+        if path.withCString({ Darwin.lstat($0, &st) == 0 }) {
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                return false
+            }
+            if st.st_ino != 0 {
+                return visitedDirectories.insert(VisitedDirKey(dev: st.st_dev, ino: st.st_ino)).inserted
+            }
+        }
+        if fallbackInode == 0 {
+            return true
+        }
+        return visitedDirectories.insert(VisitedDirKey(dev: 0, ino: fallbackInode)).inserted
+    }
+
     private static func hasExcludedAncestorDirectory(
         path: String,
         rootPrefixes: [String],
@@ -1542,21 +1616,6 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         let parts = sub.split(separator: "/")
         guard parts.count >= 2 else { return false }
         for comp in parts.dropLast() where matcher.isExcludedDirectoryName(String(comp)) {
-            return true
-        }
-        return false
-    }
-
-    private static func hasAnyExcludedRelativeComponent(
-        path: String,
-        rootPrefixes: [String],
-        matcher: PreparedMatcher
-    ) -> Bool {
-        guard !matcher.excludedExactSet.isEmpty,
-              let sub = relativeSubpath(for: path, rootPrefixes: rootPrefixes) else {
-            return false
-        }
-        for comp in sub.split(separator: "/") where matcher.isExcludedDirectoryName(String(comp)) {
             return true
         }
         return false

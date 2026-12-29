@@ -1881,8 +1881,8 @@ public struct SettingsSheetView: View {
                         TextField(
                             L10n.tr(
                                 lang,
-                                zh: "如 node_modules, .cache, build…",
-                                en: "e.g. node_modules, .cache, build…"
+                                zh: "用逗号分隔，如 node_modules, Application Support",
+                                en: "Comma-separated, e.g. node_modules, Application Support"
                             ),
                             text: $newExcludedDirectoryDraft
                         )
@@ -1900,7 +1900,8 @@ public struct SettingsSheetView: View {
                         .disabled(
                             newExcludedDirectoryDraft
                                 .trimmingCharacters(in: .whitespacesAndNewlines)
-                                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'/,;、"))
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
                                 .isEmpty
                         )
 
