@@ -585,6 +585,41 @@ struct FinderPlusOpsTests {
         #expect(!FileManager.default.fileExists(atPath: sandbox.url("BatchMergeReplaceDst/Shared/merged_from_1.txt").path))
         #expect(!FileManager.default.fileExists(atPath: sandbox.url("BatchMergeReplaceDst/Shared/from_2.txt").path))
 
+        // 5c. Intra-batch MOVE merge into pre-existing folder (with restrictive intermediate subfolder) followed by `.replace`:
+        // Undo MUST restore BOTH the moved child from item #1 AND the pre-existing destination folder AND item #2's moved folder!
+        let preMoveDstFile = try sandbox.writeText("PRE-MOVE-DST", at: "MoveMRDst/Shared/Sub/pre.txt")
+        let moveItem1File = try sandbox.writeText("MOVED-CHILD-1", at: "MoveMR1/Shared/Sub/moved1.txt")
+        let moveItem2File = try sandbox.writeText("MOVED-REPLACE-2", at: "MoveMR2/Shared/replaced2.txt")
+        let moveStep = StepCounter()
+        _ = try await replaceOps.moveItems(
+            from: [
+                sandbox.url("MoveMR1/Shared", isDirectory: true),
+                sandbox.url("MoveMR2/Shared", isDirectory: true)
+            ],
+            to: sandbox.url("MoveMRDst", isDirectory: true),
+            conflictHandler: { conflict in
+                if conflict.isDirectoryConflict {
+                    // Item #1 merges `Shared` + `Shared/Sub` (2 dir conflicts), then locking `Sub` to 0o555 before Item #2 replaces `Shared`!
+                    moveStep.count += 1
+                    if moveStep.count <= 2 {
+                        return ConflictDecision(resolution: .merge)
+                    }
+                    _ = Darwin.chmod(sandbox.url("MoveMRDst/Shared/Sub").path, mode_t(0o555))
+                    return ConflictDecision(resolution: .replace)
+                }
+                return ConflictDecision(resolution: .keepBoth)
+            },
+            progressHandler: nil
+        )
+        #expect(try sandbox.readText(at: sandbox.url("MoveMRDst/Shared/replaced2.txt")) == "MOVED-REPLACE-2")
+
+        let undoneMoveMergeReplace = try await replaceOps.undoLastOperation()
+        #expect(undoneMoveMergeReplace?.kind == .move)
+        #expect(try sandbox.readText(at: preMoveDstFile) == "PRE-MOVE-DST")
+        #expect(try sandbox.readText(at: moveItem1File) == "MOVED-CHILD-1")
+        #expect(try sandbox.readText(at: moveItem2File) == "MOVED-REPLACE-2")
+        #expect(!FileManager.default.fileExists(atPath: sandbox.url("MoveMRDst/Shared/Sub/moved1.txt").path))
+
         // 6. Choosing `.skip` when destination disappears while conflict prompt is open MUST still honor `.skip`!
         let skipSrc = try sandbox.writeText("DO-NOT-MOVE-ME", at: "SkipRaceSrc/race.txt")
         let skipDst = try sandbox.writeText("EPHEMERAL-DST", at: "SkipRaceDst/race.txt")
