@@ -1119,5 +1119,36 @@ struct FinderPlusEngineTests {
         )
         #expect(Set(try await cliEngine.searchAll(rootedContentQuery).map(\.item.url)) == expectedRootedURLs)
         #expect(Set(try await nativeEngine.searchAll(rootedContentQuery).map(\.item.url)) == expectedRootedURLs)
+
+        // 4. Multi-root `.content` search with an inaccessible first root (`0o000`) continues searching
+        //    remaining healthy roots, flushes their matches, and then surfaces `FinderPlusError.permissionDenied`.
+        if Darwin.geteuid() != 0 {
+            let lockedRoot = try sandbox.makeDir("locked_root")
+            _ = try sandbox.writeText("locked_root/secret.txt", "ANCESTOR_ROOT_NEEDLE locked\n")
+            _ = lockedRoot.path.withCString { Darwin.chmod($0, 0o000) }
+            defer {
+                _ = lockedRoot.path.withCString { Darwin.chmod($0, 0o755) }
+            }
+
+            let multiRootQuery = SearchQuery(
+                text: "ANCESTOR_ROOT_NEEDLE",
+                mode: .content,
+                scope: .customRoots([lockedRoot, rootedInsideExcludedAncestor]),
+                rootURL: rootedInsideExcludedAncestor,
+                includeHidden: true,
+                excludedDirectoryNames: customExclusions
+            )
+            var streamedBeforeThrow: [URL] = []
+            var caughtError: Error?
+            do {
+                for try await batch in cliEngine.search(multiRootQuery) {
+                    streamedBeforeThrow.append(contentsOf: batch.map(\.item.url))
+                }
+            } catch {
+                caughtError = error
+            }
+            #expect(Set(streamedBeforeThrow) == expectedRootedURLs)
+            #expect((caughtError as? FinderPlusError) == .permissionDenied(lockedRoot))
+        }
     }
 }

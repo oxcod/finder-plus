@@ -943,6 +943,7 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         baseArgs.append("--")
 
         var itemCache: [String: FileItem?] = [:]
+        var deferredError: Error?
         _ = rootPrefixes
 
         for root in roots {
@@ -955,12 +956,18 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
 
             var st = Darwin.stat()
             let statOK = stdRootPath.withCString { fstatat(AT_FDCWD, $0, &st, 0) == 0 }
-            guard statOK else { continue }
+            guard statOK else {
+                let err = DarwinDirectoryScanner.mapErrno(Darwin.errno, for: root)
+                deferredError = deferredError ?? err
+                continue
+            }
             let isDirRoot = (st.st_mode & S_IFMT) == S_IFDIR
 
             if isDirRoot {
                 let canEnter = stdRootPath.withCString { Darwin.access($0, X_OK) == 0 }
                 if !canEnter {
+                    let err = DarwinDirectoryScanner.mapErrno(Darwin.errno, for: root)
+                    deferredError = deferredError ?? err
                     continue
                 }
             }
@@ -968,83 +975,92 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             let invocationArgs = isDirRoot ? (baseArgs + ["."]) : (baseArgs + [stdRootPath])
             let workingDir: URL? = isDirRoot ? URL(fileURLWithPath: stdRootPath, isDirectory: true) : nil
 
-            try streamNewlineDelimitedProcessOutput(
-                executableURL: rgURL,
-                arguments: invocationArgs,
-                currentDirectoryURL: workingDir,
-                allowedExitCodes: [0, 1],
-                searchID: searchID
-            ) { lineData in
-                if self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
-                    return false
-                }
-                guard let nulIndex = lineData.firstIndex(of: 0) else {
-                    return true
-                }
-                let pathBytes = lineData[..<nulIndex]
-                let restBytes = lineData[lineData.index(after: nulIndex)...]
-                guard let colonIndex = restBytes.firstIndex(of: 0x3A) else {
-                    return true
-                }
-                let lineNumBytes = restBytes[..<colonIndex]
-                let previewBytes = restBytes[restBytes.index(after: colonIndex)...]
-
-                guard let rawFilePath = String(bytes: pathBytes, encoding: .utf8),
-                      let lineNumStr = String(bytes: lineNumBytes, encoding: .utf8),
-                      let lineNum = Int(lineNumStr) else {
-                    return true
-                }
-
-                let filePath: String
-                if rawFilePath.hasPrefix("/") {
-                    filePath = rawFilePath
-                } else {
-                    let rel = rawFilePath.hasPrefix("./")
-                        ? String(rawFilePath.dropFirst(2))
-                        : (rawFilePath == "." ? "" : rawFilePath)
-                    if rel.isEmpty {
-                        filePath = stdRootPath
-                    } else if stdRootPath == "/" {
-                        filePath = "/\(rel)"
-                    } else {
-                        filePath = "\(stdRootPath)/\(rel)"
+            do {
+                try streamNewlineDelimitedProcessOutput(
+                    executableURL: rgURL,
+                    arguments: invocationArgs,
+                    currentDirectoryURL: workingDir,
+                    allowedExitCodes: [0, 1],
+                    searchID: searchID
+                ) { lineData in
+                    if self.registry.isCancelled(searchID) || emitter.hasReachedLimit {
+                        return false
                     }
-                }
+                    guard let nulIndex = lineData.firstIndex(of: 0) else {
+                        return true
+                    }
+                    let pathBytes = lineData[..<nulIndex]
+                    let restBytes = lineData[lineData.index(after: nulIndex)...]
+                    guard let colonIndex = restBytes.firstIndex(of: 0x3A) else {
+                        return true
+                    }
+                    let lineNumBytes = restBytes[..<colonIndex]
+                    let previewBytes = restBytes[restBytes.index(after: colonIndex)...]
 
-                if !query.includeHidden && Self.hasHiddenRelativeComponent(path: filePath, rootPrefixes: localPrefixes) {
-                    return true
-                }
-                if Self.hasExcludedAncestorDirectory(path: filePath, rootPrefixes: localPrefixes, matcher: matcher) {
-                    return true
-                }
+                    guard let rawFilePath = String(bytes: pathBytes, encoding: .utf8),
+                          let lineNumStr = String(bytes: lineNumBytes, encoding: .utf8),
+                          let lineNum = Int(lineNumStr) else {
+                        return true
+                    }
 
-                let resolvedItem: FileItem?
-                if let cached = itemCache[filePath] {
-                    resolvedItem = cached
-                } else {
-                    let statted = try? DarwinDirectoryScanner.statItemSync(at: URL(fileURLWithPath: filePath))
-                    let validated = statted.flatMap { Self.passesAttributeFilters(item: $0, matcher: matcher, requireRegularFile: true) ? $0 : nil }
-                    itemCache[filePath] = validated
-                    resolvedItem = validated
+                    let filePath: String
+                    if rawFilePath.hasPrefix("/") {
+                        filePath = rawFilePath
+                    } else {
+                        let rel = rawFilePath.hasPrefix("./")
+                            ? String(rawFilePath.dropFirst(2))
+                            : (rawFilePath == "." ? "" : rawFilePath)
+                        if rel.isEmpty {
+                            filePath = stdRootPath
+                        } else if stdRootPath == "/" {
+                            filePath = "/\(rel)"
+                        } else {
+                            filePath = "\(stdRootPath)/\(rel)"
+                        }
+                    }
+
+                    if !query.includeHidden && Self.hasHiddenRelativeComponent(path: filePath, rootPrefixes: localPrefixes) {
+                        return true
+                    }
+                    if Self.hasExcludedAncestorDirectory(path: filePath, rootPrefixes: localPrefixes, matcher: matcher) {
+                        return true
+                    }
+
+                    let resolvedItem: FileItem?
+                    if let cached = itemCache[filePath] {
+                        resolvedItem = cached
+                    } else {
+                        let statted = try? DarwinDirectoryScanner.statItemSync(at: URL(fileURLWithPath: filePath))
+                        let validated = statted.flatMap { Self.passesAttributeFilters(item: $0, matcher: matcher, requireRegularFile: true) ? $0 : nil }
+                        itemCache[filePath] = validated
+                        resolvedItem = validated
+                    }
+
+                    guard let item = resolvedItem else {
+                        return true
+                    }
+
+                    let rawPreview = String(decoding: previewBytes, as: UTF8.self)
+                        .trimmingCharacters(in: .newlines)
+                    let preview = rawPreview.count > 240 ? String(rawPreview.prefix(240)) : rawPreview
+                    let score = Self.scoreContentMatch(item: item, preview: preview, matcher: matcher)
+
+                    let result = SearchResult(
+                        item: item,
+                        matchedLineNumber: lineNum,
+                        matchedLinePreview: preview,
+                        score: score
+                    )
+                    return emitter.push(result)
                 }
-
-                guard let item = resolvedItem else {
-                    return true
-                }
-
-                let rawPreview = String(decoding: previewBytes, as: UTF8.self)
-                    .trimmingCharacters(in: .newlines)
-                let preview = rawPreview.count > 240 ? String(rawPreview.prefix(240)) : rawPreview
-                let score = Self.scoreContentMatch(item: item, preview: preview, matcher: matcher)
-
-                let result = SearchResult(
-                    item: item,
-                    matchedLineNumber: lineNum,
-                    matchedLinePreview: preview,
-                    score: score
-                )
-                return emitter.push(result)
+            } catch {
+                deferredError = deferredError ?? error
             }
+        }
+
+        if let deferredError, !registry.isCancelled(searchID) && !emitter.hasReachedLimit {
+            emitter.flush()
+            throw deferredError
         }
     }
 
