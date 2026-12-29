@@ -355,7 +355,7 @@ public actor FootprintsJournal {
         guard !backups.isEmpty else { return }
         let fm = FileManager.default
         for item in backups.reversed() {
-            guard POSIXFileHelpers.existsNoFollow(at: item.backupURL) else {
+            guard let st = POSIXFileHelpers.lstatInfo(at: item.backupURL) else {
                 continue
             }
             let dest = item.destinationURL.standardizedFileURL
@@ -363,9 +363,25 @@ public actor FootprintsJournal {
             let restoreURL = POSIXFileHelpers.existsNoFollow(at: dest)
                 ? POSIXFileHelpers.disambiguatedKeepBothURL(for: dest)
                 : dest
+
+            // On Darwin/APFS, cross-parent `rename(2)` on a restrictive directory (e.g. `0o555`) fails with `EACCES`
+            // because `..` must be updated. Temporarily add owner `0o700` on real directories and restore original mode!
+            var origDirMode: mode_t?
+            if st.isDirectory && !st.isSymlink && (st.mode & 0o700) != 0o700 {
+                let masked = st.mode & 0o7777
+                if Darwin.chmod(item.backupURL.path, masked | 0o700) == 0 {
+                    origDirMode = masked
+                }
+            }
             do {
                 try fm.moveItem(at: item.backupURL, to: restoreURL)
+                if let origDirMode {
+                    _ = Darwin.chmod(restoreURL.path, origDirMode)
+                }
             } catch {
+                if let origDirMode {
+                    _ = Darwin.chmod(item.backupURL.path, origDirMode)
+                }
                 throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: dest)
             }
         }
@@ -373,9 +389,25 @@ public actor FootprintsJournal {
 
     private func cleanupBackupDirectory(for operationID: UUID) {
         let dir = undoBackupDirectory(for: operationID)
-        if FileManager.default.fileExists(atPath: dir.path) {
-            try? FileManager.default.removeItem(at: dir)
+        guard FileManager.default.fileExists(atPath: dir.path) else { return }
+
+        func relaxRealDirectoriesRecursively(_ url: URL) {
+            guard let st = POSIXFileHelpers.lstatInfo(at: url), st.isDirectory && !st.isSymlink else {
+                return
+            }
+            if (st.mode & 0o700) != 0o700 {
+                _ = Darwin.chmod(url.path, mode_t(0o700))
+            }
+            guard let children = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) else {
+                return
+            }
+            for child in children {
+                relaxRealDirectoriesRecursively(child)
+            }
         }
+
+        relaxRealDirectoriesRecursively(dir)
+        try? FileManager.default.removeItem(at: dir)
     }
 
     // MARK: - Persistence (Enriched `JournalEntry` + Backward-Compatible `[OperationRecord]` Fallback)

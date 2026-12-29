@@ -16,17 +16,18 @@ public struct FinderPlusSidebarView: View {
 
     public var body: some View {
         let theme = viewModel.theme
+        let lang = viewModel.settings.language
 
         ZStack {
             SidebarVisualEffectBackground(fallbackColor: theme.surfaceSidebarFallback.nsColor)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
-                    favoritesSection(theme: theme)
-                    volumesSection(theme: theme)
-                    cloudSection(theme: theme)
-                    workspacesSection(theme: theme)
-                    tagsSection(theme: theme)
+                    favoritesSection(theme: theme, lang: lang)
+                    volumesSection(theme: theme, lang: lang)
+                    cloudSection(theme: theme, lang: lang)
+                    workspacesSection(theme: theme, lang: lang)
+                    tagsSection(theme: theme, lang: lang)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 10)
@@ -42,12 +43,12 @@ public struct FinderPlusSidebarView: View {
     // MARK: - 1. Favorites (Drag-to-Pin Folders & Drop-to-Move/Copy Files)
 
     @ViewBuilder
-    private func favoritesSection(theme: ThemePalette) -> some View {
+    private func favoritesSection(theme: ThemePalette, lang: AppLanguage) -> some View {
         let favorites = SidebarItem.defaultFavorites() + viewModel.customFavorites
 
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                sectionHeader("FAVORITES", theme: theme)
+                sectionHeader(L10n.tr(lang, zh: "个人收藏", en: "FAVORITES"), theme: theme)
                 Spacer()
                 Button {
                     viewModel.pinFavoriteFolder(viewModel.currentDirectoryURL)
@@ -57,7 +58,7 @@ public struct FinderPlusSidebarView: View {
                         .foregroundStyle(theme.textTertiary.swiftUIColor)
                 }
                 .buttonStyle(.plain)
-                .help("Pin Current Folder to Favorites")
+                .help(L10n.tr(lang, zh: "将当前文件夹固定到个人收藏", en: "Pin Current Folder to Favorites"))
             }
             .padding(.horizontal, 6)
             .padding(.bottom, 2)
@@ -80,7 +81,7 @@ public struct FinderPlusSidebarView: View {
                                 isSelected ? theme.accentPrimary.swiftUIColor : theme.textSecondary.swiftUIColor
                             )
                             .frame(width: 16)
-                        Text(item.title)
+                        Text(item.localizedTitle(lang))
                             .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
                             .foregroundStyle(theme.textPrimary.swiftUIColor)
                             .lineLimit(1)
@@ -119,21 +120,21 @@ public struct FinderPlusSidebarView: View {
                 }
                 .contextMenu {
                     if let url = item.url {
-                        Button("Open") {
+                        Button(L10n.tr(lang, zh: "打开", en: "Open")) {
                             viewModel.navigate(to: url)
                         }
-                        Button("Open in New Tab") {
+                        Button(L10n.tr(lang, zh: "在新标签页中打开", en: "Open in New Tab")) {
                             viewModel.navigate(to: url, inNewTab: true)
                         }
-                        Button("Open in Terminal") {
+                        Button(L10n.tr(lang, zh: "在终端中打开", en: "Open in Terminal")) {
                             viewModel.openInTerminal(directoryURL: url)
                         }
-                        Button("Copy POSIX Path") {
+                        Button(L10n.tr(lang, zh: "复制完整路径", en: "Copy POSIX Path")) {
                             viewModel.copyPOSIXPaths([url])
                         }
                         if item.id.hasPrefix("fav:custom:") {
                             Divider()
-                            Button("Unpin from Favorites", role: .destructive) {
+                            Button(L10n.tr(lang, zh: "取消固定", en: "Unpin from Favorites"), role: .destructive) {
                                 viewModel.unpinFavoriteFolder(id: item.id)
                             }
                         }
@@ -145,7 +146,7 @@ public struct FinderPlusSidebarView: View {
             HStack(spacing: 5) {
                 Image(systemName: "plus.circle.dashed")
                     .font(.system(size: 11))
-                Text("Drop folder to pin")
+                Text(L10n.tr(lang, zh: "拖拽文件夹固定", en: "Drop folder to pin"))
                     .font(.system(size: 11, weight: .regular))
             }
             .foregroundStyle(isPinDropTargeted ? theme.accentPrimary.swiftUIColor : theme.textTertiary.swiftUIColor)
@@ -169,9 +170,9 @@ public struct FinderPlusSidebarView: View {
     // MARK: - 2. Mounted Volumes (Capacity Bar + 1-Click Eject)
 
     @ViewBuilder
-    private func volumesSection(theme: ThemePalette) -> some View {
+    private func volumesSection(theme: ThemePalette, lang: AppLanguage) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            sectionHeader("VOLUMES", theme: theme)
+            sectionHeader(L10n.tr(lang, zh: "磁盘与宗卷", en: "VOLUMES"), theme: theme)
                 .padding(.horizontal, 6)
 
             ForEach(viewModel.volumes) { volume in
@@ -201,9 +202,15 @@ public struct FinderPlusSidebarView: View {
                                         .foregroundStyle(theme.textPrimary.swiftUIColor)
                                         .lineLimit(1)
 
-                                    Text("\(ByteSizeFormatter.format(volume.availableCapacityBytes)) free")
-                                        .font(.system(size: 10.5, weight: .regular).monospacedDigit())
-                                        .foregroundStyle(theme.textTertiary.swiftUIColor)
+                                    Text(
+                                        L10n.tr(
+                                            lang,
+                                            zh: "\(ByteSizeFormatter.format(volume.availableCapacityBytes)) 可用",
+                                            en: "\(ByteSizeFormatter.format(volume.availableCapacityBytes)) free"
+                                        )
+                                    )
+                                    .font(.system(size: 10.5, weight: .regular).monospacedDigit())
+                                    .foregroundStyle(theme.textTertiary.swiftUIColor)
                                 }
                                 Spacer(minLength: 2)
                             }
@@ -222,7 +229,7 @@ public struct FinderPlusSidebarView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("Safely Eject \(volume.name)")
+                            .help(L10n.tr(lang, zh: "推出 \(volume.name)", en: "Eject \(volume.name)"))
                         }
                     }
 
@@ -251,6 +258,23 @@ public struct FinderPlusSidebarView: View {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(isSelected ? theme.selectionActivePaneBg.swiftUIColor : Color.clear)
                 )
+                .contextMenu {
+                    Button(L10n.tr(lang, zh: "打开", en: "Open")) {
+                        viewModel.navigate(to: volume.mountPoint)
+                    }
+                    Button(L10n.tr(lang, zh: "在新标签页中打开", en: "Open in New Tab")) {
+                        viewModel.navigate(to: volume.mountPoint, inNewTab: true)
+                    }
+                    Button(L10n.tr(lang, zh: "复制完整路径", en: "Copy POSIX Path")) {
+                        viewModel.copyPOSIXPaths([volume.mountPoint])
+                    }
+                    if volume.isEjectable || volume.isRemovable {
+                        Divider()
+                        Button(L10n.tr(lang, zh: "推出", en: "Eject")) {
+                            viewModel.ejectVolume(volume.mountPoint)
+                        }
+                    }
+                }
             }
         }
     }
@@ -258,11 +282,11 @@ public struct FinderPlusSidebarView: View {
     // MARK: - 3. Cloud / iCloud Drive
 
     @ViewBuilder
-    private func cloudSection(theme: ThemePalette) -> some View {
-        let cloudItems = discoverCloudFolders()
+    private func cloudSection(theme: ThemePalette, lang: AppLanguage) -> some View {
+        let cloudItems = discoverCloudFolders(lang: lang)
         if !cloudItems.isEmpty {
             VStack(alignment: .leading, spacing: 2) {
-                sectionHeader("CLOUD", theme: theme)
+                sectionHeader(L10n.tr(lang, zh: "云盘", en: "CLOUD"), theme: theme)
                     .padding(.horizontal, 6)
                     .padding(.bottom, 2)
 
@@ -296,12 +320,25 @@ public struct FinderPlusSidebarView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        if let url = item.url {
+                            Button(L10n.tr(lang, zh: "打开", en: "Open")) {
+                                viewModel.navigate(to: url)
+                            }
+                            Button(L10n.tr(lang, zh: "在新标签页中打开", en: "Open in New Tab")) {
+                                viewModel.navigate(to: url, inNewTab: true)
+                            }
+                            Button(L10n.tr(lang, zh: "复制完整路径", en: "Copy POSIX Path")) {
+                                viewModel.copyPOSIXPaths([url])
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    private func discoverCloudFolders() -> [SidebarItem] {
+    private func discoverCloudFolders(lang: AppLanguage) -> [SidebarItem] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         var items: [SidebarItem] = []
@@ -310,7 +347,7 @@ public struct FinderPlusSidebarView: View {
         if fm.fileExists(atPath: iCloudURL.path) {
             items.append(SidebarItem(
                 id: "cloud:icloud",
-                title: "iCloud Drive",
+                title: L10n.tr(lang, zh: "iCloud 云盘", en: "iCloud Drive"),
                 url: iCloudURL,
                 section: .iCloud,
                 sfSymbol: "icloud.fill"
@@ -339,10 +376,10 @@ public struct FinderPlusSidebarView: View {
     // MARK: - 4. Saved Workspaces
 
     @ViewBuilder
-    private func workspacesSection(theme: ThemePalette) -> some View {
+    private func workspacesSection(theme: ThemePalette, lang: AppLanguage) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                sectionHeader("WORKSPACES", theme: theme)
+                sectionHeader(L10n.tr(lang, zh: "工作区", en: "WORKSPACES"), theme: theme)
                 Spacer()
                 Button {
                     viewModel.isSaveWorkspacePresented = true
@@ -352,7 +389,13 @@ public struct FinderPlusSidebarView: View {
                         .foregroundStyle(theme.textTertiary.swiftUIColor)
                 }
                 .buttonStyle(.plain)
-                .help("Save Current Multi-Pane Layout & Tabs as Workspace")
+                .help(
+                    L10n.tr(
+                        lang,
+                        zh: "将当前多窗格布局与标签页保存为工作区",
+                        en: "Save Current Multi-Pane Layout & Tabs as Workspace"
+                    )
+                )
             }
             .padding(.horizontal, 6)
             .padding(.bottom, 2)
@@ -364,7 +407,7 @@ public struct FinderPlusSidebarView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "rectangle.split.2x2")
                             .font(.system(size: 11.5))
-                        Text("Save Workspace…")
+                        Text(L10n.tr(lang, zh: "+ 保存当前工作区…", en: "+ Save Workspace…"))
                             .font(.system(size: 12, weight: .regular))
                     }
                     .foregroundStyle(theme.textTertiary.swiftUIColor)
@@ -399,11 +442,11 @@ public struct FinderPlusSidebarView: View {
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
-                        Button("Activate Workspace") {
+                        Button(L10n.tr(lang, zh: "激活工作区", en: "Activate Workspace")) {
                             viewModel.activateSavedWorkspace(ws)
                         }
                         Divider()
-                        Button("Delete Workspace", role: .destructive) {
+                        Button(L10n.tr(lang, zh: "删除工作区", en: "Delete Workspace"), role: .destructive) {
                             viewModel.deleteSavedWorkspace(ws)
                         }
                     }
@@ -415,11 +458,11 @@ public struct FinderPlusSidebarView: View {
     // MARK: - 5. Finder Color Tags Filter
 
     @ViewBuilder
-    private func tagsSection(theme: ThemePalette) -> some View {
+    private func tagsSection(theme: ThemePalette, lang: AppLanguage) -> some View {
         let tagColors: [FinderTagColor] = [.red, .orange, .yellow, .green, .blue, .purple, .gray]
 
         VStack(alignment: .leading, spacing: 2) {
-            sectionHeader("TAGS", theme: theme)
+            sectionHeader(L10n.tr(lang, zh: "标签", en: "TAGS"), theme: theme)
                 .padding(.horizontal, 6)
                 .padding(.bottom, 2)
 
@@ -434,7 +477,7 @@ public struct FinderPlusSidebarView: View {
                         Circle()
                             .fill(RGBAColor(hex: color.dotHex).swiftUIColor)
                             .frame(width: 9, height: 9)
-                        Text(color.displayName)
+                        Text(color.localizedName(lang))
                             .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
                             .foregroundStyle(theme.textPrimary.swiftUIColor)
                         Spacer()
@@ -557,25 +600,35 @@ public struct StashShelfBarView: View {
 
     public var body: some View {
         let theme = viewModel.theme
+        let lang = viewModel.settings.language
 
         HStack(spacing: 8) {
             HStack(spacing: 5) {
                 Image(systemName: "tray.and.arrow.down.fill")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(theme.accentPrimary.swiftUIColor)
-                Text("STASH SHELF")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(theme.textSecondary.swiftUIColor)
-                Text("(\(viewModel.shelfItems.count))")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(theme.textTertiary.swiftUIColor)
+                Text(
+                    L10n.tr(
+                        lang,
+                        zh: "暂存架 (\(viewModel.shelfItems.count))",
+                        en: "Stash Shelf (\(viewModel.shelfItems.count))"
+                    )
+                )
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(theme.textSecondary.swiftUIColor)
             }
 
             if viewModel.shelfItems.isEmpty {
-                Text("Drop files here from any folder or press ⇧⌘B to stage selection")
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(theme.textTertiary.swiftUIColor)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(
+                    L10n.tr(
+                        lang,
+                        zh: "拖拽文件到此处跨目录暂存，或按 ⇧⌘B 加入所选项",
+                        en: "Drop files here to stage across folders, or press ⇧⌘B"
+                    )
+                )
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(theme.textTertiary.swiftUIColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -594,7 +647,7 @@ public struct StashShelfBarView: View {
                                         .lineLimit(1)
                                 }
                                 .buttonStyle(.plain)
-                                .help("Reveal \(item.url.path)")
+                                .help(L10n.tr(lang, zh: "在窗格中定位 \(item.url.path)", en: "Reveal \(item.url.path)"))
 
                                 if item.logicalSize > 0 {
                                     Text(ByteSizeFormatter.format(item.logicalSize))
@@ -610,7 +663,7 @@ public struct StashShelfBarView: View {
                                         .foregroundStyle(theme.textTertiary.swiftUIColor)
                                 }
                                 .buttonStyle(.plain)
-                                .help("Remove from Shelf")
+                                .help(L10n.tr(lang, zh: "从暂存架移除", en: "Remove from Shelf"))
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
@@ -628,16 +681,32 @@ public struct StashShelfBarView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 5) {
-                    shelfActionButton("Move All Here", primary: true, theme: theme) {
+                    shelfActionButton(
+                        L10n.tr(lang, zh: "全部移到此处", en: "Move All Here"),
+                        primary: true,
+                        theme: theme
+                    ) {
                         viewModel.moveAllShelfItemsHere()
                     }
-                    shelfActionButton("Copy All Here", primary: false, theme: theme) {
+                    shelfActionButton(
+                        L10n.tr(lang, zh: "全部复制到此处", en: "Copy All Here"),
+                        primary: false,
+                        theme: theme
+                    ) {
                         viewModel.copyAllShelfItemsHere()
                     }
-                    shelfActionButton("ZIP All Here", primary: false, theme: theme) {
+                    shelfActionButton(
+                        L10n.tr(lang, zh: "打包 ZIP", en: "ZIP All"),
+                        primary: false,
+                        theme: theme
+                    ) {
                         viewModel.zipAllShelfItemsHere()
                     }
-                    shelfActionButton("Clear", primary: false, theme: theme) {
+                    shelfActionButton(
+                        L10n.tr(lang, zh: "清空", en: "Clear"),
+                        primary: false,
+                        theme: theme
+                    ) {
                         viewModel.clearShelf()
                     }
                 }
@@ -656,7 +725,7 @@ public struct StashShelfBarView: View {
                     .frame(width: 20, height: 20)
             }
             .buttonStyle(.plain)
-            .help("Hide Stash Shelf (⇧⌘S)")
+            .help(L10n.tr(lang, zh: "隐藏暂存架 (⇧⌘S)", en: "Hide Stash Shelf (⇧⌘S)"))
         }
         .padding(.horizontal, 10)
         .frame(height: ThemeTokens.stashShelfBarHeight)

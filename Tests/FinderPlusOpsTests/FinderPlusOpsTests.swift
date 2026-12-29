@@ -638,6 +638,264 @@ struct FinderPlusOpsTests {
         #expect(!FileManager.default.fileExists(atPath: skipDst.path))
     }
 
+    @Test("Journaled .replace hardens Phase-B sibling staging & rollback journal guarantee, intermediate symlink stop, and 0o555 rescued subtree permissions")
+    func journaledReplaceSiblingStagingSymlinkStopAndRescuedPermissions() async throws {
+        let sandbox = try TempSandbox(prefix: "fp-replace-hardening")
+        defer { sandbox.cleanup() }
+
+        final class CounterBox: @unchecked Sendable {
+            var value = 0
+        }
+
+        // 1a. Phase-B same-volume sibling staging + clean Phase-C failure rollback (UndoBackups never created before Phase C succeeds!)
+        let rollbackJournalURL = sandbox.url("Journals1/footprints.json")
+        let rollbackOps = MergeFirstFileOperationsService(historyFileURL: rollbackJournalURL)
+        let rbPreFile = try sandbox.writeText("RB-PRE", at: "RB1Dst/Shared/pre.txt")
+        let rbMoved1 = try sandbox.writeText("RB-MOVED-1", at: "RB1Src1/Shared/Sub/moved1.txt")
+        let rbFailingSrc2Dir = sandbox.url("RB1Src2/Shared", isDirectory: true)
+        try sandbox.writeText("RB-FAIL-2", at: "RB1Src2/Shared/fail2.txt")
+
+        let rbStep1 = CounterBox()
+        await #expect(throws: FinderPlusError.self) {
+            _ = try await rollbackOps.moveItems(
+                from: [sandbox.url("RB1Src1/Shared", isDirectory: true), rbFailingSrc2Dir],
+                to: sandbox.url("RB1Dst", isDirectory: true),
+                conflictHandler: { conflict in
+                    if conflict.isDirectoryConflict {
+                        rbStep1.value += 1
+                        if rbStep1.value == 1 {
+                            return ConflictDecision(resolution: .merge)
+                        }
+                        // Lock `RB1Src2/Shared` to `0o555` right before `.replace` so Phase C cross-parent move fails with EACCES!
+                        _ = Darwin.chmod(rbFailingSrc2Dir.path, mode_t(0o555))
+                        return ConflictDecision(resolution: .replace)
+                    }
+                    return ConflictDecision(resolution: .keepBoth)
+                },
+                progressHandler: nil
+            )
+        }
+        _ = Darwin.chmod(rbFailingSrc2Dir.path, mode_t(0o755))
+
+        // Phase B staged in sibling directory, NOT `UndoBackups`, and rolled back cleanly on Phase C failure:
+        #expect(!FileManager.default.fileExists(atPath: sandbox.url("Journals1/UndoBackups").path))
+        let rb1DstSiblings = try FileManager.default.contentsOfDirectory(atPath: sandbox.url("RB1Dst").path)
+        #expect(!rb1DstSiblings.contains { $0.hasPrefix(".fp-replace-") })
+        #expect(try sandbox.readText(at: rbPreFile) == "RB-PRE")
+        #expect(try sandbox.readText(at: sandbox.url("RB1Dst/Shared/Sub/moved1.txt")) == "RB-MOVED-1")
+
+        let undoneNormalRollback = try await rollbackOps.undoLastOperation()
+        #expect(undoneNormalRollback?.kind == .move)
+        #expect(try sandbox.readText(at: rbMoved1) == "RB-MOVED-1")
+        #expect(try sandbox.readText(at: rbPreFile) == "RB-PRE")
+
+        // 1b. Rollback child-move failure guarantee: if moving `r.stageURL -> r.stagedChildURL` fails during rollback,
+        // `ReplacedItemBackupEntry(destinationURL: r.origSrc, backupURL: r.stageURL)` is recorded and `r.origSrc` is removed
+        // from `movedPairs` & `movedDestinationInodes` so Undo restores `r.origSrc` directly from `r.stageURL`!
+        let faultJournalURL = sandbox.url("Journals2/footprints.json")
+        var faultOps = MergeFirstFileOperationsService(historyFileURL: faultJournalURL)
+        faultOps.rollbackChildMoveHook = { stageURL, _ in
+            #expect(stageURL.lastPathComponent.hasPrefix(".fp-replace-child-stage-"))
+            throw FinderPlusError.ioFailure("Injected rollback move failure")
+        }
+
+        let faultPreFile = try sandbox.writeText("FAULT-PRE", at: "RB2Dst/Shared/pre.txt")
+        let faultMoved1 = try sandbox.writeText("FAULT-MOVED-1", at: "RB2Src1/Shared/Sub/moved1.txt")
+        let faultFailingSrc2Dir = sandbox.url("RB2Src2/Shared", isDirectory: true)
+        try sandbox.writeText("FAULT-FAIL-2", at: "RB2Src2/Shared/fail2.txt")
+
+        let rbStep2 = CounterBox()
+        await #expect(throws: FinderPlusError.self) {
+            _ = try await faultOps.moveItems(
+                from: [sandbox.url("RB2Src1/Shared", isDirectory: true), faultFailingSrc2Dir],
+                to: sandbox.url("RB2Dst", isDirectory: true),
+                conflictHandler: { conflict in
+                    if conflict.isDirectoryConflict {
+                        rbStep2.value += 1
+                        if rbStep2.value == 1 {
+                            return ConflictDecision(resolution: .merge)
+                        }
+                        _ = Darwin.chmod(faultFailingSrc2Dir.path, mode_t(0o555))
+                        return ConflictDecision(resolution: .replace)
+                    }
+                    return ConflictDecision(resolution: .keepBoth)
+                },
+                progressHandler: nil
+            )
+        }
+        _ = Darwin.chmod(faultFailingSrc2Dir.path, mode_t(0o755))
+
+        #expect(!FileManager.default.fileExists(atPath: sandbox.url("Journals2/UndoBackups").path))
+        let rb2SiblingsDuringFault = try FileManager.default.contentsOfDirectory(atPath: sandbox.url("RB2Dst").path)
+        #expect(rb2SiblingsDuringFault.contains { $0.hasPrefix(".fp-replace-child-stage-") })
+        #expect(try sandbox.readText(at: faultPreFile) == "FAULT-PRE")
+
+        let undoneFaultRollback = try await faultOps.undoLastOperation()
+        #expect(undoneFaultRollback?.kind == .move)
+        #expect(try sandbox.readText(at: faultMoved1) == "FAULT-MOVED-1")
+        #expect(try sandbox.readText(at: faultPreFile) == "FAULT-PRE")
+        let rb2SiblingsAfterUndo = try FileManager.default.contentsOfDirectory(atPath: sandbox.url("RB2Dst").path)
+        #expect(!rb2SiblingsAfterUndo.contains { $0.hasPrefix(".fp-replace-child-stage-") })
+
+        // 2. Intermediate symlink & non-directory ancestor stop: NEVER `lstat`, `chmod`, rescue-move, or unlink
+        // through an intermediate symlink inside `stageBackupURL` pointing outside `stageBackupURL`!
+        let symOps = MergeFirstFileOperationsService(historyFileURL: sandbox.url("Journals3/footprints.json"))
+        let outsideMoveVault = sandbox.url("OutsideMoveVault", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideMoveVault, withIntermediateDirectories: true)
+        try sandbox.writeText("SYM-PRE", at: "SymMoveDst/Shared/pre.txt")
+        try sandbox.writeText("MOVED-INTO-VAULT", at: "SymMove1/Shared/Sub/Deep/moved_secret.txt")
+        try sandbox.writeText("SYM-REPLACED-2", at: "SymMove2/Shared/replaced.txt")
+
+        let symMoveStep = CounterBox()
+        _ = try await symOps.moveItems(
+            from: [
+                sandbox.url("SymMove1/Shared", isDirectory: true),
+                sandbox.url("SymMove2/Shared", isDirectory: true)
+            ],
+            to: sandbox.url("SymMoveDst", isDirectory: true),
+            conflictHandler: { conflict in
+                if conflict.isDirectoryConflict {
+                    symMoveStep.value += 1
+                    if symMoveStep.value == 1 {
+                        return ConflictDecision(resolution: .merge)
+                    }
+                    // Simulate external process relocating `Sub/Deep` (same inode!) to `OutsideMoveVault/Deep` (`0o555`)
+                    // and replacing intermediate `SymMoveDst/Shared/Sub` with a symlink to `OutsideMoveVault`!
+                    let displacedDeep = sandbox.url("SymMoveDst/Shared/Sub/Deep", isDirectory: true)
+                    let vaultDeep = outsideMoveVault.appendingPathComponent("Deep", isDirectory: true)
+                    try? FileManager.default.moveItem(at: displacedDeep, to: vaultDeep)
+                    _ = Darwin.chmod(vaultDeep.path, mode_t(0o555))
+                    try? FileManager.default.removeItem(at: sandbox.url("SymMoveDst/Shared/Sub"))
+                    try? FileManager.default.createSymbolicLink(
+                        at: sandbox.url("SymMoveDst/Shared/Sub"),
+                        withDestinationURL: outsideMoveVault
+                    )
+                    return ConflictDecision(resolution: .replace)
+                }
+                return ConflictDecision(resolution: .keepBoth)
+            },
+            progressHandler: nil
+        )
+
+        var st = Darwin.stat()
+        let vaultMoveDeep = outsideMoveVault.appendingPathComponent("Deep", isDirectory: true)
+        #expect(Darwin.lstat(vaultMoveDeep.path, &st) == 0)
+        // `OutsideMoveVault/Deep` MUST still be `0o555` (never relaxed via intermediate symlink!) and its file untouched!
+        #expect((st.st_mode & 0o777) == 0o555)
+        #expect(try sandbox.readText(at: vaultMoveDeep.appendingPathComponent("moved_secret.txt")) == "MOVED-INTO-VAULT")
+
+        // Also test intermediate symlink & intermediate non-directory stop for `copyItems` (`descendantCreatedEntries`):
+        let outsideCopyVault = sandbox.url("OutsideCopyVault", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideCopyVault, withIntermediateDirectories: true)
+        try sandbox.writeText("COPY-SYM-PRE", at: "SymCopyDst/Shared/pre.txt")
+        try sandbox.writeText("COPIED-SECRET", at: "SymCopy1/Shared/Sub/Deep/copied_secret.txt")
+        try sandbox.writeText("NONDIR-LEAF", at: "SymCopy1/Shared/FileAncestor/Deep/leaf.txt")
+        try sandbox.writeText("COPY-REPLACED-2", at: "SymCopy2/Shared/replaced.txt")
+
+        let symCopyStep = CounterBox()
+        _ = try await symOps.copyItems(
+            from: [
+                sandbox.url("SymCopy1/Shared", isDirectory: true),
+                sandbox.url("SymCopy2/Shared", isDirectory: true)
+            ],
+            to: sandbox.url("SymCopyDst", isDirectory: true),
+            conflictHandler: { conflict in
+                if conflict.isDirectoryConflict {
+                    symCopyStep.value += 1
+                    if symCopyStep.value == 1 {
+                        return ConflictDecision(resolution: .merge)
+                    }
+                    // Replace `Sub` with symlink to `OutsideCopyVault` (moving `Deep` with same inode & mode `0o555`)
+                    // AND replace `FileAncestor` with a regular file (non-directory)!
+                    let copiedDeep = sandbox.url("SymCopyDst/Shared/Sub/Deep", isDirectory: true)
+                    let vaultCopyDeep = outsideCopyVault.appendingPathComponent("Deep", isDirectory: true)
+                    try? FileManager.default.moveItem(at: copiedDeep, to: vaultCopyDeep)
+                    _ = Darwin.chmod(vaultCopyDeep.path, mode_t(0o555))
+                    try? FileManager.default.removeItem(at: sandbox.url("SymCopyDst/Shared/Sub"))
+                    try? FileManager.default.createSymbolicLink(
+                        at: sandbox.url("SymCopyDst/Shared/Sub"),
+                        withDestinationURL: outsideCopyVault
+                    )
+                    try? FileManager.default.removeItem(at: sandbox.url("SymCopyDst/Shared/FileAncestor"))
+                    try? Data("plain-file".utf8).write(to: sandbox.url("SymCopyDst/Shared/FileAncestor"))
+                    return ConflictDecision(resolution: .replace)
+                }
+                return ConflictDecision(resolution: .keepBoth)
+            },
+            progressHandler: nil
+        )
+
+        let vaultCopyDeep = outsideCopyVault.appendingPathComponent("Deep", isDirectory: true)
+        #expect(Darwin.lstat(vaultCopyDeep.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o555)
+        #expect(try sandbox.readText(at: vaultCopyDeep.appendingPathComponent("copied_secret.txt")) == "COPIED-SECRET")
+
+        // 3. Preserve original restrictive permissions (`0o555`) on rescued directory subtrees:
+        // Item #1 moves `RescuedDir` (containing `NestedLocked/inner1.txt`) into `PermDst/Shared`;
+        // Item #2 merges `deeper2.txt` into `PermDst/Shared/RescuedDir/NestedLocked`;
+        // Before Item #3 replaces `PermDst/Shared`, BOTH `RescuedDir` and `RescuedDir/NestedLocked` are `0o555`
+        // (requiring Phase A to relax both, Phase B & D to remap `restoredModes`, and Undo to restore `0o555` intact!).
+        let permJournalURL = sandbox.url("Journals4/footprints.json")
+        let permOps = MergeFirstFileOperationsService(historyFileURL: permJournalURL)
+        let permPreFile = try sandbox.writeText("PERM-PRE", at: "PermDst/Shared/pre.txt")
+        let permOrigInner1 = try sandbox.writeText("INNER-1", at: "PermSrc1/Shared/RescuedDir/NestedLocked/inner1.txt")
+        let permOrigDeeper2 = try sandbox.writeText("DEEPER-2", at: "PermSrc2/Shared/RescuedDir/NestedLocked/deeper2.txt")
+        let permOrigReplace3 = try sandbox.writeText("REPLACE-3", at: "PermSrc3/Shared/final3.txt")
+
+        let permStep = CounterBox()
+        _ = try await permOps.moveItems(
+            from: [
+                sandbox.url("PermSrc1/Shared", isDirectory: true),
+                sandbox.url("PermSrc2/Shared", isDirectory: true),
+                sandbox.url("PermSrc3/Shared", isDirectory: true)
+            ],
+            to: sandbox.url("PermDst", isDirectory: true),
+            conflictHandler: { conflict in
+                if conflict.isDirectoryConflict {
+                    permStep.value += 1
+                    // Item #1 merges `Shared` (1); Item #2 merges `Shared`, `RescuedDir`, `NestedLocked` (2, 3, 4); Item #3 replaces `Shared` (5).
+                    if permStep.value <= 4 {
+                        return ConflictDecision(resolution: .merge)
+                    }
+                    _ = Darwin.chmod(sandbox.url("PermDst/Shared/RescuedDir/NestedLocked").path, mode_t(0o555))
+                    _ = Darwin.chmod(sandbox.url("PermDst/Shared/RescuedDir").path, mode_t(0o555))
+                    return ConflictDecision(resolution: .replace)
+                }
+                return ConflictDecision(resolution: .keepBoth)
+            },
+            progressHandler: nil
+        )
+
+        #expect(try sandbox.readText(at: sandbox.url("PermDst/Shared/final3.txt")) == "REPLACE-3")
+
+        // Verify the relocated backup inside `UndoBackups/<opID>/*-RescuedDir` ALREADY had `0o555` restored before Undo:
+        let undoBackupsRoot = sandbox.url("Journals4/UndoBackups", isDirectory: true)
+        let opDirs = try FileManager.default.contentsOfDirectory(at: undoBackupsRoot, includingPropertiesForKeys: nil)
+        #expect(opDirs.count == 1)
+        let backupEntries = try FileManager.default.contentsOfDirectory(at: opDirs[0], includingPropertiesForKeys: nil)
+        let rescuedDirBackup = try #require(backupEntries.first { $0.lastPathComponent.hasSuffix("-RescuedDir") })
+        #expect(Darwin.lstat(rescuedDirBackup.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o555)
+        #expect(Darwin.lstat(rescuedDirBackup.appendingPathComponent("NestedLocked").path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o555)
+
+        // Now Undo and verify `PermSrc1/Shared/RescuedDir` AND `NestedLocked` are restored with exact `0o555` permissions!
+        let undonePermReplace = try await permOps.undoLastOperation()
+        #expect(undonePermReplace?.kind == .move)
+        #expect(try sandbox.readText(at: permPreFile) == "PERM-PRE")
+        #expect(try sandbox.readText(at: permOrigInner1) == "INNER-1")
+        #expect(try sandbox.readText(at: permOrigDeeper2) == "DEEPER-2")
+        #expect(try sandbox.readText(at: permOrigReplace3) == "REPLACE-3")
+        #expect(!FileManager.default.fileExists(atPath: sandbox.url("PermSrc1/Shared/RescuedDir/NestedLocked/deeper2.txt").path))
+
+        let restoredRescuedDir = sandbox.url("PermSrc1/Shared/RescuedDir", isDirectory: true)
+        let restoredNestedLocked = sandbox.url("PermSrc1/Shared/RescuedDir/NestedLocked", isDirectory: true)
+        #expect(Darwin.lstat(restoredRescuedDir.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o555)
+        #expect(Darwin.lstat(restoredNestedLocked.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o555)
+    }
+
     @Test("BatchRenameService executes cycle-safe chain shift (a->b, b->c), swap (x<->y), sibling collision detection & undo")
     func cycleSafeBatchRenameAndUndo() async throws {
         let sandbox = try TempSandbox(prefix: "fp-batch-rename")

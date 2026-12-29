@@ -212,19 +212,31 @@ public struct QuickLookInspectorView: View {
     public let folderSizeState: FolderSizeState?
     public let theme: ThemePalette
     public let services: FinderPlusServices
+    private let explicitLanguage: AppLanguage?
 
+    @ObservedObject private var langStore = BrowserUILanguageStore.shared
     @StateObject private var inspectorState = QuickLookInspectorLocalState()
 
     public init(
         selectedItems: [FileItem],
         folderSizeState: FolderSizeState? = nil,
         theme: ThemePalette = ThemeTokens.dark,
-        services: FinderPlusServices = .mock()
+        services: FinderPlusServices = .mock(),
+        language: AppLanguage? = nil
     ) {
         self.selectedItems = selectedItems
         self.folderSizeState = folderSizeState
         self.theme = theme
         self.services = services
+        self.explicitLanguage = language
+    }
+
+    public var language: AppLanguage {
+        (explicitLanguage ?? langStore.language).resolved
+    }
+
+    private var lang: AppLanguage {
+        language
     }
 
     public var body: some View {
@@ -290,11 +302,17 @@ public struct QuickLookInspectorView: View {
                 .foregroundStyle(theme.textTertiary.swiftUIColor)
                 .padding(.top, 36)
 
-            Text("No Selection")
+            Text(L10n.tr(lang, zh: "无选中项", en: "No Selection"))
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(theme.textSecondary.swiftUIColor)
 
-            Text("Select a file or folder to inspect live Quick Look preview, permissions, tags, and SHA-256.")
+            Text(
+                L10n.tr(
+                    lang,
+                    zh: "选择文件或文件夹以查看实时预览、权限、标签与 SHA-256 校验和。",
+                    en: "Select a file or folder to inspect live Quick Look preview, permissions, tags, and SHA-256."
+                )
+            )
                 .font(.system(size: 11.5, weight: .regular))
                 .foregroundStyle(theme.textTertiary.swiftUIColor)
                 .multilineTextAlignment(.center)
@@ -340,7 +358,7 @@ public struct QuickLookInspectorView: View {
                 }
             }
 
-            Text(item.kindDescription)
+            Text(item.localizedKindDescription(lang))
                 .font(.system(size: 11.5, weight: .regular))
                 .foregroundStyle(theme.textSecondary.swiftUIColor)
         }
@@ -349,36 +367,41 @@ public struct QuickLookInspectorView: View {
 
         // 3. High-Density Tabular Metadata Table
         VStack(alignment: .leading, spacing: 7) {
-            sectionHeader("METADATA")
+            sectionHeader(L10n.tr(lang, zh: "元数据", en: "METADATA"))
+
+            metadataRow(
+                label: L10n.tr(lang, zh: "种类", en: "Kind"),
+                value: item.localizedKindDescription(lang)
+            )
 
             if item.isDirectory && !item.isPackage {
                 folderMetadataRows(for: item)
             } else {
                 metadataRow(
-                    label: "Logical Size",
+                    label: L10n.tr(lang, zh: "逻辑大小", en: "Logical Size"),
                     value: "\(ByteSizeFormatter.format(item.logicalSize)) (\(formattedExactBytes(item.logicalSize)))"
                 )
                 metadataRow(
-                    label: "Allocated",
+                    label: L10n.tr(lang, zh: "占用磁盘", en: "Allocated"),
                     value: ByteSizeFormatter.format(item.allocatedSize)
                 )
             }
 
             metadataRow(
-                label: "Modified",
+                label: L10n.tr(lang, zh: "修改时间", en: "Modified"),
                 value: TabularDateFormatter.inspectorString(for: item.modificationDate)
             )
             metadataRow(
-                label: "Created",
+                label: L10n.tr(lang, zh: "创建时间", en: "Created"),
                 value: TabularDateFormatter.inspectorString(for: item.creationDate)
             )
             metadataRow(
-                label: "Permissions",
+                label: L10n.tr(lang, zh: "权限", en: "Permissions"),
                 value: "\(item.permissions.symbolicString(isDirectory: item.isDirectory, isSymlink: item.isSymlink)) · 0\(item.permissions.octalString)",
                 monospaced: true
             )
             metadataRow(
-                label: "UTI",
+                label: L10n.tr(lang, zh: "类型标识", en: "UTI"),
                 value: item.contentTypeIdentifier,
                 monospaced: true
             )
@@ -410,22 +433,46 @@ public struct QuickLookInspectorView: View {
 
         switch resolvedState {
         case .ready(let logical, let allocated, let fileCount, let dirCount, _):
-            metadataRow(label: "Recursive Size", value: ByteSizeFormatter.format(logical))
-            metadataRow(label: "Allocated", value: ByteSizeFormatter.format(allocated))
-            metadataRow(label: "Contents", value: "\(fileCount) files, \(dirCount) folders")
+            metadataRow(
+                label: L10n.tr(lang, zh: "逻辑大小", en: "Logical Size"),
+                value: ByteSizeFormatter.format(logical)
+            )
+            metadataRow(
+                label: L10n.tr(lang, zh: "占用磁盘", en: "Allocated"),
+                value: ByteSizeFormatter.format(allocated)
+            )
+            metadataRow(
+                label: L10n.tr(lang, zh: "包含项数", en: "Items"),
+                value: L10n.tr(
+                    lang,
+                    zh: "\(fileCount) 个文件，\(dirCount) 个文件夹",
+                    en: "\(fileCount) files, \(dirCount) folders"
+                )
+            )
 
         case .calculating(let partial, let fileCount):
             metadataRow(
-                label: "Recursive Size",
-                value: partial > 0 ? "⋯ \(ByteSizeFormatter.format(partial))" : "Calculating…"
+                label: L10n.tr(lang, zh: "逻辑大小", en: "Logical Size"),
+                value: partial > 0
+                    ? "⋯ \(ByteSizeFormatter.format(partial))"
+                    : L10n.tr(lang, zh: "计算中…", en: "Computing…")
             )
-            metadataRow(label: "Scanned", value: "\(fileCount) files…")
+            metadataRow(
+                label: L10n.tr(lang, zh: "包含项数", en: "Items"),
+                value: L10n.tr(lang, zh: "已扫描 \(fileCount) 个文件…", en: "\(fileCount) files…")
+            )
 
         case .uncalculated, .failed:
             if let immediate = item.childCount {
-                metadataRow(label: "Direct Items", value: "\(immediate) items")
+                metadataRow(
+                    label: L10n.tr(lang, zh: "包含项数", en: "Items"),
+                    value: L10n.tr(lang, zh: "\(immediate) 项", en: "\(immediate) items")
+                )
             } else {
-                metadataRow(label: "Recursive Size", value: "—")
+                metadataRow(
+                    label: L10n.tr(lang, zh: "逻辑大小", en: "Logical Size"),
+                    value: "—"
+                )
             }
         }
     }
@@ -457,12 +504,24 @@ public struct QuickLookInspectorView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(selectedItems.count) Items Selected")
+                    Text(
+                        L10n.tr(
+                            lang,
+                            zh: "已选中 \(selectedItems.count) 项",
+                            en: "\(selectedItems.count) Items Selected"
+                        )
+                    )
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(theme.textPrimary.swiftUIColor)
                         .monospacedDigit()
 
-                    Text("\(folderCount) folders · \(fileCount) files")
+                    Text(
+                        L10n.tr(
+                            lang,
+                            zh: "\(folderCount) 个文件夹 · \(fileCount) 个文件",
+                            en: "\(folderCount) folders · \(fileCount) files"
+                        )
+                    )
                         .font(.system(size: 11.5, weight: .regular))
                         .foregroundStyle(theme.textSecondary.swiftUIColor)
                         .monospacedDigit()
@@ -472,25 +531,25 @@ public struct QuickLookInspectorView: View {
             inspectorDivider
 
             VStack(alignment: .leading, spacing: 7) {
-                sectionHeader("AGGREGATE SUMMARY")
+                sectionHeader(L10n.tr(lang, zh: "元数据", en: "METADATA"))
 
                 metadataRow(
-                    label: "Total Logical",
+                    label: L10n.tr(lang, zh: "总计大小", en: "Total Size"),
                     value: ByteSizeFormatter.format(totalLogical)
                 )
                 metadataRow(
-                    label: "Total Allocated",
+                    label: L10n.tr(lang, zh: "占用磁盘", en: "Allocated"),
                     value: ByteSizeFormatter.format(totalAllocated)
                 )
                 if let latestMod {
                     metadataRow(
-                        label: "Latest Modified",
+                        label: L10n.tr(lang, zh: "修改时间", en: "Modified"),
                         value: TabularDateFormatter.inspectorString(for: latestMod)
                     )
                 }
                 if let earliestCreate {
                     metadataRow(
-                        label: "Earliest Created",
+                        label: L10n.tr(lang, zh: "创建时间", en: "Created"),
                         value: TabularDateFormatter.inspectorString(for: earliestCreate)
                     )
                 }
@@ -532,10 +591,10 @@ public struct QuickLookInspectorView: View {
 
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                sectionHeader("FINDER TAGS")
+                sectionHeader(L10n.tr(lang, zh: "访达标签", en: "FINDER TAGS"))
                 Spacer()
                 if !unionTags.isEmpty {
-                    Button("Clear") {
+                    Button(L10n.tr(lang, zh: "清除", en: "Clear")) {
                         var cleared: [URL: [FinderTag]] = [:]
                         for url in urls { cleared[url] = [] }
                         applyPerItemTags(cleared, selectedURLs: urls)
@@ -554,7 +613,7 @@ public struct QuickLookInspectorView: View {
                                 Circle()
                                     .fill(RGBAColor(hex: tag.color.dotHex).swiftUIColor)
                                     .frame(width: 6, height: 6)
-                                Text(tag.name)
+                                Text(tag.localizedDisplayName(lang))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(theme.textPrimary.swiftUIColor)
                             }
@@ -579,6 +638,7 @@ public struct QuickLookInspectorView: View {
                     let isAppliedToAll = !urls.isEmpty && urls.allSatisfy { url in
                         (perURLTags[url] ?? []).contains { $0.color == color }
                     }
+                    let colorLabel = color.localizedName(lang)
                     Button {
                         var nextMap: [URL: [FinderTag]] = [:]
                         for url in urls {
@@ -586,7 +646,7 @@ public struct QuickLookInspectorView: View {
                             if isAppliedToAll {
                                 itemTags.removeAll { $0.color == color }
                             } else if !itemTags.contains(where: { $0.color == color }) {
-                                itemTags.append(FinderTag(name: color.displayName, color: color))
+                                itemTags.append(FinderTag(name: colorLabel, color: color))
                             }
                             nextMap[url] = itemTags
                         }
@@ -604,7 +664,7 @@ public struct QuickLookInspectorView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .help("Toggle \(color.displayName) Tag")
+                    .help(L10n.tr(lang, zh: "切换\(colorLabel)标签", en: "Toggle \(colorLabel) Tag"))
                 }
             }
         }
@@ -625,10 +685,10 @@ public struct QuickLookInspectorView: View {
     private func sha256Section(for item: FileItem) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                sectionHeader("CHECKSUM (SHA-256)")
+                sectionHeader(L10n.tr(lang, zh: "校验和 (SHA-256)", en: "CHECKSUM (SHA-256)"))
                 Spacer()
                 if inspectorState.checksumCopiedToast {
-                    Text("Copied")
+                    Text(L10n.tr(lang, zh: "已复制", en: "Copied"))
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(theme.statusGitAdded.swiftUIColor)
                 }
@@ -648,7 +708,7 @@ public struct QuickLookInspectorView: View {
                         HStack(spacing: 5) {
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 10.5, weight: .medium))
-                            Text("Copy SHA-256 Again")
+                            Text(L10n.tr(lang, zh: "再次复制 SHA-256", en: "Copy SHA-256 Again"))
                                 .font(.system(size: 11.5, weight: .medium))
                         }
                         .foregroundStyle(theme.textPrimary.swiftUIColor)
@@ -672,7 +732,11 @@ public struct QuickLookInspectorView: View {
                     HStack(spacing: 6) {
                         Image(systemName: inspectorState.isComputingChecksum ? "hourglass" : "checkmark.shield")
                             .font(.system(size: 11, weight: .medium))
-                        Text(inspectorState.isComputingChecksum ? "Computing SHA-256…" : "Compute & Copy SHA-256")
+                        Text(
+                            inspectorState.isComputingChecksum
+                                ? L10n.tr(lang, zh: "计算中…", en: "Computing…")
+                                : L10n.tr(lang, zh: "计算并复制 SHA-256", en: "Compute & Copy SHA-256")
+                        )
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundStyle(theme.textPrimary.swiftUIColor)

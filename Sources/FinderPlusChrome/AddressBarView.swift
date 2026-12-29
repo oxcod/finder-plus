@@ -66,6 +66,7 @@ public struct AddressBarView: View {
     @ViewBuilder
     private func breadcrumbContent(theme: ThemePalette) -> some View {
         let segments = PathUtilities.breadcrumbs(for: viewModel.currentDirectoryURL)
+        let lang = viewModel.language
 
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 2) {
@@ -121,7 +122,7 @@ public struct AddressBarView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Browse subfolders in \(segment.title)")
+                    .help(L10n.tr(lang, zh: "浏览 \(segment.title) 的子文件夹", en: "Browse subfolders in \(segment.title)"))
                     .popover(
                         isPresented: Binding(
                             get: { chevronPopoverSegment?.id == segment.id },
@@ -144,6 +145,8 @@ public struct AddressBarView: View {
 
     @ViewBuilder
     private func siblingSubfoldersPopoverContent(for segment: BreadcrumbSegment, theme: ThemePalette) -> some View {
+        let lang = viewModel.language
+
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(segment.title)
@@ -162,13 +165,13 @@ public struct AddressBarView: View {
             if isLoadingSiblings {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Scanning…")
+                    Text(L10n.tr(lang, zh: "正在扫描…", en: "Scanning…"))
                         .font(.system(size: 12))
                         .foregroundStyle(theme.textSecondary.swiftUIColor)
                 }
                 .padding(12)
             } else if siblingSubfolders.isEmpty {
-                Text("No subfolders")
+                Text(L10n.tr(lang, zh: "无子文件夹", en: "No subfolders"))
                     .font(.system(size: 12))
                     .foregroundStyle(theme.textTertiary.swiftUIColor)
                     .padding(12)
@@ -282,6 +285,8 @@ public struct AddressBarView: View {
 
     @ViewBuilder
     private func rawPathEditorContent(theme: ThemePalette) -> some View {
+        let lang = viewModel.language
+
         HStack(spacing: 6) {
             Image(systemName: "terminal")
                 .font(.system(size: 11, weight: .medium))
@@ -289,8 +294,14 @@ public struct AddressBarView: View {
 
             AddressPathTextFieldRepresentable(
                 text: $viewModel.addressBarEditDraft,
+                placeholder: L10n.tr(
+                    lang,
+                    zh: "输入或粘贴路径 (支持 ~ 与 $ENV)…",
+                    en: "Enter or paste path (supports ~ & $ENV)…"
+                ),
                 focusGeneration: viewModel.addressBarFocusGeneration,
                 textColor: theme.textPrimary.nsColor,
+                placeholderColor: theme.textTertiary.nsColor,
                 onTextChanged: { newValue in
                     updateAutocompleteSuggestions(for: newValue)
                 },
@@ -324,6 +335,8 @@ public struct AddressBarView: View {
 
     @ViewBuilder
     private func autocompleteDropdown(theme: ThemePalette) -> some View {
+        let lang = viewModel.language
+
         VStack(alignment: .leading, spacing: 2) {
             ForEach(Array(autocompleteSuggestions.enumerated()), id: \.element) { idx, suggestionURL in
                 let isSelected = idx == selectedSuggestionIndex
@@ -359,10 +372,10 @@ public struct AddressBarView: View {
             }
 
             HStack(spacing: 10) {
-                Text("⇥ Tab complete")
-                Text("↑↓ Select")
-                Text("↩ Open")
-                Text("⎋ Cancel")
+                Text(L10n.tr(lang, zh: "⇥ Tab 补全", en: "⇥ Tab complete"))
+                Text(L10n.tr(lang, zh: "↑↓ 选择", en: "↑↓ Select"))
+                Text(L10n.tr(lang, zh: "↩ 打开", en: "↩ Open"))
+                Text(L10n.tr(lang, zh: "⎋ 取消", en: "⎋ Cancel"))
             }
             .font(.system(size: 10.5))
             .foregroundStyle(theme.textTertiary.swiftUIColor)
@@ -472,10 +485,12 @@ public struct AddressBarView: View {
 
     @ViewBuilder
     private func trailingQuickActions(theme: ThemePalette) -> some View {
+        let lang = viewModel.language
+
         HStack(spacing: 2) {
             addressIconButton(
                 symbol: "doc.on.doc",
-                tooltip: "Copy POSIX Path (⌥⌘C)",
+                tooltip: L10n.tr(lang, zh: "复制完整路径 (⌥⌘C)", en: "Copy POSIX Path (⌥⌘C)"),
                 theme: theme
             ) {
                 viewModel.copyPOSIXPaths([viewModel.currentDirectoryURL])
@@ -483,7 +498,7 @@ public struct AddressBarView: View {
 
             addressIconButton(
                 symbol: "apple.terminal",
-                tooltip: "Open in Terminal (⇧⌘M)",
+                tooltip: L10n.tr(lang, zh: "在终端中打开 (⇧⌘M)", en: "Open in Terminal (⇧⌘M)"),
                 theme: theme
             ) {
                 viewModel.openInTerminal(directoryURL: viewModel.currentDirectoryURL)
@@ -491,7 +506,7 @@ public struct AddressBarView: View {
 
             addressIconButton(
                 symbol: "curlybraces.square",
-                tooltip: "Open in Code Editor (⇧⌘E)",
+                tooltip: L10n.tr(lang, zh: "在编辑器中打开 (⇧⌘E)", en: "Open in Code Editor (⇧⌘E)"),
                 theme: theme
             ) {
                 viewModel.openInEditor()
@@ -499,7 +514,7 @@ public struct AddressBarView: View {
 
             addressIconButton(
                 symbol: "arrow.clockwise",
-                tooltip: "Refresh (⌘R)",
+                tooltip: L10n.tr(lang, zh: "刷新 (⌘R)", en: "Refresh (⌘R)"),
                 theme: theme
             ) {
                 viewModel.reloadDirectory(preserveSelection: true)
@@ -530,8 +545,10 @@ public struct AddressBarView: View {
 
 struct AddressPathTextFieldRepresentable: NSViewRepresentable {
     @Binding var text: String
+    let placeholder: String
     let focusGeneration: UInt64
     let textColor: NSColor
+    let placeholderColor: NSColor
     let onTextChanged: (String) -> Void
     let onTabComplete: () -> Void
     let onMoveUp: () -> Void
@@ -562,6 +579,13 @@ struct AddressPathTextFieldRepresentable: NSViewRepresentable {
     func updateNSView(_ nsView: NSTextField, context: Context) {
         context.coordinator.parent = self
         nsView.textColor = textColor
+        nsView.placeholderAttributedString = NSAttributedString(
+            string: placeholder,
+            attributes: [
+                .foregroundColor: placeholderColor,
+                .font: ThemeTokens.monoCodeFont(size: 12.0)
+            ]
+        )
 
         if nsView.stringValue != text {
             nsView.stringValue = text

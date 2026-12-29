@@ -65,6 +65,33 @@ public enum AppAppearanceMode: String, Sendable, Hashable, Codable, CaseIterable
 }
 
 public struct AppSettings: Sendable, Hashable, Codable, Equatable {
+    public static let defaultExcludedDirectoryNames: [String] = [
+        "node_modules",
+        ".git",
+        ".cache",
+        ".npm",
+        ".pnpm-store",
+        ".yarn",
+        ".bun",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".pytest_cache",
+        ".mypy_cache",
+        "target",
+        ".build",
+        ".swiftpm",
+        "DerivedData",
+        "Pods",
+        "dist",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".parcel-cache",
+        ".gradle",
+        "CMakeFiles"
+    ]
+
     public var appearanceMode: AppAppearanceMode
     public var rowDensity: RowDensity
     public var defaultViewMode: ViewMode
@@ -105,6 +132,12 @@ public struct AppSettings: Sendable, Hashable, Codable, Equatable {
     public var allowQuittingAppleFinder: Bool
     public var hideAppleFinderDesktopIcons: Bool
 
+    // Localization & Excluded Scan Directories
+    public var language: AppLanguage
+    public var excludedDirectoryNames: [String]
+    public var excludeDirectoriesInSearch: Bool
+    public var excludeDirectoriesInFolderSizes: Bool
+
     public init(
         appearanceMode: AppAppearanceMode = .dark,
         rowDensity: RowDensity = .compact,
@@ -134,7 +167,11 @@ public struct AppSettings: Sendable, Hashable, Codable, Equatable {
         enableMenuBarHelper: Bool = true,
         enableGlobalSummonHotkey: Bool = true,
         allowQuittingAppleFinder: Bool = false,
-        hideAppleFinderDesktopIcons: Bool = false
+        hideAppleFinderDesktopIcons: Bool = false,
+        language: AppLanguage = .chineseSimplified,
+        excludedDirectoryNames: [String] = AppSettings.defaultExcludedDirectoryNames,
+        excludeDirectoriesInSearch: Bool = true,
+        excludeDirectoriesInFolderSizes: Bool = true
     ) {
         self.appearanceMode = appearanceMode
         self.rowDensity = rowDensity
@@ -165,10 +202,153 @@ public struct AppSettings: Sendable, Hashable, Codable, Equatable {
         self.enableGlobalSummonHotkey = enableGlobalSummonHotkey
         self.allowQuittingAppleFinder = allowQuittingAppleFinder
         self.hideAppleFinderDesktopIcons = hideAppleFinderDesktopIcons
+        self.language = language
+        self.excludedDirectoryNames = excludedDirectoryNames
+        self.excludeDirectoriesInSearch = excludeDirectoriesInSearch
+        self.excludeDirectoriesInFolderSizes = excludeDirectoriesInFolderSizes
     }
 
     public typealias falseLiteralOrBool = Bool
     public static let `default` = AppSettings()
+
+    /// Trimmed, non-empty directory names configured for exclusion.
+    public var normalizedExcludedDirectorySet: Set<String> {
+        var result = Set<String>()
+        result.reserveCapacity(excludedDirectoryNames.count)
+        for raw in excludedDirectoryNames {
+            let trimmed = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !trimmed.isEmpty && trimmed != "." && trimmed != ".." {
+                result.insert(trimmed)
+            }
+        }
+        return result
+    }
+
+    /// Active search directory exclusion set respecting `excludeDirectoriesInSearch`.
+    public var effectiveSearchExcludedDirectories: Set<String> {
+        excludeDirectoriesInSearch ? normalizedExcludedDirectorySet : []
+    }
+
+    /// Active folder-size directory exclusion set respecting `excludeDirectoriesInFolderSizes`.
+    public var effectiveFolderSizeExcludedDirectories: Set<String> {
+        excludeDirectoriesInFolderSizes ? normalizedExcludedDirectorySet : []
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case appearanceMode
+        case rowDensity
+        case defaultViewMode
+        case defaultPaneLayout
+        case showHiddenFiles
+        case showFileExtensions
+        case foldersAlwaysOnTop
+        case naturalNumericSorting
+        case treatPackagesAsFiles
+        case showAlternatingRowStripes
+        case calculateFolderSizesAutomatically
+        case showInlineFolderSizeBars
+        case logarithmicFolderSizeBars
+        case showGitStatusBadges
+        case showInspectorSidebar
+        case showNavigationSidebar
+        case showStashShelf
+        case singleClickToOpen
+        case confirmPermanentDelete
+        case defaultFolderConflictResolution
+        case stripDSStoreWhenArchiving
+        case restoreTabsOnLaunch
+        case defaultStartDirectoryPath
+        case preferredTerminalAppID
+        case preferredEditorAppID
+        case enableMenuBarHelper
+        case enableGlobalSummonHotkey
+        case allowQuittingAppleFinder
+        case hideAppleFinderDesktopIcons
+        case language
+        case excludedDirectoryNames
+        case excludeDirectoriesInSearch
+        case excludeDirectoriesInFolderSizes
+    }
+
+    /// Resilient decoder using `decodeIfPresent` for every field so earlier `settings.json` files
+    /// upgrade seamlessly without losing user preferences.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let fallback = AppSettings()
+
+        self.appearanceMode = try container.decodeIfPresent(AppAppearanceMode.self, forKey: .appearanceMode) ?? fallback.appearanceMode
+        self.rowDensity = try container.decodeIfPresent(RowDensity.self, forKey: .rowDensity) ?? fallback.rowDensity
+        self.defaultViewMode = try container.decodeIfPresent(ViewMode.self, forKey: .defaultViewMode) ?? fallback.defaultViewMode
+        self.defaultPaneLayout = try container.decodeIfPresent(PaneLayout.self, forKey: .defaultPaneLayout) ?? fallback.defaultPaneLayout
+        self.showHiddenFiles = try container.decodeIfPresent(Bool.self, forKey: .showHiddenFiles) ?? fallback.showHiddenFiles
+        self.showFileExtensions = try container.decodeIfPresent(Bool.self, forKey: .showFileExtensions) ?? fallback.showFileExtensions
+        self.foldersAlwaysOnTop = try container.decodeIfPresent(Bool.self, forKey: .foldersAlwaysOnTop) ?? fallback.foldersAlwaysOnTop
+        self.naturalNumericSorting = try container.decodeIfPresent(Bool.self, forKey: .naturalNumericSorting) ?? fallback.naturalNumericSorting
+        self.treatPackagesAsFiles = try container.decodeIfPresent(Bool.self, forKey: .treatPackagesAsFiles) ?? fallback.treatPackagesAsFiles
+        self.showAlternatingRowStripes = try container.decodeIfPresent(Bool.self, forKey: .showAlternatingRowStripes) ?? fallback.showAlternatingRowStripes
+        self.calculateFolderSizesAutomatically = try container.decodeIfPresent(Bool.self, forKey: .calculateFolderSizesAutomatically) ?? fallback.calculateFolderSizesAutomatically
+        self.showInlineFolderSizeBars = try container.decodeIfPresent(Bool.self, forKey: .showInlineFolderSizeBars) ?? fallback.showInlineFolderSizeBars
+        self.logarithmicFolderSizeBars = try container.decodeIfPresent(Bool.self, forKey: .logarithmicFolderSizeBars) ?? fallback.logarithmicFolderSizeBars
+        self.showGitStatusBadges = try container.decodeIfPresent(Bool.self, forKey: .showGitStatusBadges) ?? fallback.showGitStatusBadges
+        self.showInspectorSidebar = try container.decodeIfPresent(Bool.self, forKey: .showInspectorSidebar) ?? fallback.showInspectorSidebar
+        self.showNavigationSidebar = try container.decodeIfPresent(Bool.self, forKey: .showNavigationSidebar) ?? fallback.showNavigationSidebar
+        self.showStashShelf = try container.decodeIfPresent(Bool.self, forKey: .showStashShelf) ?? fallback.showStashShelf
+        self.singleClickToOpen = try container.decodeIfPresent(Bool.self, forKey: .singleClickToOpen) ?? fallback.singleClickToOpen
+        self.confirmPermanentDelete = try container.decodeIfPresent(Bool.self, forKey: .confirmPermanentDelete) ?? fallback.confirmPermanentDelete
+        self.defaultFolderConflictResolution = try container.decodeIfPresent(ConflictResolution.self, forKey: .defaultFolderConflictResolution) ?? fallback.defaultFolderConflictResolution
+        self.stripDSStoreWhenArchiving = try container.decodeIfPresent(Bool.self, forKey: .stripDSStoreWhenArchiving) ?? fallback.stripDSStoreWhenArchiving
+        self.restoreTabsOnLaunch = try container.decodeIfPresent(Bool.self, forKey: .restoreTabsOnLaunch) ?? fallback.restoreTabsOnLaunch
+        self.defaultStartDirectoryPath = try container.decodeIfPresent(String.self, forKey: .defaultStartDirectoryPath) ?? fallback.defaultStartDirectoryPath
+        self.preferredTerminalAppID = try container.decodeIfPresent(String.self, forKey: .preferredTerminalAppID) ?? fallback.preferredTerminalAppID
+        self.preferredEditorAppID = try container.decodeIfPresent(String.self, forKey: .preferredEditorAppID) ?? fallback.preferredEditorAppID
+        self.enableMenuBarHelper = try container.decodeIfPresent(Bool.self, forKey: .enableMenuBarHelper) ?? fallback.enableMenuBarHelper
+        self.enableGlobalSummonHotkey = try container.decodeIfPresent(Bool.self, forKey: .enableGlobalSummonHotkey) ?? fallback.enableGlobalSummonHotkey
+        self.allowQuittingAppleFinder = try container.decodeIfPresent(Bool.self, forKey: .allowQuittingAppleFinder) ?? fallback.allowQuittingAppleFinder
+        self.hideAppleFinderDesktopIcons = try container.decodeIfPresent(Bool.self, forKey: .hideAppleFinderDesktopIcons) ?? fallback.hideAppleFinderDesktopIcons
+        self.language = try container.decodeIfPresent(AppLanguage.self, forKey: .language) ?? fallback.language
+        self.excludedDirectoryNames = try container.decodeIfPresent([String].self, forKey: .excludedDirectoryNames) ?? fallback.excludedDirectoryNames
+        self.excludeDirectoriesInSearch = try container.decodeIfPresent(Bool.self, forKey: .excludeDirectoriesInSearch) ?? fallback.excludeDirectoriesInSearch
+        self.excludeDirectoriesInFolderSizes = try container.decodeIfPresent(Bool.self, forKey: .excludeDirectoriesInFolderSizes) ?? fallback.excludeDirectoriesInFolderSizes
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(appearanceMode, forKey: .appearanceMode)
+        try container.encode(rowDensity, forKey: .rowDensity)
+        try container.encode(defaultViewMode, forKey: .defaultViewMode)
+        try container.encode(defaultPaneLayout, forKey: .defaultPaneLayout)
+        try container.encode(showHiddenFiles, forKey: .showHiddenFiles)
+        try container.encode(showFileExtensions, forKey: .showFileExtensions)
+        try container.encode(foldersAlwaysOnTop, forKey: .foldersAlwaysOnTop)
+        try container.encode(naturalNumericSorting, forKey: .naturalNumericSorting)
+        try container.encode(treatPackagesAsFiles, forKey: .treatPackagesAsFiles)
+        try container.encode(showAlternatingRowStripes, forKey: .showAlternatingRowStripes)
+        try container.encode(calculateFolderSizesAutomatically, forKey: .calculateFolderSizesAutomatically)
+        try container.encode(showInlineFolderSizeBars, forKey: .showInlineFolderSizeBars)
+        try container.encode(logarithmicFolderSizeBars, forKey: .logarithmicFolderSizeBars)
+        try container.encode(showGitStatusBadges, forKey: .showGitStatusBadges)
+        try container.encode(showInspectorSidebar, forKey: .showInspectorSidebar)
+        try container.encode(showNavigationSidebar, forKey: .showNavigationSidebar)
+        try container.encode(showStashShelf, forKey: .showStashShelf)
+        try container.encode(singleClickToOpen, forKey: .singleClickToOpen)
+        try container.encode(confirmPermanentDelete, forKey: .confirmPermanentDelete)
+        try container.encode(defaultFolderConflictResolution, forKey: .defaultFolderConflictResolution)
+        try container.encode(stripDSStoreWhenArchiving, forKey: .stripDSStoreWhenArchiving)
+        try container.encode(restoreTabsOnLaunch, forKey: .restoreTabsOnLaunch)
+        try container.encode(defaultStartDirectoryPath, forKey: .defaultStartDirectoryPath)
+        try container.encode(preferredTerminalAppID, forKey: .preferredTerminalAppID)
+        try container.encode(preferredEditorAppID, forKey: .preferredEditorAppID)
+        try container.encode(enableMenuBarHelper, forKey: .enableMenuBarHelper)
+        try container.encode(enableGlobalSummonHotkey, forKey: .enableGlobalSummonHotkey)
+        try container.encode(allowQuittingAppleFinder, forKey: .allowQuittingAppleFinder)
+        try container.encode(hideAppleFinderDesktopIcons, forKey: .hideAppleFinderDesktopIcons)
+        try container.encode(language, forKey: .language)
+        try container.encode(excludedDirectoryNames, forKey: .excludedDirectoryNames)
+        try container.encode(excludeDirectoriesInSearch, forKey: .excludeDirectoriesInSearch)
+        try container.encode(excludeDirectoriesInFolderSizes, forKey: .excludeDirectoriesInFolderSizes)
+    }
 }
 
 // MARK: - Sendable RGBA Color & ThemeTokens (`docs/RESEARCH.md` Section 5)

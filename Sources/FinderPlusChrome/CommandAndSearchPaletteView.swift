@@ -18,6 +18,7 @@ public struct CommandAndSearchPaletteView: View {
         let title: String
         let subtitle: String
         let category: String
+        let searchTokens: String
         let sfSymbol: String
         let shortcutLabel: String?
         let score: Int
@@ -96,6 +97,8 @@ public struct CommandAndSearchPaletteView: View {
 
     @ViewBuilder
     private func paletteHeader(theme: ThemePalette, commandEntries: [CommandEntry]) -> some View {
+        let lang = viewModel.language
+
         HStack(spacing: 10) {
             Image(systemName: viewModel.commandPaletteTab == .commands ? "command" : "magnifyingglass")
                 .font(.system(size: 14, weight: .medium))
@@ -104,8 +107,16 @@ public struct CommandAndSearchPaletteView: View {
             PaletteQueryTextFieldRepresentable(
                 text: $viewModel.commandPaletteQuery,
                 placeholder: viewModel.commandPaletteTab == .commands
-                    ? "Type a command, workspace, app, or path (~/projects)…"
-                    : "Search files & contents (e.g. ext:swift size:>10kb dm:today /regex/)…",
+                    ? L10n.tr(
+                        lang,
+                        zh: "输入命令、当前目录项、工作区、应用或路径 (~/projects)…",
+                        en: "Type a command, current folder item, workspace, app, or path (~/projects)…"
+                    )
+                    : L10n.tr(
+                        lang,
+                        zh: "极速搜索文件与内容 (如 sub, ext:swift, size:>10kb, dm:today, /正则/)…",
+                        en: "Search files & contents (e.g. sub, ext:swift, size:>10kb, dm:today, /regex/)…"
+                    ),
                 focusGeneration: focusGeneration,
                 textColor: theme.textPrimary.nsColor,
                 placeholderColor: theme.textTertiary.nsColor,
@@ -155,17 +166,21 @@ public struct CommandAndSearchPaletteView: View {
                             viewModel.commandPaletteTab = tab
                         }
                     } label: {
-                        Text(tab == .commands ? "Commands ⌘K" : "Search ⌘F")
-                            .font(.system(size: 11, weight: active ? .medium : .regular))
-                            .foregroundStyle(
-                                active ? theme.textPrimary.swiftUIColor : theme.textSecondary.swiftUIColor
-                            )
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(active ? theme.selectionActivePaneBg.swiftUIColor : Color.clear)
-                            )
+                        Text(
+                            tab == .commands
+                                ? L10n.tr(lang, zh: "命令 ⌘K", en: "Commands ⌘K")
+                                : L10n.tr(lang, zh: "搜索 ⌘F", en: "Search ⌘F")
+                        )
+                        .font(.system(size: 11, weight: active ? .medium : .regular))
+                        .foregroundStyle(
+                            active ? theme.textPrimary.swiftUIColor : theme.textSecondary.swiftUIColor
+                        )
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(active ? theme.selectionActivePaneBg.swiftUIColor : Color.clear)
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -184,12 +199,23 @@ public struct CommandAndSearchPaletteView: View {
 
     @ViewBuilder
     private func everythingSearchControlsBar(theme: ThemePalette) -> some View {
+        let lang = viewModel.language
+        let excludedCount = viewModel.settings.normalizedExcludedDirectorySet.count
+
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 // Mode Selector (`Filename` / `Content (ripgrep)` / `Spotlight`)
                 HStack(spacing: 3) {
-                    searchModePill(.filename, title: "Filename", theme: theme)
-                    searchModePill(.content, title: "Content (ripgrep)", theme: theme)
+                    searchModePill(
+                        .filename,
+                        title: L10n.tr(lang, zh: "按文件名", en: "Filename"),
+                        theme: theme
+                    )
+                    searchModePill(
+                        .content,
+                        title: L10n.tr(lang, zh: "按全文内容 (rg)", en: "Content (ripgrep)"),
+                        theme: theme
+                    )
                     searchModePill(.spotlight, title: "Spotlight", theme: theme)
                 }
                 .padding(2)
@@ -207,7 +233,7 @@ public struct CommandAndSearchPaletteView: View {
                             selectedIndex = 0
                             viewModel.triggerLiveSearch()
                         } label: {
-                            Text(scope.rawValue)
+                            Text(scope.localizedTitle(lang))
                                 .font(.system(size: 11, weight: active ? .medium : .regular))
                                 .foregroundStyle(
                                     active ? theme.textPrimary.swiftUIColor : theme.textSecondary.swiftUIColor
@@ -237,15 +263,21 @@ public struct CommandAndSearchPaletteView: View {
                             .controlSize(.small)
                             .scaleEffect(0.75)
                     }
-                    Text("\(viewModel.searchResults.count) results")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(theme.textSecondary.swiftUIColor)
+                    Text(
+                        L10n.tr(
+                            lang,
+                            zh: "\(viewModel.searchResults.count) 条结果",
+                            en: "\(viewModel.searchResults.count) results"
+                        )
+                    )
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(theme.textSecondary.swiftUIColor)
                 }
             }
 
-            // Syntax Hint Chips (`ext:swift`, `size:>10mb`, `dm:today`, `/regex/`)
+            // Syntax Hint Chips + Interactive Excluded Directories Filter Pill
             HStack(spacing: 6) {
-                Text("Syntax:")
+                Text(L10n.tr(lang, zh: "语法:", en: "Syntax:"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(theme.textTertiary.swiftUIColor)
 
@@ -268,6 +300,78 @@ public struct CommandAndSearchPaletteView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                }
+
+                Spacer()
+
+                if viewModel.settings.excludeDirectoriesInSearch && excludedCount > 0 {
+                    let isSkippingExcluded = !viewModel.includeExcludedDirectoriesInCurrentSearch
+                    Button {
+                        viewModel.includeExcludedDirectoriesInCurrentSearch.toggle()
+                        selectedIndex = 0
+                        viewModel.triggerLiveSearch()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(
+                                systemName: isSkippingExcluded
+                                    ? "line.3.horizontal.decrease.circle.fill"
+                                    : "line.3.horizontal.decrease.circle"
+                            )
+                            .font(.system(size: 10.5, weight: .medium))
+                            Text(
+                                isSkippingExcluded
+                                    ? L10n.tr(
+                                        lang,
+                                        zh: "已跳过排除目录 (\(excludedCount))",
+                                        en: "Skip Excluded (\(excludedCount))"
+                                    )
+                                    : L10n.tr(
+                                        lang,
+                                        zh: "已包含排除目录 (\(excludedCount))",
+                                        en: "Including Excluded (\(excludedCount))"
+                                    )
+                            )
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        }
+                        .foregroundStyle(
+                            isSkippingExcluded
+                                ? theme.accentPrimary.swiftUIColor
+                                : theme.textSecondary.swiftUIColor
+                        )
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(
+                                    isSkippingExcluded
+                                        ? theme.selectionActivePaneBg.swiftUIColor
+                                        : theme.surfacePaneInactive.swiftUIColor
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(
+                                    isSkippingExcluded
+                                        ? theme.accentPrimary.swiftUIColor.opacity(0.45)
+                                        : theme.borderSubtle.swiftUIColor,
+                                    lineWidth: 1
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(
+                        isSkippingExcluded
+                            ? L10n.tr(
+                                lang,
+                                zh: "当前已跳过 node_modules、.cache 等 \(excludedCount) 类排除目录；点击本次搜索临时包含全部目录",
+                                en: "Skipping \(excludedCount) excluded directories (node_modules, .cache…); click to include them for this search"
+                            )
+                            : L10n.tr(
+                                lang,
+                                zh: "当前搜索包含所有排除目录；点击恢复跳过排除目录",
+                                en: "Including excluded directories in this search; click to skip them again"
+                            )
+                    )
                 }
             }
         }
@@ -312,12 +416,14 @@ public struct CommandAndSearchPaletteView: View {
 
     @ViewBuilder
     private func commandsResultsList(entries: [CommandEntry], theme: ThemePalette) -> some View {
+        let lang = viewModel.language
+
         if entries.isEmpty {
             VStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 20))
                     .foregroundStyle(theme.textTertiary.swiftUIColor)
-                Text("No matching commands, folders, or tools")
+                Text(L10n.tr(lang, zh: "未找到匹配的命令、目录或工具", en: "No matching commands, folders, or tools"))
                     .font(.system(size: 12.5))
                     .foregroundStyle(theme.textSecondary.swiftUIColor)
             }
@@ -398,18 +504,34 @@ public struct CommandAndSearchPaletteView: View {
 
     @ViewBuilder
     private func everythingSearchResultsList(theme: ThemePalette) -> some View {
+        let lang = viewModel.language
         let results = viewModel.searchResults
+
         if viewModel.commandPaletteQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             VStack(spacing: 6) {
                 Image(systemName: "bolt.horizontal.circle")
                     .font(.system(size: 22))
                     .foregroundStyle(theme.accentPrimary.swiftUIColor)
-                Text("Everything-Grade Direct-Disk & Content Search")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(theme.textPrimary.swiftUIColor)
-                Text("Instant parallel search across filenames, ripgrep content lines, sizes, dates, and regex.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(theme.textTertiary.swiftUIColor)
+                Text(
+                    L10n.tr(
+                        lang,
+                        zh: "Everything 级磁盘直扫与全文搜索",
+                        en: "Everything-Grade Direct-Disk & Content Search"
+                    )
+                )
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(theme.textPrimary.swiftUIColor)
+                Text(
+                    L10n.tr(
+                        lang,
+                        zh: "极速并行检索文件名、ripgrep 全文内容、大小、修改日期与正则表达式，默认优先展示浅层目录并自动跳过 node_modules 等排除目录。",
+                        en: "Instant parallel search across filenames, ripgrep content lines, sizes, dates, and regex."
+                    )
+                )
+                .font(.system(size: 11.5))
+                .foregroundStyle(theme.textTertiary.swiftUIColor)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
             }
             .frame(maxWidth: .infinity)
             .frame(height: 200)
@@ -418,7 +540,7 @@ public struct CommandAndSearchPaletteView: View {
                 Image(systemName: "doc.text.magnifyingglass")
                     .font(.system(size: 20))
                     .foregroundStyle(theme.textTertiary.swiftUIColor)
-                Text("No matching files found")
+                Text(L10n.tr(lang, zh: "未找到匹配的文件", en: "No matching files found"))
                     .font(.system(size: 12.5))
                     .foregroundStyle(theme.textSecondary.swiftUIColor)
             }
@@ -491,20 +613,20 @@ public struct CommandAndSearchPaletteView: View {
                             .buttonStyle(.plain)
                             .id(idx)
                             .contextMenu {
-                                Button("Open") {
+                                Button(L10n.tr(lang, zh: "打开", en: "Open")) {
                                     activateSearchResult(result, revealInPane: false)
                                 }
-                                Button("Reveal in Active Pane (⌘↩)") {
+                                Button(L10n.tr(lang, zh: "在当前窗格中定位 (⌘↩)", en: "Reveal in Active Pane (⌘↩)")) {
                                     activateSearchResult(result, revealInPane: true)
                                 }
-                                Button("Open in Editor (⇧⌘E)") {
+                                Button(L10n.tr(lang, zh: "在编辑器中打开 (⇧⌘E)", en: "Open in Editor (⇧⌘E)")) {
                                     viewModel.dismissCommandPalette()
                                     viewModel.openInEditor(
                                         targetURL: result.item.url,
                                         line: result.matchedLineNumber
                                     )
                                 }
-                                Button("Copy POSIX Path") {
+                                Button(L10n.tr(lang, zh: "复制完整路径", en: "Copy POSIX Path")) {
                                     viewModel.copyPOSIXPaths([result.item.url])
                                 }
                             }
@@ -524,19 +646,21 @@ public struct CommandAndSearchPaletteView: View {
 
     @ViewBuilder
     private func paletteFooter(theme: ThemePalette) -> some View {
+        let lang = viewModel.language
+
         HStack(spacing: 14) {
-            Text("↑↓ Navigate")
+            Text(L10n.tr(lang, zh: "↑↓ 选择", en: "↑↓ Navigate"))
             if viewModel.commandPaletteTab == .commands {
-                Text("↩ Run")
-                Text("⇥ Switch to Search")
+                Text(L10n.tr(lang, zh: "↩ 执行", en: "↩ Run"))
+                Text(L10n.tr(lang, zh: "⇥ 切换至搜索", en: "⇥ Switch to Search"))
             } else {
-                Text("↩ Open")
-                Text("⌘↩ Reveal in Pane")
-                Text("⇧⌘E Open Line in Editor")
-                Text("⇥ Switch to Commands")
+                Text(L10n.tr(lang, zh: "↩ 打开", en: "↩ Open"))
+                Text(L10n.tr(lang, zh: "⌘↩ 在窗格定位", en: "⌘↩ Reveal in Pane"))
+                Text(L10n.tr(lang, zh: "⇧⌘E 编辑器跳转该行", en: "⇧⌘E Open Line in Editor"))
+                Text(L10n.tr(lang, zh: "⇥ 切换至命令", en: "⇥ Switch to Commands"))
             }
             Spacer()
-            Text("⎋ Close")
+            Text(L10n.tr(lang, zh: "⎋ 关闭", en: "⎋ Close"))
         }
         .font(.system(size: 11))
         .foregroundStyle(theme.textTertiary.swiftUIColor)
@@ -586,6 +710,7 @@ public struct CommandAndSearchPaletteView: View {
     }
 
     private func buildFilteredCommands(query: String) -> [CommandEntry] {
+        let lang = viewModel.language
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var all: [CommandEntry] = []
 
@@ -595,9 +720,10 @@ public struct CommandAndSearchPaletteView: View {
            FileManager.default.fileExists(atPath: resolved.path) {
             all.append(CommandEntry(
                 id: "jump:path:\(resolved.path)",
-                title: "Go to \(resolved.path)",
-                subtitle: "Direct path navigation",
-                category: "Path Jump",
+                title: L10n.tr(lang, zh: "前往 \(resolved.path)", en: "Go to \(resolved.path)"),
+                subtitle: L10n.tr(lang, zh: "直接路径跳转", en: "Direct path navigation"),
+                category: L10n.tr(lang, zh: "路径跳转", en: "Path Jump"),
+                searchTokens: resolved.path,
                 sfSymbol: "arrow.right.circle.fill",
                 shortcutLabel: "↩",
                 score: 10_000,
@@ -608,13 +734,16 @@ public struct CommandAndSearchPaletteView: View {
             ))
         }
 
-        // 2. All 48 Built-in Keyboard Shortcut Commands
+        // 2. All 48 Built-in Keyboard Shortcut Commands (Bilingual Titles & Categories)
         for spec in KeyboardShortcuts.defaults {
+            let title = spec.localizedTitle(lang)
+            let category = spec.localizedCategory(lang)
             all.append(CommandEntry(
                 id: "cmd:\(spec.action.rawValue)",
-                title: spec.title,
+                title: title,
                 subtitle: "",
-                category: spec.category,
+                category: category,
+                searchTokens: "\(title) \(category) \(spec.title) \(spec.category)",
                 sfSymbol: symbolForAction(spec.action),
                 shortcutLabel: spec.primary.displayLabel,
                 score: 100,
@@ -625,12 +754,36 @@ public struct CommandAndSearchPaletteView: View {
             ))
         }
 
-        // 3. Extra Workspace / Sync / Settings / Rollback Commands
+        // 3. Extra Workspace / Language / Sync / Settings / Clean Commands
+        all.append(CommandEntry(
+            id: "extra:toggle-language",
+            title: lang.isChinese
+                ? "切换界面语言为英文 (Switch to English)"
+                : "Switch UI Language to 简体中文",
+            subtitle: L10n.tr(lang, zh: "无需重启，全界面即时切换中英文", en: "Instant zero-restart bilingual UI switch"),
+            category: L10n.tr(lang, zh: "系统", en: "System"),
+            searchTokens: "language 语言 中文 english 简体 切换",
+            sfSymbol: "globe",
+            shortcutLabel: nil,
+            score: 96,
+            perform: { [viewModel] in
+                viewModel.dismissCommandPalette()
+                viewModel.toggleLanguage()
+            }
+        ))
+
         all.append(CommandEntry(
             id: "extra:sync-browsing",
-            title: viewModel.syncBrowsingEnabled ? "Disable Dual-Pane Sync Browsing" : "Enable Dual-Pane Sync Browsing",
-            subtitle: "Mirror relative subfolder navigation across open panes",
-            category: "Workspace",
+            title: viewModel.syncBrowsingEnabled
+                ? L10n.tr(lang, zh: "关闭双栏/多窗格同步浏览", en: "Disable Dual-Pane Sync Browsing")
+                : L10n.tr(lang, zh: "开启双栏/多窗格同步浏览", en: "Enable Dual-Pane Sync Browsing"),
+            subtitle: L10n.tr(
+                lang,
+                zh: "在多个窗格间同步进入同名相对子文件夹",
+                en: "Mirror relative subfolder navigation across open panes"
+            ),
+            category: L10n.tr(lang, zh: "工作区", en: "Workspace"),
+            searchTokens: "sync browsing 同步浏览 双栏 workspace",
             sfSymbol: "link",
             shortcutLabel: nil,
             score: 95,
@@ -639,11 +792,13 @@ public struct CommandAndSearchPaletteView: View {
                 viewModel.syncBrowsingEnabled.toggle()
             }
         ))
+
         all.append(CommandEntry(
             id: "extra:save-workspace",
-            title: "Save Current Workspace Preset…",
-            subtitle: "Save layout and open tabs",
-            category: "Workspace",
+            title: L10n.tr(lang, zh: "保存当前工作区预设…", en: "Save Current Workspace Preset…"),
+            subtitle: L10n.tr(lang, zh: "保存当前分栏布局与所有标签页", en: "Save layout and open tabs"),
+            category: L10n.tr(lang, zh: "工作区", en: "Workspace"),
+            searchTokens: "save workspace 保存工作区 布局",
             sfSymbol: "square.and.arrow.down",
             shortcutLabel: nil,
             score: 92,
@@ -652,11 +807,21 @@ public struct CommandAndSearchPaletteView: View {
                 viewModel.isSaveWorkspacePresented = true
             }
         ))
+
         all.append(CommandEntry(
             id: "extra:settings",
-            title: "Settings & macOS Finder Replacement Control Center…",
-            subtitle: "Theme, density, default Terminal/Editor, NSFileViewer & rollback",
-            category: "System",
+            title: L10n.tr(
+                lang,
+                zh: "设置、排除扫描目录与 macOS 访达替换控制中心…",
+                en: "Settings, Excluded Directories & Finder Replacement Control Center…"
+            ),
+            subtitle: L10n.tr(
+                lang,
+                zh: "语言、主题密度、排除目录、默认终端/编辑器与一键恢复原生访达",
+                en: "Language, theme, excluded dirs, default Terminal/Editor, NSFileViewer & rollback"
+            ),
+            category: L10n.tr(lang, zh: "系统", en: "System"),
+            searchTokens: "settings preferences 设置 偏好 排除目录 excluded node_modules finder 访达",
             sfSymbol: "gearshape",
             shortcutLabel: "⌘,",
             score: 94,
@@ -666,11 +831,37 @@ public struct CommandAndSearchPaletteView: View {
                 viewModel.isSettingsPresented = true
             }
         ))
+
+        all.append(CommandEntry(
+            id: "extra:excluded-dirs",
+            title: L10n.tr(
+                lang,
+                zh: "管理排除扫描目录 (node_modules, .cache 等)…",
+                en: "Manage Excluded Scan Directories (node_modules, .cache…)…"
+            ),
+            subtitle: L10n.tr(
+                lang,
+                zh: "当前已配置 \(viewModel.settings.excludedDirectoryNames.count) 项排除目录",
+                en: "\(viewModel.settings.excludedDirectoryNames.count) excluded directories configured"
+            ),
+            category: L10n.tr(lang, zh: "设置", en: "Settings"),
+            searchTokens: "exclude excluded directories 排除 扫描 目录 node_modules .cache",
+            sfSymbol: "folder.badge.minus",
+            shortcutLabel: nil,
+            score: 93,
+            perform: { [viewModel] in
+                viewModel.dismissCommandPalette()
+                viewModel.selectedSettingsSection = .excludedDirectories
+                viewModel.isSettingsPresented = true
+            }
+        ))
+
         all.append(CommandEntry(
             id: "extra:strip-dsstore",
-            title: "Clean .DS_Store Files in Current Folder",
+            title: L10n.tr(lang, zh: "清理当前目录下的 .DS_Store 文件", en: "Clean .DS_Store Files in Current Folder"),
             subtitle: viewModel.currentDirectoryURL.path,
-            category: "Tools",
+            category: L10n.tr(lang, zh: "工具", en: "Tools"),
+            searchTokens: "clean strip ds_store 清理",
             sfSymbol: "sparkles",
             shortcutLabel: nil,
             score: 88,
@@ -682,11 +873,13 @@ public struct CommandAndSearchPaletteView: View {
 
         // 4. Saved Workspaces
         for ws in viewModel.savedWorkspaces {
+            let title = L10n.tr(lang, zh: "加载工作区：\(ws.name)", en: "Load Workspace: \(ws.name)")
             all.append(CommandEntry(
                 id: "ws:\(ws.id.uuidString)",
-                title: "Load Workspace: \(ws.name)",
-                subtitle: ws.layout.displayName,
-                category: "Saved Workspace",
+                title: title,
+                subtitle: ws.layout.localizedName(lang),
+                category: L10n.tr(lang, zh: "已保存工作区", en: "Saved Workspace"),
+                searchTokens: "\(title) \(ws.name) workspace",
                 sfSymbol: ws.layout.sfSymbol,
                 shortcutLabel: nil,
                 score: 90,
@@ -700,11 +893,14 @@ public struct CommandAndSearchPaletteView: View {
         // 5. Favorites & Volumes
         for fav in (SidebarItem.defaultFavorites() + viewModel.customFavorites) {
             guard let url = fav.url else { continue }
+            let favName = fav.localizedTitle(lang)
+            let title = L10n.tr(lang, zh: "前往收藏：\(favName)", en: "Open Favorite: \(favName)")
             all.append(CommandEntry(
                 id: "fav:\(fav.id)",
-                title: "Open Favorite: \(fav.title)",
+                title: title,
                 subtitle: abbreviateHome(url.path),
-                category: "Favorites",
+                category: SidebarSection.favorites.localizedTitle(lang),
+                searchTokens: "\(title) \(fav.title) \(url.path)",
                 sfSymbol: fav.sfSymbol,
                 shortcutLabel: nil,
                 score: 85,
@@ -716,11 +912,17 @@ public struct CommandAndSearchPaletteView: View {
         }
 
         for vol in viewModel.volumes {
+            let title = L10n.tr(lang, zh: "打开磁盘：\(vol.name)", en: "Open Volume: \(vol.name)")
             all.append(CommandEntry(
                 id: "vol:\(vol.mountPoint.path)",
-                title: "Open Volume: \(vol.name)",
-                subtitle: "\(ByteSizeFormatter.format(vol.availableCapacityBytes)) free",
-                category: "Volumes",
+                title: title,
+                subtitle: L10n.tr(
+                    lang,
+                    zh: "\(ByteSizeFormatter.format(vol.availableCapacityBytes)) 可用",
+                    en: "\(ByteSizeFormatter.format(vol.availableCapacityBytes)) free"
+                ),
+                category: SidebarSection.volumes.localizedTitle(lang),
+                searchTokens: "\(title) \(vol.name) volume",
                 sfSymbol: vol.isInternal ? "internaldrive" : "externaldrive",
                 shortcutLabel: nil,
                 score: 80,
@@ -735,11 +937,17 @@ public struct CommandAndSearchPaletteView: View {
         for app in viewModel.detectedApps {
             switch app.category {
             case .terminal:
+                let title = L10n.tr(
+                    lang,
+                    zh: "在 \(app.name) 中打开当前目录",
+                    en: "Open Current Folder in \(app.name)"
+                )
                 all.append(CommandEntry(
                     id: "term:\(app.id)",
-                    title: "Open Current Folder in \(app.name)",
+                    title: title,
                     subtitle: viewModel.currentDirectoryURL.path,
-                    category: "Terminal",
+                    category: L10n.tr(lang, zh: "终端", en: "Terminal"),
+                    searchTokens: "\(title) \(app.name) terminal 终端",
                     sfSymbol: "apple.terminal",
                     shortcutLabel: nil,
                     score: 86,
@@ -749,11 +957,13 @@ public struct CommandAndSearchPaletteView: View {
                     }
                 ))
             case .editor, .ide:
+                let title = L10n.tr(lang, zh: "在 \(app.name) 中打开", en: "Open in \(app.name)")
                 all.append(CommandEntry(
                     id: "edit:\(app.id)",
-                    title: "Open in \(app.name)",
+                    title: title,
                     subtitle: (viewModel.selectedItemsInActivePane.first?.url ?? viewModel.currentDirectoryURL).lastPathComponent,
-                    category: "Editor",
+                    category: L10n.tr(lang, zh: "编辑器", en: "Editor"),
+                    searchTokens: "\(title) \(app.name) editor ide 编辑器",
                     sfSymbol: "curlybraces",
                     shortcutLabel: nil,
                     score: 86,
@@ -772,12 +982,76 @@ public struct CommandAndSearchPaletteView: View {
         }
 
         let qLower = trimmed.lowercased()
-        return all
+
+        // 7. Smart Current-Folder Items Match (up to 12 items: directories & prefix matches first, e.g. `subhub` at #1!)
+        let includeHiddenItems = viewModel.settings.showHiddenFiles || trimmed.hasPrefix(".")
+        let matchingFolderItems = viewModel.currentPaneState.rawItems
+            .filter { item in
+                if item.isHidden && !includeHiddenItems {
+                    return false
+                }
+                return item.name.localizedCaseInsensitiveContains(trimmed)
+            }
+            .sorted { a, b in
+                let aLower = a.name.lowercased()
+                let bLower = b.name.lowercased()
+                let aExact = aLower == qLower
+                let bExact = bLower == qLower
+                if aExact != bExact { return aExact }
+
+                let aPrefix = aLower.hasPrefix(qLower)
+                let bPrefix = bLower.hasPrefix(qLower)
+                if aPrefix != bPrefix { return aPrefix }
+
+                let aDir = a.isDirectory && !a.isPackage
+                let bDir = b.isDirectory && !b.isPackage
+                if aDir != bDir { return aDir }
+
+                return NaturalStringComparator.compare(a.name, b.name) == .orderedAscending
+            }
+            .prefix(12)
+
+        var currentFolderEntries: [CommandEntry] = []
+        for (idx, item) in matchingFolderItems.enumerated() {
+            let itemLower = item.name.lowercased()
+            let isDir = item.isDirectory && !item.isPackage
+            let baseItemScore: Int
+            if itemLower == qLower {
+                baseItemScore = isDir ? 9_600 : 9_500
+            } else if itemLower.hasPrefix(qLower) {
+                baseItemScore = isDir ? 9_300 : 9_200
+            } else {
+                baseItemScore = isDir ? 8_900 : 8_800
+            }
+            let itemURL = item.url
+            currentFolderEntries.append(CommandEntry(
+                id: "cwd-item:\(itemURL.path)",
+                title: item.name,
+                subtitle: isDir
+                    ? L10n.tr(lang, zh: "进入当前目录子文件夹 • \(abbreviateHome(itemURL.path))", en: "Enter folder in current directory • \(abbreviateHome(itemURL.path))")
+                    : L10n.tr(lang, zh: "\(item.localizedKindDescription(lang)) • \(ByteSizeFormatter.format(item.size))", en: "\(item.localizedKindDescription(lang)) • \(ByteSizeFormatter.format(item.size))"),
+                category: L10n.tr(lang, zh: "当前目录", en: "Current Folder"),
+                searchTokens: item.name,
+                sfSymbol: isDir ? "folder.fill" : "doc.text",
+                shortcutLabel: "↩",
+                score: baseItemScore - idx,
+                perform: { [viewModel] in
+                    viewModel.dismissCommandPalette()
+                    if isDir {
+                        viewModel.navigate(to: itemURL)
+                    } else {
+                        viewModel.openItems([itemURL])
+                    }
+                }
+            ))
+        }
+
+        var matchedCommands = all
             .compactMap { entry -> CommandEntry? in
                 if entry.id.hasPrefix("jump:path:") { return entry }
                 guard let matchScore = Self.fuzzyScore(
                     queryLower: qLower,
-                    candidate: "\(entry.title) \(entry.category) \(entry.subtitle)"
+                    candidate: entry.searchTokens
                 ) else {
                     return nil
                 }
@@ -786,13 +1060,42 @@ public struct CommandAndSearchPaletteView: View {
                     title: entry.title,
                     subtitle: entry.subtitle,
                     category: entry.category,
+                    searchTokens: entry.searchTokens,
                     sfSymbol: entry.sfSymbol,
                     shortcutLabel: entry.shortcutLabel,
                     score: entry.score + matchScore,
                     perform: entry.perform
                 )
             }
-            .sorted { $0.score > $1.score }
+
+        matchedCommands.append(contentsOf: currentFolderEntries)
+        matchedCommands.sort { $0.score > $1.score }
+
+        // 8. Always append 1-keystroke deep search pivot entry (`0ms` switch to `.search`)
+        matchedCommands.append(CommandEntry(
+            id: "action:deep-search:\(trimmed)",
+            title: L10n.tr(
+                lang,
+                zh: "🔍 在当前目录深度搜索 '\(trimmed)'… (⌘F)",
+                en: "🔍 Deep search files for '\(trimmed)'… (⌘F)"
+            ),
+            subtitle: abbreviateHome(viewModel.currentDirectoryURL.path),
+            category: L10n.tr(lang, zh: "全局搜索", en: "Everything Search"),
+            searchTokens: trimmed,
+            sfSymbol: "magnifyingglass.circle.fill",
+            shortcutLabel: "⌘F",
+            score: 10,
+            perform: { [viewModel] in
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    viewModel.commandPaletteTab = .search
+                }
+                viewModel.triggerLiveSearch()
+            }
+        ))
+
+        return matchedCommands
     }
 
     private static func fuzzyScore(queryLower: String, candidate: String) -> Int? {

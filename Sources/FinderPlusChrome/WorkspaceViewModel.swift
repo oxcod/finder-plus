@@ -26,8 +26,14 @@ public enum ProcessMemorySampler {
     }
 
     public static func formattedFootprintBadge(bytes: UInt64) -> String {
+        formattedFootprintBadge(bytes: bytes, language: .english)
+    }
+
+    public static func formattedFootprintBadge(bytes: UInt64, language: AppLanguage) -> String {
         let megabytes = Double(bytes) / 1_048_576.0
-        return String(format: "RAM: %.1f MB", megabytes)
+        return language.isChinese
+            ? String(format: "内存: %.1f MB", megabytes)
+            : String(format: "RAM: %.1f MB", megabytes)
     }
 }
 
@@ -43,6 +49,42 @@ public enum CommandPaletteTab: String, Sendable, CaseIterable, Identifiable {
         switch self {
         case .commands: "Commands & Jump"
         case .search: "Everything Search"
+        }
+    }
+
+    public func localizedTitle(_ lang: AppLanguage) -> String {
+        switch self {
+        case .commands: L10n.tr(lang, zh: "命令与跳转", en: "Commands & Jump")
+        case .search: L10n.tr(lang, zh: "全局搜索", en: "Everything Search")
+        }
+    }
+
+    public func localizedShortPillTitle(_ lang: AppLanguage) -> String {
+        switch self {
+        case .commands: L10n.tr(lang, zh: "命令 ⌘K", en: "Commands ⌘K")
+        case .search: L10n.tr(lang, zh: "搜索 ⌘F", en: "Search ⌘F")
+        }
+    }
+}
+
+public enum SettingsSectionTab: String, Sendable, CaseIterable, Identifiable {
+    case appearance
+    case excludedDirectories
+    case behavior
+    case finderReplacement
+
+    public var id: String { rawValue }
+
+    public func localizedTitle(_ lang: AppLanguage) -> String {
+        switch self {
+        case .appearance:
+            L10n.tr(lang, zh: "常规与外观", en: "General & UI")
+        case .excludedDirectories:
+            L10n.tr(lang, zh: "排除扫描目录", en: "Excluded Dirs")
+        case .behavior:
+            L10n.tr(lang, zh: "排序与工具", en: "Sort & Tools")
+        case .finderReplacement:
+            L10n.tr(lang, zh: "系统访达替换", en: "Finder Replace")
         }
     }
 }
@@ -124,6 +166,12 @@ public final class WorkspaceViewModel {
             guard settings != oldValue else { return }
             persistSettings()
             applyAppearanceToApplication()
+            BrowserUILanguageStore.shared.sync(settings.language)
+            if settings.language != oldValue.language {
+                UserDefaults.standard.set(settings.language.rawValue, forKey: "FinderPlusActiveLanguage")
+                recomputeAllVisiblePanes()
+            }
+
             if settings.showHiddenFiles != oldValue.showHiddenFiles
                 || settings.foldersAlwaysOnTop != oldValue.foldersAlwaysOnTop
                 || settings.naturalNumericSorting != oldValue.naturalNumericSorting
@@ -136,16 +184,37 @@ public final class WorkspaceViewModel {
                 }
                 recomputeAllVisiblePanes()
             }
-            if settings.calculateFolderSizesAutomatically && !oldValue.calculateFolderSizesAutomatically {
+
+            let folderSizeExclusionsChanged = settings.excludedDirectoryNames != oldValue.excludedDirectoryNames
+                || settings.excludeDirectoriesInFolderSizes != oldValue.excludeDirectoriesInFolderSizes
+            if folderSizeExclusionsChanged {
+                syncExcludedDirectoriesToEngine(recalculateVisiblePanes: true)
+            } else if settings.calculateFolderSizesAutomatically && !oldValue.calculateFolderSizesAutomatically {
                 for slot in layout.visibleSlots {
                     startFolderSizeStream(for: slot, forceRefresh: false)
                 }
             }
+
+            if settings.excludeDirectoriesInSearch != oldValue.excludeDirectoriesInSearch {
+                includeExcludedDirectoriesInCurrentSearch = false
+            }
+            if (settings.excludedDirectoryNames != oldValue.excludedDirectoryNames
+                || settings.excludeDirectoriesInSearch != oldValue.excludeDirectoriesInSearch),
+               isCommandPalettePresented,
+               commandPaletteTab == .search,
+               !commandPaletteQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                triggerLiveSearch()
+            }
+
             onSettingsChanged?(settings)
         }
     }
 
     public var systemIsDark: Bool = true
+
+    public var language: AppLanguage {
+        settings.language.resolved
+    }
 
     public var theme: ThemePalette {
         ThemeTokens.palette(for: settings.appearanceMode, systemIsDark: systemIsDark)
@@ -196,6 +265,11 @@ public final class WorkspaceViewModel {
     public var commandPaletteQuery: String = ""
     public var searchMode: SearchMode = .filename
     public var searchScopeSelection: SearchScopeChoice = .currentFolder
+    public var includeExcludedDirectoriesInCurrentSearch: Bool = false
+    public var skipExcludedInCurrentSearch: Bool {
+        get { settings.excludeDirectoriesInSearch && !includeExcludedDirectoriesInCurrentSearch }
+        set { includeExcludedDirectoriesInCurrentSearch = !newValue }
+    }
     public var searchResults: [SearchResult] = []
     public var isSearching: Bool = false
 
@@ -206,6 +280,7 @@ public final class WorkspaceViewModel {
     public var fileInfoRequest: FileInfoRequest?
     public var permanentDeleteRequest: PermanentDeleteRequest?
     public var isSettingsPresented: Bool = false
+    public var selectedSettingsSection: SettingsSectionTab = .appearance
     public var isFootprintsPopoverPresented: Bool = false
     public var isSaveWorkspacePresented: Bool = false
 
@@ -242,6 +317,7 @@ public final class WorkspaceViewModel {
     @ObservationIgnored private var folderSizeTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var pendingFolderSizesBySlot: [PaneSlot: [URL: FolderSizeState]] = [:]
     @ObservationIgnored private var folderSizeFlushTasks: [PaneSlot: Task<Void, Never>] = [:]
+    @ObservationIgnored private var excludedDirectoriesSyncTask: Task<Void, Never>?
     @ObservationIgnored private var gitTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var watchTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var watchedDirectoryBySlot: [PaneSlot: URL] = [:]
@@ -270,6 +346,17 @@ public final class WorkspaceViewModel {
         case allVolumes = "All Volumes"
 
         public var id: String { rawValue }
+
+        public func localizedTitle(_ lang: AppLanguage) -> String {
+            switch self {
+            case .currentFolder:
+                L10n.tr(lang, zh: "当前目录", en: "Current Folder")
+            case .home:
+                L10n.tr(lang, zh: "主目录", en: "Home")
+            case .allVolumes:
+                L10n.tr(lang, zh: "全部磁盘", en: "All Volumes")
+            }
+        }
     }
 
     // MARK: - Initialization
@@ -282,6 +369,8 @@ public final class WorkspaceViewModel {
         self.services = services
         let loadedSettings = Self.loadJSON(from: FinderPlusPaths.settingsFileURL) ?? AppSettings.default
         self.settings = loadedSettings
+        self.includeExcludedDirectoriesInCurrentSearch = false
+        UserDefaults.standard.set(loadedSettings.language.rawValue, forKey: "FinderPlusActiveLanguage")
         self.directoryViewStore = Self.loadJSON(from: FinderPlusPaths.directoryViewsFileURL) ?? [:]
         self.savedWorkspaces = Self.loadJSON(from: FinderPlusPaths.workspacesFileURL) ?? []
         self.customFavorites = Self.loadJSON(from: Self.customFavoritesFileURL) ?? []
@@ -360,12 +449,14 @@ public final class WorkspaceViewModel {
 
         refreshSystemAppearanceFlag()
         applyAppearanceToApplication()
+        BrowserUILanguageStore.shared.sync(settings.language)
 
         if !FileManager.default.fileExists(atPath: FinderPlusPaths.settingsFileURL.path) {
             persistSettings()
         }
 
         let servicesRef = services
+        syncExcludedDirectoriesToEngine(recalculateVisiblePanes: false)
 
         // Start live streams & initial data hydration
         Task { [weak self] in
@@ -417,6 +508,7 @@ public final class WorkspaceViewModel {
         for task in scanTasks.values { task.cancel() }
         for task in folderSizeTasks.values { task.cancel() }
         for task in folderSizeFlushTasks.values { task.cancel() }
+        excludedDirectoriesSyncTask?.cancel()
         for task in gitTasks.values { task.cancel() }
         for task in watchTasks.values { task.cancel() }
         for task in watchDebounceTasks.values { task.cancel() }
@@ -666,7 +758,13 @@ public final class WorkspaceViewModel {
             removeIdx = activeTabIndex(for: targetSlot)
         }
         if list[removeIdx].isPinned && id == nil {
-            showTransientStatus("Tab is pinned — unpin before closing with ⌘W")
+            showTransientStatus(
+                L10n.tr(
+                    settings.language,
+                    zh: "标签页已固定 — 请先取消固定后再使用 ⌘W 关闭",
+                    en: "Tab is pinned — unpin before closing with ⌘W"
+                )
+            )
             return
         }
         let removedTabID = list[removeIdx].id
@@ -1014,7 +1112,10 @@ public final class WorkspaceViewModel {
         ensureDirectoryWatcher(for: directoryURL, in: targetSlot)
 
         let scannerRef = services.scanner
+        let exclusionsSync = excludedDirectoriesSyncTask
         scanTasks[targetSlot] = Task { [weak self] in
+            _ = await exclusionsSync?.value
+            guard !Task.isCancelled else { return }
             do {
                 let snapshot = try await scannerRef.scanDirectory(
                     at: directoryURL,
@@ -1295,9 +1396,12 @@ public final class WorkspaceViewModel {
         guard !folderURLs.isEmpty else { return }
 
         let maxHint = state.maxSiblingLogicalBytes
+        let excludedDirs = settings.effectiveFolderSizeExcludedDirectories
         let folderSizesRef = services.folderSizes
 
         folderSizeTasks[targetSlot] = Task { [weak self] in
+            await folderSizesRef.setExcludedDirectories(excludedDirs)
+            guard !Task.isCancelled else { return }
             if forceRefresh {
                 for url in folderURLs {
                     guard !Task.isCancelled else { return }
@@ -1407,7 +1511,151 @@ public final class WorkspaceViewModel {
 
     public func calculateAllFolderSizesNow() {
         startFolderSizeStream(for: activeSlot, forceRefresh: true)
-        showTransientStatus("Calculating folder sizes…")
+        showTransientStatus(
+            L10n.tr(settings.language, zh: "正在计算当前所有文件夹大小…", en: "Calculating folder sizes…")
+        )
+    }
+
+    // MARK: - Language Switching & Excluded Scan Directories Helpers
+
+    private func syncExcludedDirectoriesToEngine(recalculateVisiblePanes: Bool) {
+        excludedDirectoriesSyncTask?.cancel()
+        let effectiveExcluded = settings.effectiveFolderSizeExcludedDirectories
+        let folderSizesRef = services.folderSizes
+
+        if recalculateVisiblePanes {
+            for slot in PaneSlot.allCases {
+                folderSizeTasks[slot]?.cancel()
+                folderSizeFlushTasks[slot]?.cancel()
+                pendingFolderSizesBySlot.removeValue(forKey: slot)
+                if var state = paneStates[slot] {
+                    state.folderSizes = [:]
+                    state.maxSiblingLogicalBytes = 0
+                    for idx in state.rawItems.indices where state.rawItems[idx].isDirectory && !state.rawItems[idx].isSymlink {
+                        state.rawItems[idx].size = 0
+                    }
+                    paneStates[slot] = state
+                }
+            }
+            recomputeAllVisiblePanes()
+        }
+
+        excludedDirectoriesSyncTask = Task { [weak self] in
+            await folderSizesRef.setExcludedDirectories(effectiveExcluded)
+            guard let self, !Task.isCancelled else { return }
+            if recalculateVisiblePanes && self.settings.calculateFolderSizesAutomatically {
+                for slot in self.layout.visibleSlots {
+                    self.startFolderSizeStream(for: slot, forceRefresh: false)
+                }
+            }
+        }
+    }
+
+    public func toggleLanguage() {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            settings.language = settings.language.toggled
+        }
+        showTransientStatus(
+            L10n.tr(settings.language, zh: "已切换为简体中文", en: "Switched to English")
+        )
+    }
+
+    public func setLanguage(_ language: AppLanguage) {
+        guard settings.language != language else { return }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            settings.language = language
+        }
+        showTransientStatus(
+            L10n.tr(settings.language, zh: "已切换为简体中文", en: "Switched to English")
+        )
+    }
+
+    public func addExcludedDirectoryNames(_ rawInput: String) {
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;、"))
+        let candidates = rawInput.components(separatedBy: separators)
+        var seen = Set<String>()
+        var updated: [String] = []
+        var added: [String] = []
+
+        for existing in settings.excludedDirectoryNames {
+            let cleaned = existing
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !cleaned.isEmpty, cleaned != ".", cleaned != "..", seen.insert(cleaned).inserted {
+                updated.append(cleaned)
+            }
+        }
+
+        for part in candidates {
+            let cleaned = part
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !cleaned.isEmpty,
+                  cleaned != ".",
+                  cleaned != "..",
+                  seen.insert(cleaned).inserted else {
+                continue
+            }
+            updated.append(cleaned)
+            added.append(cleaned)
+        }
+
+        guard updated != settings.excludedDirectoryNames else { return }
+        settings.excludedDirectoryNames = updated
+        if !added.isEmpty {
+            let joined = added.joined(separator: ", ")
+            showTransientStatus(
+                L10n.tr(language, zh: "已添加排除扫描目录: \(joined)", en: "Added excluded directory: \(joined)")
+            )
+        }
+    }
+
+    public func addExcludedDirectory(_ rawName: String) {
+        addExcludedDirectoryNames(rawName)
+    }
+
+    public func removeExcludedDirectoryName(_ name: String) {
+        let normalizedTarget = name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let beforeCount = settings.excludedDirectoryNames.count
+        settings.excludedDirectoryNames.removeAll { entry in
+            if entry == name { return true }
+            let trimmed = entry
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return !normalizedTarget.isEmpty && trimmed == normalizedTarget
+        }
+        if settings.excludedDirectoryNames.count < beforeCount {
+            let label = normalizedTarget.isEmpty ? name : normalizedTarget
+            showTransientStatus(
+                L10n.tr(language, zh: "已移除排除目录: \(label)", en: "Removed excluded directory: \(label)")
+            )
+        }
+    }
+
+    public func removeExcludedDirectory(_ name: String) {
+        removeExcludedDirectoryName(name)
+    }
+
+    public func resetExcludedDirectoriesToDefaults() {
+        settings.excludedDirectoryNames = AppSettings.defaultExcludedDirectoryNames
+        showTransientStatus(
+            L10n.tr(
+                settings.language,
+                zh: "已恢复默认排除目录列表（\(AppSettings.defaultExcludedDirectoryNames.count) 项）",
+                en: "Reset excluded directories to defaults (\(AppSettings.defaultExcludedDirectoryNames.count))"
+            )
+        )
+    }
+
+    public func toggleSkipExcludedInCurrentSearch() {
+        includeExcludedDirectoriesInCurrentSearch.toggle()
+        triggerLiveSearch()
     }
 
     // MARK: - FSEvents Live Watcher with Unioned 90ms Debounce Window
@@ -1598,7 +1846,9 @@ public final class WorkspaceViewModel {
         savedWorkspaces.removeAll { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }
         savedWorkspaces.append(workspace)
         Self.saveJSON(savedWorkspaces, to: FinderPlusPaths.workspacesFileURL)
-        showTransientStatus("Saved workspace “\(trimmed)”")
+        showTransientStatus(
+            L10n.tr(settings.language, zh: "已保存工作区「\(trimmed)」", en: "Saved workspace “\(trimmed)”")
+        )
     }
 
     public func activateSavedWorkspace(_ workspace: SavedWorkspace) {
@@ -1620,7 +1870,9 @@ public final class WorkspaceViewModel {
             applyStoredColumns(for: activeTab(for: slot).directoryURL, in: slot)
             reloadDirectory(in: slot, preserveSelection: true)
         }
-        showTransientStatus("Loaded workspace “\(workspace.name)”")
+        showTransientStatus(
+            L10n.tr(settings.language, zh: "已加载工作区「\(workspace.name)」", en: "Loaded workspace “\(workspace.name)”")
+        )
     }
 
     public func deleteSavedWorkspace(_ workspace: SavedWorkspace) {
@@ -1638,7 +1890,13 @@ public final class WorkspaceViewModel {
         let existingCustomPaths = Set(customFavorites.compactMap { $0.url?.standardizedFileURL.path })
         guard !allDefaultPaths.contains(standardized.path),
               !existingCustomPaths.contains(standardized.path) else {
-            showTransientStatus("“\(standardized.lastPathComponent)” is already in Favorites")
+            showTransientStatus(
+                L10n.tr(
+                    settings.language,
+                    zh: "「\(standardized.lastPathComponent)」已在个人收藏中",
+                    en: "“\(standardized.lastPathComponent)” is already in Favorites"
+                )
+            )
             return
         }
 
@@ -1652,7 +1910,13 @@ public final class WorkspaceViewModel {
         )
         customFavorites.append(item)
         Self.saveJSON(customFavorites, to: Self.customFavoritesFileURL)
-        showTransientStatus("Pinned “\(item.title)” to Favorites")
+        showTransientStatus(
+            L10n.tr(
+                settings.language,
+                zh: "已将「\(item.title)」固定到个人收藏",
+                en: "Pinned “\(item.title)” to Favorites"
+            )
+        )
     }
 
     public func unpinFavoriteFolder(id: String) {
@@ -1705,7 +1969,13 @@ public final class WorkspaceViewModel {
                 )
             }
         } else {
-            showTransientStatus("Path does not exist: \(resolved.path)")
+            showTransientStatus(
+                L10n.tr(
+                    settings.language,
+                    zh: "路径不存在: \(resolved.path)",
+                    en: "Path does not exist: \(resolved.path)"
+                )
+            )
         }
     }
 
@@ -1739,7 +2009,13 @@ public final class WorkspaceViewModel {
 
         recomputeAllVisiblePanes()
         let verb = mode == .cut ? "Cut" : "Copied"
-        showTransientStatus("\(verb) \(cleaned.count) item\(cleaned.count == 1 ? "" : "s")")
+        showTransientStatus(
+            L10n.tr(
+                settings.language,
+                zh: mode == .cut ? "已剪切 \(cleaned.count) 项" : "已复制 \(cleaned.count) 项",
+                en: "\(verb) \(cleaned.count) item\(cleaned.count == 1 ? "" : "s")"
+            )
+        )
     }
 
     public func copySelectedItems() {
@@ -1771,7 +2047,7 @@ public final class WorkspaceViewModel {
         }
 
         recomputeAllVisiblePanes()
-        showTransientStatus("Cancelled cut")
+        showTransientStatus(L10n.tr(settings.language, zh: "已取消剪切", en: "Cancelled cut"))
     }
 
     public var hasActiveAuthorizedCut: Bool {
@@ -1821,7 +2097,9 @@ public final class WorkspaceViewModel {
     public func pasteIntoDirectory(_ destinationDirectory: URL? = nil, forceMove: Bool = false) {
         let targetDir = (destinationDirectory ?? currentDirectoryURL).standardizedFileURL
         guard let resolved = resolvePasteboardClipboardOperation(forceMove: forceMove) else {
-            showTransientStatus("Clipboard has no files to paste")
+            showTransientStatus(
+                L10n.tr(settings.language, zh: "剪贴板中没有可粘贴的文件", en: "Clipboard has no files to paste")
+            )
             return
         }
         let op = resolved.operation
@@ -1855,7 +2133,13 @@ public final class WorkspaceViewModel {
                 self.finishOperationProgress()
                 await self.refreshHistoryAndVisiblePanes(selecting: Set(results), inDirectory: targetDir)
                 let verb = op.isCut ? "Moved" : "Pasted"
-                self.showTransientStatus("\(verb) \(results.count) item\(results.count == 1 ? "" : "s")")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: op.isCut ? "已移动 \(results.count) 项" : "已粘贴 \(results.count) 项",
+                        en: "\(verb) \(results.count) item\(results.count == 1 ? "" : "s")"
+                    )
+                )
             } catch {
                 self.finishOperationProgress()
                 self.showTransientStatus(error.localizedDescription)
@@ -1917,7 +2201,7 @@ public final class WorkspaceViewModel {
               !sanitized.contains("/"),
               !sanitized.contains("\0") else {
             if !sanitized.isEmpty {
-                showTransientStatus("Invalid filename")
+                showTransientStatus(L10n.tr(settings.language, zh: "文件名无效", en: "Invalid filename"))
             }
             return
         }
@@ -1931,7 +2215,9 @@ public final class WorkspaceViewModel {
                     selecting: [renamedURL],
                     inDirectory: renamedURL.deletingLastPathComponent()
                 )
-                self.showTransientStatus("Renamed to “\(sanitized)”")
+                self.showTransientStatus(
+                    L10n.tr(self.settings.language, zh: "已重命名为「\(sanitized)」", en: "Renamed to “\(sanitized)”")
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -1998,14 +2284,19 @@ public final class WorkspaceViewModel {
                     results = try await self.services.fileOperations.moveItems(
                         from: cleaned,
                         to: targetStandardized,
-                        conflictHandler: conflictHandler,
-                        progressHandler: progressHandler
-                    )
+                        conflictHandler: conflictHandler
+                    ) { progress in
+                        progressHandler(progress)
+                    }
                 }
                 self.finishOperationProgress()
                 await self.refreshHistoryAndVisiblePanes(selecting: Set(results), inDirectory: targetStandardized)
                 self.showTransientStatus(
-                    "\(copyInsteadOfMove ? "Copied" : "Moved") \(results.count) item\(results.count == 1 ? "" : "s")"
+                    L10n.tr(
+                        self.settings.language,
+                        zh: copyInsteadOfMove ? "已复制 \(results.count) 项" : "已移动 \(results.count) 项",
+                        en: "\(copyInsteadOfMove ? "Copied" : "Moved") \(results.count) item\(results.count == 1 ? "" : "s")"
+                    )
                 )
             } catch {
                 self.finishOperationProgress()
@@ -2074,7 +2365,13 @@ public final class WorkspaceViewModel {
                     try? await Task.sleep(for: .milliseconds(30))
                     self.startInlineRename(for: createdURL, in: self.activeSlot)
                 }
-                self.showTransientStatus("Created “\(createdURL.lastPathComponent)”")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已创建「\(createdURL.lastPathComponent)」",
+                        en: "Created “\(createdURL.lastPathComponent)”"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2112,7 +2409,13 @@ public final class WorkspaceViewModel {
                     selecting: Set(created),
                     inDirectory: created.first?.deletingLastPathComponent()
                 )
-                self.showTransientStatus("Duplicated \(created.count) item\(created.count == 1 ? "" : "s")")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已创建 \(created.count) 项副本",
+                        en: "Duplicated \(created.count) item\(created.count == 1 ? "" : "s")"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2122,7 +2425,9 @@ public final class WorkspaceViewModel {
     public func requestBatchRename(_ items: [FileItem]? = nil) {
         let targets = items ?? selectedItemsInActivePane
         guard !targets.isEmpty else {
-            showTransientStatus("Select items to batch rename")
+            showTransientStatus(
+                L10n.tr(settings.language, zh: "请先选择要批量重命名的项目", en: "Select items to batch rename")
+            )
             return
         }
         batchRenameRequest = BatchRenameRequest(items: targets)
@@ -2136,7 +2441,13 @@ public final class WorkspaceViewModel {
             do {
                 let trashed = try await self.services.fileOperations.trashItems(at: targets)
                 await self.refreshHistoryAndVisiblePanes(selecting: [], inDirectory: nil, showUndoToast: true)
-                self.showTransientStatus("Moved \(trashed.count) item\(trashed.count == 1 ? "" : "s") to Trash")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已将 \(trashed.count) 项移到废纸篓",
+                        en: "Moved \(trashed.count) item\(trashed.count == 1 ? "" : "s") to Trash"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2163,7 +2474,13 @@ public final class WorkspaceViewModel {
             do {
                 try await self.services.fileOperations.deletePermanently(at: urls)
                 await self.refreshHistoryAndVisiblePanes(selecting: [], inDirectory: nil)
-                self.showTransientStatus("Permanently deleted \(urls.count) item\(urls.count == 1 ? "" : "s")")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已永久删除 \(urls.count) 项",
+                        en: "Permanently deleted \(urls.count) item\(urls.count == 1 ? "" : "s")"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2180,9 +2497,13 @@ public final class WorkspaceViewModel {
                         selecting: Set(undone.sourceURLs),
                         inDirectory: undone.sourceURLs.first?.deletingLastPathComponent()
                     )
-                    self.showTransientStatus("Undid: \(undone.summary)")
+                    self.showTransientStatus(
+                        L10n.tr(self.settings.language, zh: "已撤销: \(undone.summary)", en: "Undid: \(undone.summary)")
+                    )
                 } else {
-                    self.showTransientStatus("Nothing to undo")
+                    self.showTransientStatus(
+                        L10n.tr(self.settings.language, zh: "没有可撤销的操作", en: "Nothing to undo")
+                    )
                 }
             } catch {
                 self.showTransientStatus(error.localizedDescription)
@@ -2199,7 +2520,13 @@ public final class WorkspaceViewModel {
             guard let latest = history.first(where: { $0.isUndoable && !$0.wasUndone }),
                   latest.id == expectedRecordID else {
                 self.dismissUndoToast()
-                self.showTransientStatus("Newer operation recorded — open Footprints (⌘Y) to review")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已有更新的操作记录 — 请打开操作足迹 (⌘Y) 查看",
+                        en: "Newer operation recorded — open Footprints (⌘Y) to review"
+                    )
+                )
                 return
             }
             self.undoLastOperation()
@@ -2214,7 +2541,13 @@ public final class WorkspaceViewModel {
                 let count = try await self.services.fileOperations.stripDSStoreFiles(in: dir, recursive: recursive)
                 self.reloadDirectory(in: self.activeSlot, preserveSelection: true)
                 self.showTransientStatus(
-                    count == 0 ? "Zero .DS_Store files found" : "Removed \(count) .DS_Store file\(count == 1 ? "" : "s")"
+                    count == 0
+                        ? L10n.tr(self.settings.language, zh: "当前目录未发现 .DS_Store 文件", en: "Zero .DS_Store files found")
+                        : L10n.tr(
+                            self.settings.language,
+                            zh: "已清理 \(count) 个 .DS_Store 文件",
+                            en: "Removed \(count) .DS_Store file\(count == 1 ? "" : "s")"
+                        )
                 )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
@@ -2235,7 +2568,13 @@ public final class WorkspaceViewModel {
                     progressHandler: nil
                 )
                 await self.refreshHistoryAndVisiblePanes(selecting: [extracted], inDirectory: destDir)
-                self.showTransientStatus("Extracted “\(archiveURL.lastPathComponent)”")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已解压「\(archiveURL.lastPathComponent)」",
+                        en: "Extracted “\(archiveURL.lastPathComponent)”"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2262,7 +2601,13 @@ public final class WorkspaceViewModel {
                     progressHandler: nil
                 )
                 await self.refreshHistoryAndVisiblePanes(selecting: [created], inDirectory: dir)
-                self.showTransientStatus("Created archive “\(created.lastPathComponent)”")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已创建压缩包「\(created.lastPathComponent)」",
+                        en: "Created archive “\(created.lastPathComponent)”"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2324,7 +2669,9 @@ public final class WorkspaceViewModel {
                     directoryURL: dir,
                     preferredAppID: chosenID
                 )
-                self.showTransientStatus("Opened in Terminal")
+                self.showTransientStatus(
+                    L10n.tr(self.settings.language, zh: "已在终端中打开", en: "Opened in Terminal")
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2342,7 +2689,13 @@ public final class WorkspaceViewModel {
                     line: line,
                     preferredAppID: chosenID
                 )
-                self.showTransientStatus("Opened “\(target.lastPathComponent)” in Editor")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已在编辑器中打开「\(target.lastPathComponent)」",
+                        en: "Opened “\(target.lastPathComponent)” in Editor"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2363,7 +2716,13 @@ public final class WorkspaceViewModel {
         pb.clearContents()
         pb.setString(text, forType: .string)
         showTransientStatus(
-            targets.count == 1 ? "Copied path: \(targets[0].path)" : "Copied \(targets.count) POSIX paths"
+            targets.count == 1
+                ? L10n.tr(settings.language, zh: "已复制路径: \(targets[0].path)", en: "Copied path: \(targets[0].path)")
+                : L10n.tr(
+                    settings.language,
+                    zh: "已复制 \(targets.count) 条完整路径",
+                    en: "Copied \(targets.count) POSIX paths"
+                )
         )
     }
 
@@ -2373,7 +2732,13 @@ public final class WorkspaceViewModel {
             do {
                 try await self.services.volumes.ejectVolume(at: mountPoint)
                 self.volumes = await self.services.volumes.listVolumes()
-                self.showTransientStatus("Ejected “\(mountPoint.lastPathComponent)”")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已推出「\(mountPoint.lastPathComponent)」",
+                        en: "Ejected “\(mountPoint.lastPathComponent)”"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2395,7 +2760,13 @@ public final class WorkspaceViewModel {
         Task { [weak self] in
             guard let self else { return }
             self.shelfItems = await self.services.shelf.add(urls: targets)
-            self.showTransientStatus("Staged \(targets.count) item\(targets.count == 1 ? "" : "s") on Shelf")
+            self.showTransientStatus(
+                L10n.tr(
+                    self.settings.language,
+                    zh: "已将 \(targets.count) 项加入暂存架",
+                    en: "Staged \(targets.count) item\(targets.count == 1 ? "" : "s") on Shelf"
+                )
+            )
         }
     }
 
@@ -2430,7 +2801,13 @@ public final class WorkspaceViewModel {
                 )
                 self.shelfItems = await self.services.shelf.items()
                 await self.refreshHistoryAndVisiblePanes(selecting: Set(moved), inDirectory: dest)
-                self.showTransientStatus("Moved \(moved.count) item\(moved.count == 1 ? "" : "s") from Shelf")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已从暂存架移动 \(moved.count) 项到此处",
+                        en: "Moved \(moved.count) item\(moved.count == 1 ? "" : "s") from Shelf"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2451,7 +2828,13 @@ public final class WorkspaceViewModel {
                     conflictHandler: conflictHandler
                 )
                 await self.refreshHistoryAndVisiblePanes(selecting: Set(copied), inDirectory: dest)
-                self.showTransientStatus("Copied \(copied.count) item\(copied.count == 1 ? "" : "s") from Shelf")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已从暂存架复制 \(copied.count) 项到此处",
+                        en: "Copied \(copied.count) item\(copied.count == 1 ? "" : "s") from Shelf"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2470,6 +2853,9 @@ public final class WorkspaceViewModel {
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
+            if !isCommandPalettePresented || (tab == .search && commandPaletteTab != .search) {
+                includeExcludedDirectoriesInCurrentSearch = false
+            }
             commandPaletteTab = tab
             if let initialQuery {
                 commandPaletteQuery = initialQuery
@@ -2510,21 +2896,26 @@ public final class WorkspaceViewModel {
         let scope: SearchScope
         switch searchScopeSelection {
         case .currentFolder:
-            root = currentDirectoryURL
+            root = currentDirectoryURL.standardizedFileURL
             scope = .currentSubtree
         case .home:
-            root = FileManager.default.homeDirectoryForCurrentUser
+            root = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
             scope = .userHome
         case .allVolumes:
-            root = URL(fileURLWithPath: "/", isDirectory: true)
+            root = URL(fileURLWithPath: "/", isDirectory: true).standardizedFileURL
             scope = .entireMac
         }
+
+        let activeExcludedDirs: Set<String> = includeExcludedDirectoriesInCurrentSearch
+            ? Set<String>()
+            : settings.effectiveSearchExcludedDirectories
 
         var parsed = SearchQuery.parseEverythingSyntax(
             raw,
             rootURL: root,
             mode: searchMode,
-            scope: scope
+            scope: scope,
+            excludedDirectoryNames: activeExcludedDirs
         )
         parsed.includeHidden = settings.showHiddenFiles || raw.hasPrefix(".")
 
@@ -2542,9 +2933,11 @@ public final class WorkspaceViewModel {
                 for try await batch in searchRef.search(parsed) {
                     guard let self, !Task.isCancelled else { break }
                     accumulated.append(contentsOf: batch)
-                    if accumulated.count > parsed.maxResults {
-                        accumulated = Array(accumulated.prefix(parsed.maxResults))
-                    }
+                    accumulated = Self.deduplicateAndRankSearchResults(
+                        accumulated,
+                        rootURL: root,
+                        maxResults: parsed.maxResults
+                    )
                     self.searchResults = accumulated
                     if accumulated.count >= parsed.maxResults {
                         break
@@ -2559,6 +2952,81 @@ public final class WorkspaceViewModel {
                 }
             }
         }
+    }
+
+    private struct SearchDedupeKey: Hashable {
+        let standardizedURL: URL
+        let matchedLineNumber: Int?
+    }
+
+    private static func relativeComponentDepth(of url: URL, under root: URL) -> Int {
+        let rootPath = root.standardizedFileURL.path
+        let itemPath = url.standardizedFileURL.path
+        if rootPath == "/" {
+            return itemPath.dropFirst().split(separator: "/").count
+        }
+        if itemPath == rootPath {
+            return 0
+        }
+        if itemPath.hasPrefix(rootPath + "/") {
+            let suffix = itemPath.dropFirst(rootPath.count + 1)
+            return suffix.split(separator: "/").count
+        }
+        return url.standardizedFileURL.pathComponents.count
+    }
+
+    private static func deduplicateAndRankSearchResults(
+        _ results: [SearchResult],
+        rootURL: URL,
+        maxResults: Int
+    ) -> [SearchResult] {
+        guard !results.isEmpty else { return [] }
+        var bestByKey: [SearchDedupeKey: SearchResult] = [:]
+        bestByKey.reserveCapacity(results.count)
+
+        for result in results {
+            let key = SearchDedupeKey(
+                standardizedURL: result.item.url.standardizedFileURL,
+                matchedLineNumber: result.matchedLineNumber
+            )
+            if let existing = bestByKey[key] {
+                if result.score > existing.score {
+                    bestByKey[key] = result
+                }
+            } else {
+                bestByKey[key] = result
+            }
+        }
+
+        var sorted = Array(bestByKey.values)
+        sorted.sort { a, b in
+            if a.score != b.score {
+                return a.score > b.score
+            }
+            let depthA = relativeComponentDepth(of: a.item.url, under: rootURL)
+            let depthB = relativeComponentDepth(of: b.item.url, under: rootURL)
+            if depthA != depthB {
+                return depthA < depthB
+            }
+            if a.item.isDirectory != b.item.isDirectory {
+                return a.item.isDirectory
+            }
+            let nameOrder = NaturalStringComparator.compare(a.item.name, b.item.name)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            let lineA = a.matchedLineNumber ?? 0
+            let lineB = b.matchedLineNumber ?? 0
+            if lineA != lineB {
+                return lineA < lineB
+            }
+            return a.item.url.path < b.item.url.path
+        }
+
+        if sorted.count > maxResults {
+            return Array(sorted.prefix(maxResults))
+        }
+        return sorted
     }
 
     public func executeShortcutAction(_ action: ShortcutActionID) {
@@ -2750,7 +3218,13 @@ public final class WorkspaceViewModel {
                     allowQuitFinder: self.settings.allowQuittingAppleFinder,
                     hideFinderDesktop: self.settings.hideAppleFinderDesktopIcons
                 )
-                self.showTransientStatus("FinderPlus activated as default macOS file manager")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已将 FinderPlus 设为 macOS 默认文件管理器",
+                        en: "FinderPlus activated as default macOS file manager"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2762,7 +3236,13 @@ public final class WorkspaceViewModel {
             guard let self else { return }
             do {
                 self.finderReplacementStatus = try await self.services.systemIntegration.restoreAppleFinder()
-                self.showTransientStatus("Restored Apple Finder as default file manager")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已恢复苹果原生访达为默认文件管理器",
+                        en: "Restored Apple Finder as default file manager"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
@@ -2778,7 +3258,13 @@ public final class WorkspaceViewModel {
                 let paths = try await self.services.systemIntegration.installCLILauncher(executableURL: execURL)
                 self.finderReplacementStatus = await self.services.systemIntegration.currentStatus()
                 let summary = paths.map(\.path).joined(separator: ", ")
-                self.showTransientStatus("Installed fp CLI: \(summary)")
+                self.showTransientStatus(
+                    L10n.tr(
+                        self.settings.language,
+                        zh: "已安装 fp 命令行启动器: \(summary)",
+                        en: "Installed fp CLI: \(summary)"
+                    )
+                )
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }

@@ -421,7 +421,7 @@ final class NameTableCellView: NSTableCellView {
     }
 }
 
-/// 2. Size Cell: Inline Proportional Horizontal Bar (`3pt` corner radius, `theme.fillFolderSizeBar`) + Right-Aligned `tabular-nums`
+/// 2. Size Cell: Inline Proportional Horizontal Bar (`3pt` corner radius, `theme.fillFolderSizeBar`) + Right-Aligned `tabular-nums` + Subtle Skipped Badge
 @MainActor
 final class SizeTableCellView: NSTableCellView {
     static let reuseID = NSUserInterfaceItemIdentifier("FPDetailsCell.Size")
@@ -430,6 +430,9 @@ final class SizeTableCellView: NSTableCellView {
     private var barProportion: Double = 0.0
     private var barColor: NSColor = .clear
     private var showBar: Bool = true
+    private var isSkippedBadge: Bool = false
+    private var badgeFillColor: NSColor = .clear
+    private var badgeBorderColor: NSColor = .clear
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -451,16 +454,37 @@ final class SizeTableCellView: NSTableCellView {
     override func layout() {
         super.layout()
         let fontHeight = (sizeLabel.font?.ascender ?? 11.5) - (sizeLabel.font?.descender ?? -3.0) + 2.0
+        let rightPad: CGFloat = isSkippedBadge ? 10.0 : 6.0
         sizeLabel.frame = NSRect(
             x: 6.0,
             y: round((bounds.height - fontHeight) * 0.5),
-            width: max(0, bounds.width - 12.0),
+            width: max(0, bounds.width - 6.0 - rightPad),
             height: fontHeight
         )
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if showBar && barProportion > 0.0 {
+        if isSkippedBadge {
+            let font = sizeLabel.font ?? NSFont.systemFont(ofSize: 10.5, weight: .medium)
+            let textSize = (sizeLabel.stringValue as NSString).size(withAttributes: [.font: font])
+            let maxPillW = max(0, bounds.width - 8.0)
+            if maxPillW >= 16.0 {
+                let pillW = min(maxPillW, ceil(textSize.width) + 10.0)
+                let pillH = min(max(12.0, bounds.height - 5.0), max(15.0, ceil(textSize.height) + 2.0))
+                let pillRect = NSRect(
+                    x: bounds.maxX - 5.0 - pillW,
+                    y: round((bounds.height - pillH) * 0.5),
+                    width: pillW,
+                    height: pillH
+                )
+                let path = NSBezierPath(roundedRect: pillRect, xRadius: 3.5, yRadius: 3.5)
+                badgeFillColor.setFill()
+                path.fill()
+                badgeBorderColor.setStroke()
+                path.lineWidth = 0.75
+                path.stroke()
+            }
+        } else if showBar && barProportion > 0.0 {
             let maxBarWidth = max(0, bounds.width - 8.0)
             if maxBarWidth >= 4.0 {
                 let rawW = CGFloat(min(1.0, max(0.0, barProportion))) * maxBarWidth
@@ -487,19 +511,24 @@ final class SizeTableCellView: NSTableCellView {
     func configure(
         item: FileItem,
         folderSizeState: FolderSizeState?,
+        isExcludedFromFolderSize: Bool,
+        lang: AppLanguage,
         effectiveMaxSiblingBytes: Int64,
         showInlineBars: Bool,
         logarithmicBars: Bool,
         density: RowDensity,
         theme: ThemePalette
     ) {
-        sizeLabel.font = ThemeTokens.tabularMetadataFont(density: density, medium: false)
+        let prevBar = showBar
         barColor = theme.fillFolderSizeBar.nsColor
         showBar = showInlineBars
+        badgeFillColor = theme.surfaceElevated.nsColor.withAlphaComponent(theme.isDark ? 0.85 : 0.92)
+        badgeBorderColor = theme.borderSubtle.nsColor
 
         let nextText: String
         let nextColor: NSColor
         let nextProp: Double
+        var nextIsSkipped = false
 
         if item.isDirectory && !item.isPackage {
             switch folderSizeState ?? .uncalculated {
@@ -527,7 +556,19 @@ final class SizeTableCellView: NSTableCellView {
                     ) * 0.65
                     : 0.0
 
-            case .uncalculated, .failed:
+            case .uncalculated:
+                if isExcludedFromFolderSize {
+                    nextText = L10n.tr(lang, zh: "已跳过", en: "Skipped")
+                    nextColor = theme.textTertiary.nsColor
+                    nextProp = 0.0
+                    nextIsSkipped = true
+                } else {
+                    nextText = "—"
+                    nextColor = theme.textTertiary.nsColor
+                    nextProp = 0.0
+                }
+
+            case .failed:
                 nextText = "—"
                 nextColor = theme.textTertiary.nsColor
                 nextProp = 0.0
@@ -543,12 +584,27 @@ final class SizeTableCellView: NSTableCellView {
             )
         }
 
-        if sizeLabel.stringValue != nextText {
+        let targetFont = nextIsSkipped
+            ? NSFont.systemFont(ofSize: max(10.0, density.metadataFontSize - 1.0), weight: .medium)
+            : ThemeTokens.tabularMetadataFont(density: density, medium: false)
+        if sizeLabel.font != targetFont {
+            sizeLabel.font = targetFont
+            needsLayout = true
+        }
+
+        let textChanged = (sizeLabel.stringValue != nextText)
+        if textChanged {
             sizeLabel.stringValue = nextText
         }
         sizeLabel.textColor = nextColor
 
-        if abs(barProportion - nextProp) > 0.001 || showBar != showInlineBars {
+        let skippedChanged = (isSkippedBadge != nextIsSkipped)
+        if skippedChanged {
+            isSkippedBadge = nextIsSkipped
+            needsLayout = true
+        }
+
+        if abs(barProportion - nextProp) > 0.001 || prevBar != showInlineBars || skippedChanged || (nextIsSkipped && textChanged) {
             barProportion = nextProp
             needsDisplay = true
         }
@@ -678,14 +734,14 @@ final class TagsTableCellView: NSTableCellView {
         )
     }
 
-    func configure(tags: [FinderTag], density: RowDensity, theme: ThemePalette) {
+    func configure(tags: [FinderTag], lang: AppLanguage, density: RowDensity, theme: ThemePalette) {
         if dotsView.tags != tags {
             dotsView.tags = tags
             needsLayout = true
         }
         namesLabel.font = NSFont.systemFont(ofSize: density.metadataFontSize, weight: .regular)
         namesLabel.textColor = (tags.isEmpty ? theme.textTertiary : theme.textSecondary).nsColor
-        let joined = tags.isEmpty ? "—" : tags.map(\.name).joined(separator: ", ")
+        let joined = tags.isEmpty ? "—" : tags.map { $0.localizedDisplayName(lang) }.joined(separator: ", ")
         if namesLabel.stringValue != joined {
             namesLabel.stringValue = joined
         }
@@ -826,6 +882,8 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
     private var effectiveMaxSiblingBytes: Int64 = 0
     private var lastAppliedScrollToURL: URL?
     private var lastRenameTargetURL: URL?
+    private var lastAppliedLanguage: AppLanguage?
+    private var excludedFolderSizeNames: Set<String> = []
 
     private var isProgrammaticSelectionSync = false
     private var isProgrammaticColumnSync = false
@@ -961,8 +1019,27 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
             metricsChanged = true
         }
 
+        let nextLang = nextConfig.settings.language.resolved
+        let languageChanged = (lastAppliedLanguage != nextLang)
+        lastAppliedLanguage = nextLang
+        BrowserUILanguageStore.shared.sync(nextLang)
+
+        let nextExcludedSet = nextConfig.settings.excludeDirectoriesInFolderSizes
+            ? nextConfig.settings.effectiveFolderSizeExcludedDirectories
+            : []
+        let excludedSetChanged = (excludedFolderSizeNames != nextExcludedSet)
+        excludedFolderSizeNames = nextExcludedSet
+
         // 3. Sync visible columns & header styling without resetting table scroll position, then fit `.name` to viewport.
-        syncColumnsIfNeeded(columns: nextConfig.columns, theme: nextConfig.theme, isPaneActive: nextConfig.isActivePane, sortDescriptor: nextConfig.sortDescriptor, force: isInitialMount)
+        syncColumnsIfNeeded(
+            columns: nextConfig.columns,
+            lang: nextLang,
+            languageChanged: languageChanged,
+            theme: nextConfig.theme,
+            isPaneActive: nextConfig.isActivePane,
+            sortDescriptor: nextConfig.sortDescriptor,
+            force: isInitialMount
+        )
         fitNameColumnToViewport()
 
         // 4. Differential Row & Cell Update
@@ -972,13 +1049,17 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
 
         if !isInitialMount && !directoryChanged && !metricsChanged && displayedURLs == nextURLs {
             // Fast 120Hz Path: Same ordered rows (e.g. async `folderSizes` streamed in, `gitStatus` arrived,
-            // `cutState` toggled, `isActivePane` changed, or `inlineRenameTargetURL` changed).
-            // Update ONLY visible rows in-place — zero scroll reset, zero selection flicker, active rename preserved!
+            // `cutState` toggled, `isActivePane` changed, `language` toggled, or `inlineRenameTargetURL` changed).
+            // Update ONLY visible / materialized rows in-place — zero scroll reset, zero selection flicker, active rename preserved!
             displayedItems = nextConfig.items
-            refreshVisibleRowsInPlace(
-                previousRenameURL: lastRenameTargetURL,
-                nextRenameURL: nextConfig.inlineRenameTargetURL
-            )
+            if languageChanged || excludedSetChanged {
+                refreshAllMaterializedRows()
+            } else {
+                refreshVisibleRowsInPlace(
+                    previousRenameURL: lastRenameTargetURL,
+                    nextRenameURL: nextConfig.inlineRenameTargetURL
+                )
+            }
             syncSelectionIfNeeded(selectedURLs: nextConfig.selectedURLs)
         } else {
             let wasPreviouslyEmpty = displayedURLs.isEmpty
@@ -1071,6 +1152,26 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
         }
     }
 
+    private func refreshAllMaterializedRows() {
+        guard tableView.numberOfRows > 0 else { return }
+        var refreshed = IndexSet()
+        tableView.enumerateAvailableRowViews { [weak self] _, rowIdx in
+            guard let self else { return }
+            refreshed.insert(rowIdx)
+            self.refreshSingleRow(at: rowIdx)
+        }
+        let visRange = tableView.rows(in: tableView.visibleRect)
+        if visRange.length > 0 {
+            let lower = max(0, visRange.location)
+            let upper = min(displayedItems.count, visRange.location + visRange.length)
+            if lower < upper {
+                for rowIdx in lower..<upper where !refreshed.contains(rowIdx) {
+                    refreshSingleRow(at: rowIdx)
+                }
+            }
+        }
+    }
+
     private func refreshSingleRow(at rowIdx: Int) {
         guard rowIdx >= 0, rowIdx < displayedItems.count else { return }
         let item = displayedItems[rowIdx]
@@ -1091,6 +1192,8 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
 
     private func syncColumnsIfNeeded(
         columns: [DetailColumnConfig],
+        lang: AppLanguage,
+        languageChanged: Bool,
         theme: ThemePalette,
         isPaneActive: Bool,
         sortDescriptor: FileSortDescriptor,
@@ -1108,14 +1211,15 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
                 tableView.removeTableColumn(existing)
             }
             for colConfig in visibleConfigs {
+                let localizedTitle = colConfig.id.localizedTitle(lang)
                 let tc = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(colConfig.id.rawValue))
-                tc.title = colConfig.id.title
+                tc.title = localizedTitle
                 tc.width = colConfig.width
                 tc.minWidth = colConfig.minWidth
                 tc.maxWidth = colConfig.maxWidth
                 tc.resizingMask = (colConfig.id == .name) ? [.userResizingMask, .autoresizingMask] : .userResizingMask
 
-                let headerCell = DetailsTableHeaderCell(textCell: colConfig.id.title)
+                let headerCell = DetailsTableHeaderCell(textCell: localizedTitle)
                 headerCell.columnID = colConfig.id
                 headerCell.theme = theme
                 headerCell.isPaneActive = isPaneActive
@@ -1130,6 +1234,11 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
         } else {
             for (idx, colConfig) in visibleConfigs.enumerated() where idx < tableView.tableColumns.count {
                 let tc = tableView.tableColumns[idx]
+                let localizedTitle = colConfig.id.localizedTitle(lang)
+                if languageChanged || tc.title != localizedTitle || tc.headerCell.stringValue != localizedTitle {
+                    tc.title = localizedTitle
+                    tc.headerCell.stringValue = localizedTitle
+                }
                 let skipAutoFittedName = (colConfig.id == .name
                     && !userManuallyResizedNameInCurrentViewport
                     && scrollView.contentView.bounds.width > 60.0)
@@ -1145,6 +1254,7 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
                 }
             }
         }
+        tableView.headerView?.needsDisplay = true
         headerView.needsDisplay = true
     }
 
@@ -1224,8 +1334,9 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
             userManuallyResizedNameInCurrentViewport = true
         }
 
+        let lang = configuration.settings.language.resolved
         let sampleItems = Array(displayedItems.prefix(250))
-        var widest: CGFloat = (colID.title as NSString).size(
+        var widest: CGFloat = (colID.localizedTitle(lang) as NSString).size(
             withAttributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .medium)]
         ).width + 28.0
 
@@ -1243,6 +1354,7 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
 
     private func measuredWidth(for item: FileItem, columnID: DetailColumnID) -> CGFloat {
         let density = configuration.rowDensity
+        let lang = configuration.settings.language.resolved
         switch columnID {
         case .name:
             let textW = (item.name as NSString).size(
@@ -1251,24 +1363,33 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
             let tagsW = item.finderTags.isEmpty ? 0.0 : CGFloat(min(4, item.finderTags.count) * 9 + 8)
             return density.iconSize + textW + tagsW + 30.0
         case .size:
-            let text = item.isDirectory
-                ? (configuration.folderSizes[item.url]?.logicalBytes.map(ByteSizeFormatter.format) ?? "—")
-                : ByteSizeFormatter.format(item.logicalSize)
+            let text: String
+            if item.isDirectory && !item.isPackage {
+                if let logical = configuration.folderSizes[item.url]?.logicalBytes {
+                    text = ByteSizeFormatter.format(logical)
+                } else if excludedFolderSizeNames.contains(item.name) {
+                    text = L10n.tr(lang, zh: "已跳过", en: "Skipped")
+                } else {
+                    text = "—"
+                }
+            } else {
+                text = ByteSizeFormatter.format(item.logicalSize)
+            }
             return (text as NSString).size(
                 withAttributes: [.font: ThemeTokens.tabularMetadataFont(density: density)]
-            ).width + 24.0
+            ).width + 26.0
         case .dateModified:
-            let text = TabularDateFormatter.compactString(for: item.modificationDate)
+            let text = TabularDateFormatter.compactString(for: item.modificationDate, lang: lang)
             return (text as NSString).size(
                 withAttributes: [.font: ThemeTokens.tabularMetadataFont(density: density)]
             ).width + 20.0
         case .dateCreated:
-            let text = TabularDateFormatter.compactString(for: item.creationDate)
+            let text = TabularDateFormatter.compactString(for: item.creationDate, lang: lang)
             return (text as NSString).size(
                 withAttributes: [.font: ThemeTokens.tabularMetadataFont(density: density)]
             ).width + 20.0
         case .kind:
-            return (item.kindDescription as NSString).size(
+            return (item.localizedKindDescription(lang) as NSString).size(
                 withAttributes: [.font: NSFont.systemFont(ofSize: density.metadataFontSize)]
             ).width + 20.0
         case .permissions:
@@ -1279,7 +1400,7 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
         case .gitStatus:
             return 52.0
         case .tags:
-            let text = item.finderTags.map(\.name).joined(separator: ", ")
+            let text = item.finderTags.map { $0.localizedDisplayName(lang) }.joined(separator: ", ")
             return (text as NSString).size(
                 withAttributes: [.font: NSFont.systemFont(ofSize: density.metadataFontSize)]
             ).width + 40.0
@@ -1308,7 +1429,8 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
     }
 
     func buildHeaderContextMenu() -> NSMenu {
-        let menu = NSMenu(title: "Columns")
+        let lang = configuration.settings.language.resolved
+        let menu = NSMenu(title: L10n.tr(lang, zh: "显示列", en: "Columns"))
         menu.autoenablesItems = false
         let target = HeaderMenuClosureTarget()
         objc_setAssociatedObject(menu, &Self.headerMenuTargetKey, target, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -1316,7 +1438,7 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
         let byID = Dictionary(uniqueKeysWithValues: configuration.columns.map { ($0.id, $0) })
         for colID in DetailColumnID.allCases {
             let isVisible = byID[colID]?.isVisible ?? (colID == .name)
-            let item = NSMenuItem(title: colID.title, action: nil, keyEquivalent: "")
+            let item = NSMenuItem(title: colID.localizedTitle(lang), action: nil, keyEquivalent: "")
             item.state = isVisible ? .on : .off
             item.isEnabled = (colID != .name)
             target.bind(item) { [weak self] in
@@ -1335,7 +1457,11 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
 
         menu.addItem(.separator())
 
-        let foldersFirstItem = NSMenuItem(title: "Folders Always on Top", action: nil, keyEquivalent: "")
+        let foldersFirstItem = NSMenuItem(
+            title: L10n.tr(lang, zh: "文件夹始终置顶", en: "Folders Always on Top"),
+            action: nil,
+            keyEquivalent: ""
+        )
         foldersFirstItem.state = configuration.sortDescriptor.foldersFirst ? .on : .off
         target.bind(foldersFirstItem) { [weak self] in
             guard let self else { return }
@@ -1345,7 +1471,11 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
         }
         menu.addItem(foldersFirstItem)
 
-        let autoFitAllItem = NSMenuItem(title: "Auto-Fit All Columns", action: nil, keyEquivalent: "")
+        let autoFitAllItem = NSMenuItem(
+            title: L10n.tr(lang, zh: "自动适配列宽", en: "Auto-Fit Columns"),
+            action: nil,
+            keyEquivalent: ""
+        )
         target.bind(autoFitAllItem) { [weak self] in
             guard let self else { return }
             for idx in 0..<self.tableView.tableColumns.count {
@@ -1554,6 +1684,7 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
     private func configureExistingCell(_ view: NSView, for colID: DetailColumnID, item: FileItem) {
         let density = configuration.rowDensity
         let theme = configuration.theme
+        let lang = configuration.settings.language.resolved
 
         switch colID {
         case .name:
@@ -1579,9 +1710,12 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
 
         case .size:
             guard let cell = view as? SizeTableCellView else { return }
+            let isExcludedFolder = (item.isDirectory && !item.isPackage && excludedFolderSizeNames.contains(item.name))
             cell.configure(
                 item: item,
                 folderSizeState: configuration.folderSizes[item.url],
+                isExcludedFromFolderSize: isExcludedFolder,
+                lang: lang,
                 effectiveMaxSiblingBytes: effectiveMaxSiblingBytes,
                 showInlineBars: configuration.settings.showInlineFolderSizeBars,
                 logarithmicBars: configuration.settings.logarithmicFolderSizeBars,
@@ -1592,7 +1726,7 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
         case .dateModified:
             guard let cell = view as? MetadataTextTableCellView else { return }
             cell.configure(
-                text: TabularDateFormatter.compactString(for: item.modificationDate),
+                text: TabularDateFormatter.compactString(for: item.modificationDate, lang: lang),
                 font: ThemeTokens.tabularMetadataFont(density: density),
                 color: theme.textSecondary.nsColor
             )
@@ -1600,7 +1734,7 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
         case .dateCreated:
             guard let cell = view as? MetadataTextTableCellView else { return }
             cell.configure(
-                text: TabularDateFormatter.compactString(for: item.creationDate),
+                text: TabularDateFormatter.compactString(for: item.creationDate, lang: lang),
                 font: ThemeTokens.tabularMetadataFont(density: density),
                 color: theme.textSecondary.nsColor
             )
@@ -1608,7 +1742,7 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
         case .kind:
             guard let cell = view as? MetadataTextTableCellView else { return }
             cell.configure(
-                text: item.kindDescription,
+                text: item.localizedKindDescription(lang),
                 font: NSFont.systemFont(ofSize: density.metadataFontSize, weight: .regular),
                 color: theme.textSecondary.nsColor
             )
@@ -1632,7 +1766,7 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
 
         case .tags:
             guard let cell = view as? TagsTableCellView else { return }
-            cell.configure(tags: item.finderTags, density: density, theme: theme)
+            cell.configure(tags: item.finderTags, lang: lang, density: density, theme: theme)
         }
     }
 

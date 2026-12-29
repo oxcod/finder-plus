@@ -16,6 +16,7 @@ public struct FinderPlusToolbarView: View {
     public var body: some View {
         let theme = viewModel.theme
         let tab = viewModel.currentTab
+        let lang = viewModel.settings.language
 
         HStack(spacing: 6) {
             if leadingTrafficLightInset > 0 {
@@ -27,7 +28,7 @@ public struct FinderPlusToolbarView: View {
             toolbarIconButton(
                 symbol: "sidebar.left",
                 isActive: viewModel.settings.showNavigationSidebar,
-                tooltip: "Toggle Sidebar (⌘0)",
+                tooltip: L10n.tr(lang, zh: "切换侧边栏 (⌘0)", en: "Toggle Sidebar (⌘0)"),
                 theme: theme
             ) {
                 var tx = Transaction()
@@ -42,7 +43,7 @@ public struct FinderPlusToolbarView: View {
                 toolbarIconButton(
                     symbol: "chevron.left",
                     isDisabled: tab.backHistory.isEmpty,
-                    tooltip: "Back (⌘[)",
+                    tooltip: L10n.tr(lang, zh: "后退 (⌘[)", en: "Back (⌘[)"),
                     theme: theme
                 ) {
                     viewModel.navigateBack()
@@ -51,7 +52,7 @@ public struct FinderPlusToolbarView: View {
                 toolbarIconButton(
                     symbol: "chevron.right",
                     isDisabled: tab.forwardHistory.isEmpty,
-                    tooltip: "Forward (⌘])",
+                    tooltip: L10n.tr(lang, zh: "前进 (⌘])", en: "Forward (⌘])"),
                     theme: theme
                 ) {
                     viewModel.navigateForward()
@@ -60,7 +61,7 @@ public struct FinderPlusToolbarView: View {
                 toolbarIconButton(
                     symbol: "chevron.up",
                     isDisabled: tab.directoryURL.standardizedFileURL.path == "/",
-                    tooltip: "Go to Enclosing Folder (⌫ / ⌘↑)",
+                    tooltip: L10n.tr(lang, zh: "返回上一级目录 (⌫ / ⌘↑)", en: "Go to Enclosing Folder (⌫ / ⌘↑)"),
                     theme: theme
                 ) {
                     viewModel.navigateUp()
@@ -69,7 +70,7 @@ public struct FinderPlusToolbarView: View {
 
             // Windows-11-Grade Dual-Mode Breadcrumb & Raw Path Address Bar
             AddressBarView(viewModel: viewModel)
-                .frame(minWidth: 220, maxWidth: .infinity)
+                .frame(minWidth: 180, maxWidth: .infinity)
 
             // View Mode Segmented Strip (`Details` / `Grid` / `Columns`)
             segmentedIconGroup(theme: theme) {
@@ -90,7 +91,7 @@ public struct FinderPlusToolbarView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .help("\(mode.displayName) (⌘\(mode.shortcutDigit))")
+                    .help("\(mode.localizedName(lang)) (⌘\(mode.shortcutDigit))")
                 }
             }
 
@@ -113,7 +114,7 @@ public struct FinderPlusToolbarView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .help("\(paneLayout.displayName) (⌃⌘\(paneLayout.shortcutIndex))")
+                    .help("\(paneLayout.localizedName(lang)) (⌃⌘\(paneLayout.shortcutIndex))")
                 }
 
                 if viewModel.layout.paneCount >= 2 {
@@ -125,8 +126,8 @@ public struct FinderPlusToolbarView: View {
                         viewModel.syncBrowsingEnabled.toggle()
                         viewModel.showTransientStatus(
                             viewModel.syncBrowsingEnabled
-                                ? "Sync Browsing enabled across panes"
-                                : "Sync Browsing disabled"
+                                ? L10n.tr(lang, zh: "已开启多窗格同步浏览", en: "Sync Browsing enabled across panes")
+                                : L10n.tr(lang, zh: "已关闭多窗格同步浏览", en: "Sync Browsing disabled")
                         )
                     } label: {
                         Image(systemName: viewModel.syncBrowsingEnabled ? "link.circle.fill" : "link")
@@ -139,7 +140,7 @@ public struct FinderPlusToolbarView: View {
                             .frame(width: 24, height: 22)
                     }
                     .buttonStyle(.plain)
-                    .help("Toggle Dual/Multi-Pane Sync Browsing")
+                    .help(L10n.tr(lang, zh: "切换双栏/多栏同步浏览", en: "Toggle Dual/Multi-Pane Sync Browsing"))
                 }
             }
 
@@ -148,13 +149,19 @@ public struct FinderPlusToolbarView: View {
                 Button {
                     viewModel.requestNewFolder()
                 } label: {
-                    Label("New Folder… (⇧⌘N)", systemImage: "folder.badge.plus")
+                    Label(
+                        L10n.tr(lang, zh: "新建文件夹… (⇧⌘N)", en: "New Folder… (⇧⌘N)"),
+                        systemImage: "folder.badge.plus"
+                    )
                 }
 
                 Button {
                     viewModel.requestNewFile()
                 } label: {
-                    Label("New File Dialog… (⌥⌘N)", systemImage: "doc.badge.plus")
+                    Label(
+                        L10n.tr(lang, zh: "新建文件… (⌥⌘N)", en: "New File… (⌥⌘N)"),
+                        systemImage: "doc.badge.plus"
+                    )
                 }
 
                 Divider()
@@ -163,7 +170,7 @@ public struct FinderPlusToolbarView: View {
                     Button {
                         viewModel.requestNewFile(template: template)
                     } label: {
-                        Label(template.displayName, systemImage: template.sfSymbol)
+                        Label(template.localizedName(lang), systemImage: template.sfSymbol)
                     }
                 }
             } label: {
@@ -175,13 +182,13 @@ public struct FinderPlusToolbarView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .frame(width: 26, height: 26)
-            .help("New Folder (⇧⌘N) / New File from Template (⌥⌘N)")
+            .help(L10n.tr(lang, zh: "新建文件夹 (⇧⌘N) / 从模板新建文件 (⌥⌘N)", en: "New Folder (⇧⌘N) / New File from Template (⌥⌘N)"))
 
             // Quick Terminal & Editor Launchers
             HStack(spacing: 2) {
                 toolbarIconButton(
                     symbol: "apple.terminal",
-                    tooltip: "Open Current Folder in Terminal (⇧⌘M)",
+                    tooltip: L10n.tr(lang, zh: "在终端中打开当前目录 (⇧⌘M)", en: "Open Current Folder in Terminal (⇧⌘M)"),
                     theme: theme
                 ) {
                     viewModel.openInTerminal()
@@ -189,7 +196,7 @@ public struct FinderPlusToolbarView: View {
                 .contextMenu {
                     let terminals = viewModel.detectedApps.filter { $0.category == .terminal }
                     ForEach(terminals) { app in
-                        Button("Open in \(app.name)") {
+                        Button(L10n.tr(lang, zh: "在 \(app.name) 中打开", en: "Open in \(app.name)")) {
                             viewModel.openInTerminal(appID: app.id)
                         }
                     }
@@ -197,7 +204,7 @@ public struct FinderPlusToolbarView: View {
 
                 toolbarIconButton(
                     symbol: "curlybraces",
-                    tooltip: "Open in Code Editor (⇧⌘E)",
+                    tooltip: L10n.tr(lang, zh: "在代码编辑器中打开 (⇧⌘E)", en: "Open in Code Editor (⇧⌘E)"),
                     theme: theme
                 ) {
                     viewModel.openInEditor()
@@ -205,24 +212,27 @@ public struct FinderPlusToolbarView: View {
                 .contextMenu {
                     let editors = viewModel.detectedApps.filter { $0.category == .editor || $0.category == .ide }
                     ForEach(editors) { app in
-                        Button("Open in \(app.name)") {
+                        Button(L10n.tr(lang, zh: "使用 \(app.name) 打开", en: "Open in \(app.name)")) {
                             viewModel.openInEditor(appID: app.id)
                         }
                     }
                 }
             }
 
-            // `0ms` `Cmd+K` Search / Command Palette Pill
+            // 1) Primary Direct-Disk File Search Pill (`🔍 搜索 ⌘F` / `🔍 Search ⌘F`) -> opens `.search` directly!
             Button {
-                viewModel.presentCommandPalette(tab: .commands)
+                viewModel.presentCommandPalette(tab: .search)
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11, weight: .medium))
-                    Text("⌘K")
+                    Text(L10n.tr(lang, zh: "搜索", en: "Search"))
                         .font(.system(size: 11, weight: .medium))
+                    Text("⌘F")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(theme.textTertiary.swiftUIColor)
                 }
-                .foregroundStyle(theme.textSecondary.swiftUIColor)
+                .foregroundStyle(theme.textPrimary.swiftUIColor)
                 .padding(.horizontal, 8)
                 .frame(height: 24)
                 .background(
@@ -235,21 +245,36 @@ public struct FinderPlusToolbarView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help("Command Palette (⌘K) • Direct-Disk Everything Search (⌘F)")
-            .contextMenu {
-                Button("Command Palette (⌘K)") {
-                    viewModel.presentCommandPalette(tab: .commands)
-                }
-                Button("Everything Search (⌘F)") {
-                    viewModel.presentCommandPalette(tab: .search)
-                }
+            .fixedSize()
+            .help(L10n.tr(lang, zh: "搜索文件与内容 (⌘F)", en: "Direct-Disk File & Content Search (⌘F)"))
+
+            // 2) Compact Command Palette Pill (`⌘K`) -> opens `.commands`!
+            Button {
+                viewModel.presentCommandPalette(tab: .commands)
+            } label: {
+                Text("⌘K")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.textSecondary.swiftUIColor)
+                    .padding(.horizontal, 6)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(theme.surfacePaneInactive.swiftUIColor)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(theme.borderSubtle.swiftUIColor, lineWidth: 1)
+                    )
             }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help(L10n.tr(lang, zh: "命令面板与快速跳转 (⌘K)", en: "Command Palette & Quick Jump (⌘K)"))
 
             // Footprints Undo History Popover (`Cmd+Y`)
             toolbarIconButton(
                 symbol: "clock.arrow.circlepath",
                 isActive: viewModel.isFootprintsPopoverPresented,
-                tooltip: "Footprints Undo History (⌘Y)",
+                tooltip: L10n.tr(lang, zh: "操作足迹历史 (⌘Y)", en: "Footprints Undo History (⌘Y)"),
                 theme: theme
             ) {
                 viewModel.isFootprintsPopoverPresented.toggle()
@@ -294,13 +319,13 @@ public struct FinderPlusToolbarView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help("Toggle Stash Shelf (⇧⌘S)")
+            .help(L10n.tr(lang, zh: "切换暂存架 (⇧⌘S)", en: "Toggle Stash Shelf (⇧⌘S)"))
 
             // Right QuickLook & Metadata Inspector Toggle (`Option+Cmd+I`)
             toolbarIconButton(
                 symbol: "sidebar.right",
                 isActive: viewModel.settings.showInspectorSidebar,
-                tooltip: "Toggle Inspector Pane (⌥⌘I)",
+                tooltip: L10n.tr(lang, zh: "切换右侧检查器 (⌥⌘I)", en: "Toggle Inspector Pane (⌥⌘I)"),
                 theme: theme
             ) {
                 var tx = Transaction()
@@ -310,10 +335,32 @@ public struct FinderPlusToolbarView: View {
                 }
             }
 
+            // 3) 1-Click Language Toggle Pill (`中` / `EN`) in `0ms`!
+            Button {
+                viewModel.toggleLanguage()
+            } label: {
+                Text(lang.shortBadge)
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(theme.textSecondary.swiftUIColor)
+                    .frame(minWidth: 24, minHeight: 22)
+                    .padding(.horizontal, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(theme.surfacePaneInactive.swiftUIColor)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(theme.borderSubtle.swiftUIColor, lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help(lang.isChinese ? "切换为英文 (Switch to English)" : "Switch to 简体中文")
+
             // Settings & Finder Replacement Control Center (`Cmd+,`)
             toolbarIconButton(
                 symbol: "gearshape",
-                tooltip: "Settings & Finder Replacement (⌘,)",
+                tooltip: L10n.tr(lang, zh: "设置与系统访达替换 (⌘,)", en: "Settings & Finder Replacement (⌘,)"),
                 theme: theme
             ) {
                 viewModel.refreshFinderReplacementStatus()
@@ -392,6 +439,7 @@ public struct FinderPlusStatusBarView: View {
         let theme = viewModel.theme
         let state = viewModel.currentPaneState
         let tab = viewModel.currentTab
+        let lang = viewModel.settings.language
         let selectedItems = viewModel.selectedItemsInActivePane
         let selectedBytes = selectedItems.reduce(Int64(0)) { sum, item in
             if item.isDirectory, let known = state.folderSizes[item.url]?.logicalBytes {
@@ -403,9 +451,15 @@ public struct FinderPlusStatusBarView: View {
         HStack(spacing: 10) {
             // 1. Item Count + Hidden Count (`tabular-nums`)
             HStack(spacing: 5) {
-                Text("\(state.displayedItems.count) item\(state.displayedItems.count == 1 ? "" : "s")")
-                    .font(.system(size: 11, weight: .regular).monospacedDigit())
-                    .foregroundStyle(theme.textSecondary.swiftUIColor)
+                Text(
+                    L10n.tr(
+                        lang,
+                        zh: "\(state.displayedItems.count) 项",
+                        en: "\(state.displayedItems.count) item\(state.displayedItems.count == 1 ? "" : "s")"
+                    )
+                )
+                .font(.system(size: 11, weight: .regular).monospacedDigit())
+                .foregroundStyle(theme.textSecondary.swiftUIColor)
 
                 if state.hiddenCount > 0 {
                     Button {
@@ -413,23 +467,37 @@ public struct FinderPlusStatusBarView: View {
                     } label: {
                         Text(
                             viewModel.settings.showHiddenFiles
-                                ? "(\(state.hiddenCount) hidden shown)"
-                                : "(+\(state.hiddenCount) hidden)"
+                                ? L10n.tr(
+                                    lang,
+                                    zh: "(已显示 \(state.hiddenCount) 隐藏)",
+                                    en: "(\(state.hiddenCount) hidden shown)"
+                                )
+                                : L10n.tr(
+                                    lang,
+                                    zh: "(+\(state.hiddenCount) 隐藏)",
+                                    en: "(+\(state.hiddenCount) hidden)"
+                                )
                         )
                         .font(.system(size: 11, weight: .regular).monospacedDigit())
                         .foregroundStyle(theme.textTertiary.swiftUIColor)
                     }
                     .buttonStyle(.plain)
-                    .help("Toggle Hidden Dotfiles (⇧⌘.)")
+                    .help(L10n.tr(lang, zh: "显示 / 隐藏点文件 (⇧⌘.)", en: "Toggle Hidden Dotfiles (⇧⌘.)"))
                 }
             }
 
             // 2. Selected Count & Byte Sum
             if !selectedItems.isEmpty {
                 statusDivider(theme: theme)
-                Text("\(selectedItems.count) selected • \(ByteSizeFormatter.format(selectedBytes))")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(theme.textPrimary.swiftUIColor)
+                Text(
+                    L10n.tr(
+                        lang,
+                        zh: "已选 \(selectedItems.count) 项 • \(ByteSizeFormatter.format(selectedBytes))",
+                        en: "\(selectedItems.count) selected • \(ByteSizeFormatter.format(selectedBytes))"
+                    )
+                )
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(theme.textPrimary.swiftUIColor)
             }
 
             // 3. Cut Pending Indicator
@@ -442,17 +510,24 @@ public struct FinderPlusStatusBarView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "scissors")
                             .font(.system(size: 10))
-                        Text("\(cutCount) cut pending ×")
+                        Text(L10n.tr(lang, zh: "待剪切 \(cutCount) ×", en: "Cut \(cutCount) ×"))
                             .font(.system(size: 11, weight: .medium).monospacedDigit())
                     }
                     .foregroundStyle(theme.accentPrimary.swiftUIColor)
                 }
                 .buttonStyle(.plain)
-                .help("Press Esc or click to cancel Cut")
+                .help(L10n.tr(lang, zh: "按 Esc 或点击取消剪切", en: "Press Esc or click to cancel Cut"))
             }
 
             // 4. Active Tag Filter Pill
             if let tagFilter = viewModel.activeTagFilter {
+                let localizedTagName: String = {
+                    if tagFilter.color != .none,
+                       tagFilter.name.caseInsensitiveCompare(tagFilter.color.displayName) == .orderedSame {
+                        return tagFilter.color.localizedName(lang)
+                    }
+                    return tagFilter.name
+                }()
                 statusDivider(theme: theme)
                 Button {
                     viewModel.setTagFilter(nil)
@@ -461,7 +536,7 @@ public struct FinderPlusStatusBarView: View {
                         Circle()
                             .fill(RGBAColor(hex: tagFilter.color.dotHex).swiftUIColor)
                             .frame(width: 7, height: 7)
-                        Text("Tag: \(tagFilter.name) ×")
+                        Text(L10n.tr(lang, zh: "标签: \(localizedTagName) ×", en: "Tag: \(localizedTagName) ×"))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(theme.textPrimary.swiftUIColor)
                     }
@@ -505,15 +580,22 @@ public struct FinderPlusStatusBarView: View {
                 }
                 .help(
                     git.isDirty
-                        ? "Git: \(git.modifiedCount) modified, \(git.stagedCount) staged, \(git.untrackedCount) untracked"
-                        : "Git working tree clean"
+                        ? L10n.tr(
+                            lang,
+                            zh: "Git: \(git.modifiedCount) 已修改, \(git.stagedCount) 已暂存, \(git.untrackedCount) 未跟踪",
+                            en: "Git: \(git.modifiedCount) modified, \(git.stagedCount) staged, \(git.untrackedCount) untracked"
+                        )
+                        : L10n.tr(lang, zh: "Git 工作区干净", en: "Git working tree clean")
                 )
                 statusDivider(theme: theme)
             }
 
             // 7. Sort & Folders-First Indicator
             Menu {
-                Toggle("Folders Always on Top", isOn: $viewModel.settings.foldersAlwaysOnTop)
+                Toggle(
+                    L10n.tr(lang, zh: "文件夹始终置顶", en: "Folders Always on Top"),
+                    isOn: $viewModel.settings.foldersAlwaysOnTop
+                )
                 Divider()
                 ForEach(SortField.allCases, id: \.self) { field in
                     Button {
@@ -521,7 +603,7 @@ public struct FinderPlusStatusBarView: View {
                         viewModel.setSortDescriptor(next)
                     } label: {
                         HStack {
-                            Text(field.displayTitle)
+                            Text(field.localizedTitle(lang))
                             if tab.sortDescriptor.field == field {
                                 Text(tab.sortDescriptor.ascending ? "▲" : "▼")
                             }
@@ -529,8 +611,11 @@ public struct FinderPlusStatusBarView: View {
                     }
                 }
             } label: {
+                let foldersFirstPrefix = viewModel.settings.foldersAlwaysOnTop
+                    ? L10n.tr(lang, zh: "文件夹置顶 • ", en: "Folders First • ")
+                    : ""
                 Text(
-                    "\(viewModel.settings.foldersAlwaysOnTop ? "Folders First • " : "")\(tab.sortDescriptor.field.displayTitle) \(tab.sortDescriptor.ascending ? "▲" : "▼")"
+                    "\(foldersFirstPrefix)\(tab.sortDescriptor.field.localizedTitle(lang)) \(tab.sortDescriptor.ascending ? "▲" : "▼")"
                 )
                 .font(.system(size: 11, weight: .regular))
                 .foregroundStyle(theme.textSecondary.swiftUIColor)
@@ -542,14 +627,20 @@ public struct FinderPlusStatusBarView: View {
             // 8. Volume Free Space
             if let vol = viewModel.activeVolumeInfo {
                 statusDivider(theme: theme)
-                Text("\(ByteSizeFormatter.format(vol.availableCapacityBytes)) free")
-                    .font(.system(size: 11, weight: .regular).monospacedDigit())
-                    .foregroundStyle(theme.textSecondary.swiftUIColor)
+                Text(
+                    L10n.tr(
+                        lang,
+                        zh: "\(ByteSizeFormatter.format(vol.availableCapacityBytes)) 可用",
+                        en: "\(ByteSizeFormatter.format(vol.availableCapacityBytes)) free"
+                    )
+                )
+                .font(.system(size: 11, weight: .regular).monospacedDigit())
+                .foregroundStyle(theme.textSecondary.swiftUIColor)
             }
 
             // 9. Live Process Physical Memory Footprint Badge (`TASK_VM_INFO` `phys_footprint`)
             statusDivider(theme: theme)
-            Text(ProcessMemorySampler.formattedFootprintBadge(bytes: viewModel.ramFootprintBytes))
+            Text(ProcessMemorySampler.formattedFootprintBadge(bytes: viewModel.ramFootprintBytes, language: lang))
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
                 .foregroundStyle(theme.textSecondary.swiftUIColor)
                 .padding(.horizontal, 6)
@@ -558,7 +649,13 @@ public struct FinderPlusStatusBarView: View {
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(theme.surfacePaneInactive.swiftUIColor)
                 )
-                .help("Live physical memory footprint sampled via Darwin TASK_VM_INFO phys_footprint")
+                .help(
+                    L10n.tr(
+                        lang,
+                        zh: "当前进程实时物理内存占用 (Darwin TASK_VM_INFO phys_footprint)",
+                        en: "Live physical memory footprint sampled via Darwin TASK_VM_INFO phys_footprint"
+                    )
+                )
         }
         .padding(.horizontal, 10)
         .frame(height: ThemeTokens.statusBarHeight)

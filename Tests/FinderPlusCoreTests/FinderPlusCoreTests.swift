@@ -145,4 +145,93 @@ struct FinderPlusCoreTests {
         )
         #expect(snapshot.items.allSatisfy { !$0.isHidden })
     }
+
+    @Test("Legacy settings.json decodes seamlessly with Chinese default language and excluded directories")
+    func legacyAppSettingsDecodingAndRoundTrip() throws {
+        // Simulate an earlier settings.json written before `language` and `excludedDirectoryNames` existed
+        let legacyJSON = """
+        {
+          "appearanceMode": "light",
+          "rowDensity": "comfortable",
+          "showHiddenFiles": true,
+          "preferredTerminalAppID": "com.apple.Terminal"
+        }
+        """
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.appearanceMode == .light)
+        #expect(decoded.rowDensity == .comfortable)
+        #expect(decoded.showHiddenFiles == true)
+        #expect(decoded.preferredTerminalAppID == "com.apple.Terminal")
+        #expect(decoded.language == .chineseSimplified)
+        #expect(decoded.excludedDirectoryNames == AppSettings.defaultExcludedDirectoryNames)
+        #expect(decoded.excludeDirectoriesInSearch == true)
+        #expect(decoded.excludeDirectoriesInFolderSizes == true)
+        #expect(decoded.normalizedExcludedDirectorySet.contains("node_modules"))
+        #expect(decoded.normalizedExcludedDirectorySet.contains(".cache"))
+        #expect(decoded.normalizedExcludedDirectorySet.contains(".git"))
+
+        // Empty JSON object also upgrades cleanly to defaults
+        let emptyDecoded = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        #expect(emptyDecoded == AppSettings.default)
+
+        // Round-trip encode/decode preserves custom exclusions & normalization
+        var custom = decoded
+        custom.language = .english
+        custom.excludedDirectoryNames = ["  node_modules/ ", ".cache", "", ".", "..", "vendor"]
+        custom.excludeDirectoriesInSearch = false
+        custom.excludeDirectoriesInFolderSizes = true
+
+        let encodedData = try JSONEncoder().encode(custom)
+        let roundTripped = try JSONDecoder().decode(AppSettings.self, from: encodedData)
+        #expect(roundTripped == custom)
+        #expect(roundTripped.normalizedExcludedDirectorySet == Set(["node_modules", ".cache", "vendor"]))
+        #expect(roundTripped.effectiveSearchExcludedDirectories.isEmpty)
+        #expect(roundTripped.effectiveFolderSizeExcludedDirectories == Set(["node_modules", ".cache", "vendor"]))
+
+        // SearchQuery defaults to defaultExcludedDirectoryNames and accepts custom sets
+        let defaultQuery = SearchQuery.parseEverythingSyntax("sub ext:swift")
+        #expect(defaultQuery.excludedDirectoryNames == Set(AppSettings.defaultExcludedDirectoryNames))
+        let customQuery = SearchQuery.parseEverythingSyntax("sub", excludedDirectoryNames: ["vendor_cache"])
+        #expect(customQuery.excludedDirectoryNames == Set(["vendor_cache"]))
+    }
+
+    @Test("AppLanguage 1-click toggling, L10n.tr, and localized display helpers cover Chinese and English")
+    func appLanguageAndLocalizationFoundation() {
+        let zh = AppLanguage.chineseSimplified
+        let en = AppLanguage.english
+
+        #expect(zh.isChinese)
+        #expect(!en.isChinese)
+        #expect(zh.toggled == .english)
+        #expect(en.toggled == .chineseSimplified)
+        #expect(zh.shortBadge == "中")
+        #expect(en.shortBadge == "EN")
+        #expect(zh.displayName(in: zh) == "简体中文")
+        #expect(en.displayName(in: zh) == "English")
+        #expect(AppLanguage.system.displayName(in: zh) == "跟随系统")
+        #expect(AppLanguage.system.displayName(in: en) == "System")
+        #expect(AppLanguage.system.resolved == .chineseSimplified || AppLanguage.system.resolved == .english)
+
+        #expect(L10n.tr(zh, zh: "排除扫描目录", en: "Excluded Scan Directories") == "排除扫描目录")
+        #expect(L10n.tr(en, zh: "排除扫描目录", en: "Excluded Scan Directories") == "Excluded Scan Directories")
+
+        #expect(DetailColumnID.name.localizedTitle(zh) == "名称")
+        #expect(DetailColumnID.name.localizedTitle(en) == "Name")
+        #expect(ViewMode.details.localizedName(zh) == "列表")
+        #expect(ViewMode.details.localizedName(en) == "Details")
+        #expect(PaneLayout.dualHorizontal.localizedName(zh).contains("双栏"))
+        #expect(PaneLayout.dualHorizontal.localizedName(en).contains("Dual Horizontal"))
+        #expect(RowDensity.compact.localizedName(zh).contains("紧凑"))
+        #expect(AppAppearanceMode.dark.localizedName(zh).contains("深色"))
+        #expect(ConflictResolution.merge.localizedName(zh) == "合并文件夹")
+        #expect(SidebarSection.favorites.localizedTitle(zh) == "个人收藏")
+        #expect(FinderTagColor.red.localizedName(zh) == "红色")
+        #expect(SearchMode.content.localizedName(zh).contains("全文"))
+        #expect(NewFileTemplate.builtInTemplates[0].localizedName(zh).contains("纯文本"))
+
+        for action in ShortcutActionID.allCases {
+            #expect(!action.localizedTitle(zh).isEmpty)
+            #expect(!action.localizedTitle(en).isEmpty)
+        }
+    }
 }

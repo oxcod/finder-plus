@@ -122,7 +122,8 @@ public struct FinderPlusRootView: View {
                             selectedItems: vm.selectedItemsInActivePane,
                             folderSizeState: vm.selectedFolderSizeStateForInspector,
                             theme: theme,
-                            services: vm.services
+                            services: vm.services,
+                            language: vm.language
                         )
                         .frame(width: vm.inspectorWidth)
                         .background(theme.surfacePaneInactive.swiftUIColor)
@@ -149,7 +150,7 @@ public struct FinderPlusRootView: View {
             VStack(alignment: .trailing, spacing: 8) {
                 Spacer()
                 if let progress = vm.activeProgress {
-                    OperationProgressHUDView(progress: progress, theme: theme)
+                    OperationProgressHUDView(progress: progress, theme: theme, language: vm.language)
                 }
                 if let undoRecord = vm.undoToastRecord {
                     UndoToastOverlayView(record: undoRecord, viewModel: vm)

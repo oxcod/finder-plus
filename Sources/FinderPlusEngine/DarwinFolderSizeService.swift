@@ -89,16 +89,56 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     private var cache: [URL: CacheEntry] = [:]
     private var accessCounter: UInt64 = 0
     private var inFlight: [URL: InFlightJob] = [:]
+    private var excludedDirectoryNames: Set<String>
 
     private var currentGeneration: UInt64 = 0
     private var invalidationHistory: [InvalidationStamp] = []
 
     public init(
         maxCacheEntries: Int = DarwinFolderSizeService.defaultMaxCacheEntries,
-        maxConcurrentWalks: Int = 6
+        maxConcurrentWalks: Int = 6,
+        excludedDirectoryNames: Set<String> = Set(AppSettings.defaultExcludedDirectoryNames)
     ) {
         self.maxCacheEntries = max(16, maxCacheEntries)
         self.limiter = WalkConcurrencyLimiter(maxConcurrent: maxConcurrentWalks)
+        self.excludedDirectoryNames = Self.normalizeExcludedDirectoryNames(excludedDirectoryNames)
+    }
+
+    private static func normalizeExcludedDirectoryNames(_ names: Set<String>) -> Set<String> {
+        var cleaned = Set<String>()
+        cleaned.reserveCapacity(names.count)
+        for raw in names {
+            let trimmed = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !trimmed.isEmpty && trimmed != "." && trimmed != ".." {
+                cleaned.insert(trimmed)
+            }
+        }
+        return cleaned
+    }
+
+    public func setExcludedDirectories(_ names: Set<String>) async {
+        let normalized = Self.normalizeExcludedDirectoryNames(names)
+        guard normalized != excludedDirectoryNames else { return }
+        excludedDirectoryNames = normalized
+
+        currentGeneration &+= 1
+        invalidationHistory.append(InvalidationStamp(
+            path: "/",
+            prefix: "/",
+            generation: currentGeneration
+        ))
+        if invalidationHistory.count > 2_048 {
+            invalidationHistory.removeFirst(invalidationHistory.count - 1_024)
+        }
+
+        for (_, job) in inFlight {
+            job.cancelToken.cancel()
+            job.task.cancel()
+        }
+        inFlight.removeAll()
+        cache.removeAll()
     }
 
     public func calculateFolderSize(at url: URL, forceRefresh: Bool) async throws -> FolderSizeInfo {
@@ -241,6 +281,11 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         var initialHits: [(URL, FolderSizeInfo)] = []
         for rawURL in directoryURLs {
             let key = normalizeKey(rawURL)
+            if excludedDirectoryNames.contains(key.lastPathComponent) {
+                // Skip spawning any recursive disk walk for excluded sibling folders (`0` disk I/O)
+                continuation.yield((rawURL, .uncalculated))
+                continue
+            }
             if var entry = cache[key] {
                 accessCounter &+= 1
                 entry.lastAccessTick = accessCounter
@@ -346,6 +391,11 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         progressHandler: (@Sendable (Int64, Int) -> Void)?
     ) async throws -> FolderSizeInfo {
         let key = normalizeKey(url)
+        let rootIsExcluded = excludedDirectoryNames.contains(key.lastPathComponent)
+
+        if !forceRefresh && rootIsExcluded {
+            return FolderSizeInfo(logicalBytes: 0, allocatedBytes: 0, fileCount: 0, directoryCount: 0)
+        }
 
         if !forceRefresh, var hit = cache[key] {
             accessCounter &+= 1
@@ -387,6 +437,10 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         let jobID = UUID()
         let startGen = currentGeneration
         let cancelToken = WalkCancellationToken()
+        // When `forceRefresh == true` AND the root URL itself is in `excludedDirectoryNames`
+        // (explicit user Get Info on `node_modules`), walk that root without self-exclusion.
+        let walkExclusions: Set<String> = (forceRefresh && rootIsExcluded) ? [] : excludedDirectoryNames
+        let shouldCacheResult = !(forceRefresh && rootIsExcluded)
         var listeners: [UUID: @Sendable (Int64, Int) -> Void] = [:]
         if let progressHandler {
             listeners[subscriberID] = progressHandler
@@ -403,6 +457,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                     do {
                         let result = try Self.walkFolderSizeSync(
                             at: key,
+                            excludedDirectoryNames: walkExclusions,
                             cancelToken: cancelToken
                         ) { partialBytes, files in
                             guard let self else { return }
@@ -444,7 +499,13 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                     )
                 }
             }
-            finishJobSuccess(key: key, jobID: jobID, startGeneration: startGen, info: info)
+            finishJobSuccess(
+                key: key,
+                jobID: jobID,
+                startGeneration: startGen,
+                info: info,
+                shouldCache: shouldCacheResult
+            )
             return info
         } catch {
             finishJobFailure(key: key, jobID: jobID)
@@ -483,12 +544,19 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         }
     }
 
-    private func finishJobSuccess(key: URL, jobID: UUID, startGeneration: UInt64, info: FolderSizeInfo) {
+    private func finishJobSuccess(
+        key: URL,
+        jobID: UUID,
+        startGeneration: UInt64,
+        info: FolderSizeInfo,
+        shouldCache: Bool = true
+    ) {
         guard let job = inFlight[key], job.id == jobID else {
             // Job was removed/invalidated or superseded by `forceRefresh`; never repopulate stale cache!
             return
         }
         inFlight.removeValue(forKey: key)
+        guard shouldCache else { return }
 
         // Verify no invalidation stamp after `startGeneration` affected `key`
         let keyPath = key.path
@@ -540,6 +608,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
 
     private static func walkFolderSizeSync(
         at rootURL: URL,
+        excludedDirectoryNames: Set<String> = [],
         cancelToken: WalkCancellationToken,
         onProgress: (Int64, Int) -> Void
     ) throws -> FolderSizeInfo {
@@ -607,6 +676,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             let subdirs = try scanSingleDirectoryForSizing(
                 directoryPath: currentDir,
                 isRoot: isRoot,
+                excludedDirectoryNames: excludedDirectoryNames,
                 attrList: &attrList,
                 buffer: buffer,
                 bufferSize: bufferSize,
@@ -637,6 +707,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     private static func scanSingleDirectoryForSizing(
         directoryPath: String,
         isRoot: Bool,
+        excludedDirectoryNames: Set<String>,
         attrList: inout attrlist,
         buffer: UnsafeMutableRawPointer,
         bufferSize: Int,
@@ -692,6 +763,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                 bufferByteLength: bufferSize,
                 entryCount: Int(count),
                 dirPrefix: dirPrefix,
+                excludedDirectoryNames: excludedDirectoryNames,
                 discoveredSubdirs: &discoveredSubdirs,
                 totalLogicalBytes: &totalLogicalBytes,
                 totalAllocatedBytes: &totalAllocatedBytes,
@@ -712,6 +784,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         bufferByteLength: Int,
         entryCount: Int,
         dirPrefix: String,
+        excludedDirectoryNames: Set<String> = [],
         discoveredSubdirs: inout [String],
         totalLogicalBytes: inout Int64,
         totalAllocatedBytes: inout Int64,
@@ -789,11 +862,14 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             cursor += 4
 
             if objType == VDIR.rawValue {
-                totalDirectories += 1
                 let childName = String(
                     decoding: UnsafeBufferPointer(start: nameBytesPtr, count: nulPos),
                     as: UTF8.self
                 )
+                if !excludedDirectoryNames.isEmpty && excludedDirectoryNames.contains(childName) {
+                    continue
+                }
+                totalDirectories += 1
                 discoveredSubdirs.append(dirPrefix + childName)
             } else if objType == VLNK.rawValue {
                 // NEVER follow symlinks (`VLNK`) or include symlink target sizes!

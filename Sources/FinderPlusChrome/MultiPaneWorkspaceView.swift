@@ -168,6 +168,7 @@ struct BrowserPaneSlotContainerView: View {
 
     var body: some View {
         let theme = viewModel.theme
+        let lang = viewModel.settings.language
         let isActive = viewModel.activeSlot == slot
         let isMultiPane = viewModel.layout != .single
         let config = viewModel.makePaneConfiguration(for: slot)
@@ -182,7 +183,8 @@ struct BrowserPaneSlotContainerView: View {
                 activeTab: activeTab,
                 isActivePane: isActive,
                 isMultiPane: isMultiPane,
-                theme: theme
+                theme: theme,
+                lang: lang
             )
 
             // 120Hz Virtualized File Browser Engine (`FinderPlusBrowserUI`) + Inline Error Guard
@@ -199,7 +201,7 @@ struct BrowserPaneSlotContainerView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 24))
                             .foregroundStyle(theme.statusDestructive.swiftUIColor)
-                        Text("Cannot Open Folder")
+                        Text(L10n.tr(lang, zh: "无法打开文件夹", en: "Cannot Open Folder"))
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(theme.textPrimary.swiftUIColor)
                         Text(errorMsg)
@@ -209,11 +211,11 @@ struct BrowserPaneSlotContainerView: View {
                             .frame(maxWidth: 360)
                         HStack(spacing: 8) {
                             if activeTab.directoryURL.standardizedFileURL.path != "/" {
-                                Button("Go to Enclosing Folder") {
+                                Button(L10n.tr(lang, zh: "返回上一级目录", en: "Go to Enclosing Folder")) {
                                     viewModel.navigateUp(in: slot)
                                 }
                             }
-                            Button("Retry") {
+                            Button(L10n.tr(lang, zh: "重试", en: "Retry")) {
                                 viewModel.reloadDirectory(in: slot, preserveSelection: false)
                             }
                             .buttonStyle(.borderedProminent)
@@ -257,7 +259,8 @@ struct BrowserPaneSlotContainerView: View {
         activeTab: PaneTabModel,
         isActivePane: Bool,
         isMultiPane: Bool,
-        theme: ThemePalette
+        theme: ThemePalette,
+        lang: AppLanguage
     ) -> some View {
         HStack(spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -299,7 +302,7 @@ struct BrowserPaneSlotContainerView: View {
                                         .frame(width: 14, height: 14)
                                 }
                                 .buttonStyle(.plain)
-                                .help("Close Tab (⌘W)")
+                                .help(L10n.tr(lang, zh: "关闭标签页 ⌘W", en: "Close Tab ⌘W"))
                             }
                         }
                         .padding(.horizontal, 8)
@@ -322,25 +325,29 @@ struct BrowserPaneSlotContainerView: View {
                                 )
                         )
                         .contextMenu {
-                            Button("New Tab") {
+                            Button(L10n.tr(lang, zh: "新建标签页", en: "New Tab")) {
                                 viewModel.createNewTab(in: slot)
                             }
-                            Button("Duplicate Tab") {
+                            Button(L10n.tr(lang, zh: "复制标签页", en: "Duplicate Tab")) {
                                 viewModel.createNewTab(in: slot, directoryURL: tab.directoryURL)
                             }
-                            Button(tab.isPinned ? "Unpin Tab" : "Pin Tab") {
+                            Button(
+                                tab.isPinned
+                                    ? L10n.tr(lang, zh: "取消固定标签页", en: "Unpin Tab")
+                                    : L10n.tr(lang, zh: "固定标签页", en: "Pin Tab")
+                            ) {
                                 viewModel.togglePinTab(id: tab.id, in: slot)
                             }
                             Divider()
-                            Button("Copy Folder Path") {
+                            Button(L10n.tr(lang, zh: "复制文件夹路径", en: "Copy Folder Path")) {
                                 viewModel.copyPOSIXPaths([tab.directoryURL])
                             }
                             if paneTabs.count > 1 {
                                 Divider()
-                                Button("Close Tab") {
+                                Button(L10n.tr(lang, zh: "关闭标签页", en: "Close Tab")) {
                                     viewModel.closeTab(id: tab.id, in: slot)
                                 }
-                                Button("Close Other Tabs") {
+                                Button(L10n.tr(lang, zh: "关闭其他标签页", en: "Close Other Tabs")) {
                                     viewModel.closeOtherTabs(keeping: tab.id, in: slot)
                                 }
                             }
@@ -358,7 +365,7 @@ struct BrowserPaneSlotContainerView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("New Tab (⌘T)")
+                    .help(L10n.tr(lang, zh: "新建标签页 ⌘T", en: "New Tab ⌘T"))
                 }
             }
 
@@ -372,7 +379,7 @@ struct BrowserPaneSlotContainerView: View {
                         .foregroundStyle(theme.accentPrimary.swiftUIColor)
 
                     TextField(
-                        "Filter…",
+                        L10n.tr(lang, zh: "筛选当前目录…", en: "Filter…"),
                         text: Binding(
                             get: { activeTab.inlineFilterText },
                             set: { viewModel.setInlineFilter($0, in: slot) }
@@ -381,7 +388,7 @@ struct BrowserPaneSlotContainerView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                     .foregroundStyle(theme.textPrimary.swiftUIColor)
-                    .frame(width: 110)
+                    .frame(width: 115)
 
                     Button {
                         viewModel.setInlineFilter("", in: slot)
@@ -392,6 +399,7 @@ struct BrowserPaneSlotContainerView: View {
                             .foregroundStyle(theme.textTertiary.swiftUIColor)
                     }
                     .buttonStyle(.plain)
+                    .help(L10n.tr(lang, zh: "清除筛选 (Esc)", en: "Clear Filter (Esc)"))
                 }
                 .padding(.horizontal, 6)
                 .frame(height: 20)

@@ -104,6 +104,7 @@ final class FinderPlusAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         MenuBarStatusController.shared.setEnabled(settings.enableMenuBarHelper)
+        MenuBarStatusController.shared.refreshLanguage(settings.language)
     }
 
     // MARK: - AppleEvent Handlers
@@ -284,7 +285,12 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
                 )
                 img?.isTemplate = true
                 button.image = img
-                button.toolTip = "FinderPlus Quick Access & Volume Manager"
+                let lang = FinderPlusAppController.shared.workspace.language
+                button.toolTip = L10n.tr(
+                    lang,
+                    zh: "FinderPlus 快捷访问与磁盘管理",
+                    en: "FinderPlus Quick Access & Volume Manager"
+                )
             }
             item.menu = statusMenu
             statusItem = item
@@ -294,20 +300,40 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
         }
     }
 
+    func refreshLanguage(_ language: AppLanguage) {
+        let lang = language.resolved
+        if let button = statusItem?.button {
+            button.toolTip = L10n.tr(
+                lang,
+                zh: "FinderPlus 快捷访问与磁盘管理",
+                en: "FinderPlus Quick Access & Volume Manager"
+            )
+        }
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let controller = FinderPlusAppController.shared
         let vm = controller.workspace
+        let lang = vm.language
+
+        if let button = statusItem?.button {
+            button.toolTip = L10n.tr(
+                lang,
+                zh: "FinderPlus 快捷访问与磁盘管理",
+                en: "FinderPlus Quick Access & Volume Manager"
+            )
+        }
 
         let statusTitle = vm.finderReplacementStatus.isFullyActive
-            ? "FinderPlus ● Default File Viewer"
+            ? L10n.tr(lang, zh: "FinderPlus ● 默认文件管理器", en: "FinderPlus ● Default File Viewer")
             : "FinderPlus"
         let headerItem = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
         headerItem.isEnabled = false
         menu.addItem(headerItem)
 
         let summonItem = NSMenuItem(
-            title: "Show FinderPlus",
+            title: L10n.tr(lang, zh: "打开 FinderPlus", en: "Open FinderPlus"),
             action: #selector(handleShowFinderPlus),
             keyEquivalent: " "
         )
@@ -318,11 +344,16 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         // Quick-Open Favorites Submenu
-        let favParent = NSMenuItem(title: "Favorites", action: nil, keyEquivalent: "")
-        let favSubmenu = NSMenu(title: "Favorites")
+        let favTitle = SidebarSection.favorites.localizedTitle(lang)
+        let favParent = NSMenuItem(title: favTitle, action: nil, keyEquivalent: "")
+        let favSubmenu = NSMenu(title: favTitle)
         for fav in (SidebarItem.defaultFavorites() + vm.customFavorites) {
             guard let url = fav.url else { continue }
-            let item = NSMenuItem(title: fav.title, action: #selector(handleOpenFavoriteURL(_:)), keyEquivalent: "")
+            let item = NSMenuItem(
+                title: fav.localizedTitle(lang),
+                action: #selector(handleOpenFavoriteURL(_:)),
+                keyEquivalent: ""
+            )
             item.representedObject = url
             item.target = self
             favSubmenu.addItem(item)
@@ -332,8 +363,9 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
 
         // Saved Workspaces Submenu
         if !vm.savedWorkspaces.isEmpty {
-            let wsParent = NSMenuItem(title: "Saved Workspaces", action: nil, keyEquivalent: "")
-            let wsSubmenu = NSMenu(title: "Saved Workspaces")
+            let wsTitle = L10n.tr(lang, zh: "已保存工作区", en: "Saved Workspaces")
+            let wsParent = NSMenuItem(title: wsTitle, action: nil, keyEquivalent: "")
+            let wsSubmenu = NSMenu(title: wsTitle)
             for ws in vm.savedWorkspaces {
                 let item = NSMenuItem(title: ws.name, action: #selector(handleOpenSavedWorkspace(_:)), keyEquivalent: "")
                 item.representedObject = ws.id
@@ -347,13 +379,22 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
         // Mounted Volumes & 1-Click Safe Eject
         if !vm.volumes.isEmpty {
             menu.addItem(.separator())
-            let volHeader = NSMenuItem(title: "Mounted Volumes", action: nil, keyEquivalent: "")
+            let volHeader = NSMenuItem(
+                title: L10n.tr(lang, zh: "已挂载磁盘与宗卷", en: "Mounted Volumes"),
+                action: nil,
+                keyEquivalent: ""
+            )
             volHeader.isEnabled = false
             menu.addItem(volHeader)
 
             for vol in vm.volumes {
+                let freeLabel = L10n.tr(
+                    lang,
+                    zh: "\(ByteSizeFormatter.format(vol.availableCapacityBytes)) 可用",
+                    en: "\(ByteSizeFormatter.format(vol.availableCapacityBytes)) free"
+                )
                 let openVol = NSMenuItem(
-                    title: "\(vol.name) (\(ByteSizeFormatter.format(vol.availableCapacityBytes)) free)",
+                    title: "\(vol.name) (\(freeLabel))",
                     action: #selector(handleOpenFavoriteURL(_:)),
                     keyEquivalent: ""
                 )
@@ -363,7 +404,7 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
 
                 if vol.isEjectable || vol.isRemovable {
                     let ejectItem = NSMenuItem(
-                        title: "  ⏏ Eject \(vol.name)",
+                        title: L10n.tr(lang, zh: "  ⏏ 弹出移动磁盘: \(vol.name)", en: "  ⏏ Eject \(vol.name)"),
                         action: #selector(handleEjectVolume(_:)),
                         keyEquivalent: ""
                     )
@@ -376,8 +417,16 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        let toggleLangItem = NSMenuItem(
+            title: L10n.tr(lang, zh: "切换语言: 简体中文 / English", en: "Switch Language: 简体中文 / English"),
+            action: #selector(handleToggleLanguage),
+            keyEquivalent: ""
+        )
+        toggleLangItem.target = self
+        menu.addItem(toggleLangItem)
+
         let settingsItem = NSMenuItem(
-            title: "Settings & Finder Replacement…",
+            title: L10n.tr(lang, zh: "设置与系统访达替换…", en: "Settings & Finder Replacement…"),
             action: #selector(handleOpenSettings),
             keyEquivalent: ","
         )
@@ -386,7 +435,7 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
 
         // Emergency Atomic Rollback
         let restoreItem = NSMenuItem(
-            title: "Emergency: Restore Apple Finder",
+            title: L10n.tr(lang, zh: "紧急回滚：恢复苹果原生访达", en: "Emergency: Restore Apple Finder"),
             action: #selector(handleEmergencyRestoreAppleFinder),
             keyEquivalent: ""
         )
@@ -396,7 +445,7 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
-            title: "Quit FinderPlus",
+            title: L10n.tr(lang, zh: "退出 FinderPlus", en: "Quit FinderPlus"),
             action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
         )
@@ -424,6 +473,10 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
     @objc private func handleEjectVolume(_ sender: NSMenuItem) {
         guard let mountPoint = sender.representedObject as? URL else { return }
         FinderPlusAppController.shared.workspace.ejectVolume(mountPoint)
+    }
+
+    @objc private func handleToggleLanguage() {
+        FinderPlusAppController.shared.workspace.toggleLanguage()
     }
 
     @objc private func handleOpenSettings() {

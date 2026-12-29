@@ -4,6 +4,19 @@ import ObjectiveC
 import UniformTypeIdentifiers
 import FinderPlusCore
 
+// MARK: - FinderTag Localized Display Helper
+
+extension FinderTag {
+    func localizedDisplayName(_ lang: AppLanguage) -> String {
+        guard color != .none else { return name }
+        if name.caseInsensitiveCompare(color.displayName) == .orderedSame
+            || name == color.localizedName(.chineseSimplified) {
+            return color.localizedName(lang)
+        }
+        return name
+    }
+}
+
 // MARK: - 120Hz Cached Tabular Date Formatter
 
 @MainActor
@@ -15,10 +28,17 @@ enum TabularDateFormatter {
         return df
     }()
 
-    private static let sameYearFormatter: DateFormatter = {
+    private static let sameYearEnFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "MMM dd, HH:mm"
+        return df
+    }()
+
+    private static let sameYearZhFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "MM月dd日 HH:mm"
         return df
     }()
 
@@ -36,21 +56,25 @@ enum TabularDateFormatter {
         return df
     }()
 
-    static func compactString(for date: Date) -> String {
+    static func compactString(for date: Date, lang: AppLanguage = .chineseSimplified) -> String {
         if date == .distantPast || date == .distantFuture {
             return "—"
         }
         let calendar = Calendar.current
         if calendar.isDateInToday(date) {
-            return "Today, \(timeFormatter.string(from: date))"
+            let t = timeFormatter.string(from: date)
+            return L10n.tr(lang, zh: "今天 \(t)", en: "Today, \(t)")
         }
         if calendar.isDateInYesterday(date) {
-            return "Yesterday, \(timeFormatter.string(from: date))"
+            let t = timeFormatter.string(from: date)
+            return L10n.tr(lang, zh: "昨天 \(t)", en: "Yesterday, \(t)")
         }
         let nowYear = calendar.component(.year, from: Date())
         let dateYear = calendar.component(.year, from: date)
         if nowYear == dateYear {
-            return sameYearFormatter.string(from: date)
+            return lang.isChinese
+                ? sameYearZhFormatter.string(from: date)
+                : sameYearEnFormatter.string(from: date)
         }
         return fullCompactFormatter.string(from: date)
     }
@@ -859,7 +883,8 @@ enum BrowserContextMenuBuilder {
         services: FinderPlusServices,
         callbacks: BrowserPaneCallbacks
     ) -> NSMenu {
-        let menu = NSMenu(title: "FinderPlus Context")
+        let lang = configuration.settings.language.resolved
+        let menu = NSMenu(title: L10n.tr(lang, zh: "操作菜单", en: "FinderPlus Context"))
         menu.autoenablesItems = false
         let targetBag = ClosureMenuTarget()
         objc_setAssociatedObject(menu, &actionBagKey, targetBag, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -910,7 +935,7 @@ enum BrowserContextMenuBuilder {
         if !isBackgroundMenu {
             // Open & Quick Look
             addItem(
-                (singleItem?.isDirectory == true && singleItem?.isPackage == false) ? "Open Folder" : "Open",
+                L10n.tr(lang, zh: "打开", en: "Open"),
                 symbol: "arrow.up.forward.app",
                 keyEquivalent: "\r",
                 modifiers: []
@@ -920,7 +945,7 @@ enum BrowserContextMenuBuilder {
 
             if let singleItem, singleItem.isDirectory && !singleItem.isPackage {
                 addItem(
-                    "Open in New Tab",
+                    L10n.tr(lang, zh: "在新标签页中打开", en: "Open in New Tab"),
                     symbol: "plus.square.on.square",
                     keyEquivalent: "\r",
                     modifiers: [.command, .shift]
@@ -930,7 +955,7 @@ enum BrowserContextMenuBuilder {
             }
 
             addItem(
-                "Quick Look",
+                L10n.tr(lang, zh: "快速预览", en: "Quick Look"),
                 symbol: "eye",
                 keyEquivalent: " ",
                 modifiers: []
@@ -943,7 +968,10 @@ enum BrowserContextMenuBuilder {
 
         // Open in Terminal (1-click default + submenu of all detected terminals)
         let defaultTerminal = terminals.first(where: { $0.id == configuration.settings.preferredTerminalAppID }) ?? terminals.first
-        let terminalLabel = defaultTerminal.map { "Open in \($0.name)" } ?? "Open in Terminal"
+        let openInTerminalGeneric = L10n.tr(lang, zh: "在终端中打开", en: "Open in Terminal")
+        let terminalLabel = defaultTerminal.map {
+            L10n.tr(lang, zh: "在 \($0.name) 中打开", en: "Open in \($0.name)")
+        } ?? openInTerminalGeneric
         addItem(
             terminalLabel,
             symbol: "terminal",
@@ -954,10 +982,14 @@ enum BrowserContextMenuBuilder {
         }
 
         if terminals.count > 1 {
-            let termSub = NSMenu(title: "Open in Terminal With")
+            let termSub = NSMenu(title: openInTerminalGeneric)
             termSub.autoenablesItems = false
             for app in terminals {
-                let subItem = NSMenuItem(title: app.name, action: nil, keyEquivalent: "")
+                let subItem = NSMenuItem(
+                    title: L10n.tr(lang, zh: "在 \(app.name) 中打开", en: "Open in \(app.name)"),
+                    action: nil,
+                    keyEquivalent: ""
+                )
                 if let bundleURL = app.appBundleURL {
                     let icon = NSWorkspace.shared.icon(forFile: bundleURL.path)
                     icon.size = NSSize(width: 16, height: 16)
@@ -968,7 +1000,7 @@ enum BrowserContextMenuBuilder {
                 }
                 termSub.addItem(subItem)
             }
-            let holder = NSMenuItem(title: "Open in Terminal With", action: nil, keyEquivalent: "")
+            let holder = NSMenuItem(title: openInTerminalGeneric, action: nil, keyEquivalent: "")
             holder.image = NSImage(systemSymbolName: "chevron.right.square", accessibilityDescription: nil)
             holder.submenu = termSub
             menu.addItem(holder)
@@ -976,7 +1008,10 @@ enum BrowserContextMenuBuilder {
 
         // Open in Editor (1-click default + submenu of all detected editors & IDEs)
         let defaultEditor = editors.first(where: { $0.id == configuration.settings.preferredEditorAppID }) ?? editors.first
-        let editorLabel = defaultEditor.map { "Open in \($0.name)" } ?? "Open in Editor"
+        let openInEditorGeneric = L10n.tr(lang, zh: "在编辑器中打开", en: "Open in Editor")
+        let editorLabel = defaultEditor.map {
+            L10n.tr(lang, zh: "在 \($0.name) 中打开", en: "Open in \($0.name)")
+        } ?? openInEditorGeneric
         addItem(
             editorLabel,
             symbol: "curlybraces.square",
@@ -987,10 +1022,14 @@ enum BrowserContextMenuBuilder {
         }
 
         if editors.count > 1 {
-            let editorSub = NSMenu(title: "Open in Editor With")
+            let editorSub = NSMenu(title: openInEditorGeneric)
             editorSub.autoenablesItems = false
             for app in editors {
-                let subItem = NSMenuItem(title: app.name, action: nil, keyEquivalent: "")
+                let subItem = NSMenuItem(
+                    title: L10n.tr(lang, zh: "在 \(app.name) 中打开", en: "Open in \(app.name)"),
+                    action: nil,
+                    keyEquivalent: ""
+                )
                 if let bundleURL = app.appBundleURL {
                     let icon = NSWorkspace.shared.icon(forFile: bundleURL.path)
                     icon.size = NSSize(width: 16, height: 16)
@@ -1001,7 +1040,7 @@ enum BrowserContextMenuBuilder {
                 }
                 editorSub.addItem(subItem)
             }
-            let holder = NSMenuItem(title: "Open in Editor With", action: nil, keyEquivalent: "")
+            let holder = NSMenuItem(title: openInEditorGeneric, action: nil, keyEquivalent: "")
             holder.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: nil)
             holder.submenu = editorSub
             menu.addItem(holder)
@@ -1009,9 +1048,9 @@ enum BrowserContextMenuBuilder {
 
         menu.addItem(.separator())
 
-        // New Folder & New File > Templates
+        // New Folder & New File from Template
         addItem(
-            "New Folder",
+            L10n.tr(lang, zh: "新建文件夹…", en: "New Folder…"),
             symbol: "folder.badge.plus",
             keyEquivalent: "n",
             modifiers: [.command, .shift]
@@ -1019,18 +1058,20 @@ enum BrowserContextMenuBuilder {
             callbacks.onRequestNewFolder(configuration.directoryURL)
         }
 
-        let newFileSub = NSMenu(title: "New File")
+        let newFileMenuTitle = L10n.tr(lang, zh: "从模板新建文件", en: "New File")
+        let newFileSub = NSMenu(title: newFileMenuTitle)
         newFileSub.autoenablesItems = false
         for template in NewFileTemplate.builtInTemplates {
-            let tItem = NSMenuItem(title: template.displayName, action: nil, keyEquivalent: "")
-            tItem.image = NSImage(systemSymbolName: template.sfSymbol, accessibilityDescription: template.displayName)
+            let templateTitle = template.localizedName(lang)
+            let tItem = NSMenuItem(title: templateTitle, action: nil, keyEquivalent: "")
+            tItem.image = NSImage(systemSymbolName: template.sfSymbol, accessibilityDescription: templateTitle)
             targetBag.bind(tItem) {
                 callbacks.onRequestNewFile(configuration.directoryURL, template)
             }
             newFileSub.addItem(tItem)
         }
-        let newFileHolder = NSMenuItem(title: "New File", action: nil, keyEquivalent: "")
-        newFileHolder.image = NSImage(systemSymbolName: "doc.badge.plus", accessibilityDescription: "New File")
+        let newFileHolder = NSMenuItem(title: newFileMenuTitle, action: nil, keyEquivalent: "")
+        newFileHolder.image = NSImage(systemSymbolName: "doc.badge.plus", accessibilityDescription: newFileMenuTitle)
         newFileHolder.submenu = newFileSub
         menu.addItem(newFileHolder)
 
@@ -1038,23 +1079,48 @@ enum BrowserContextMenuBuilder {
 
         // Clipboard: Cut, Copy, Paste, Move Items Here, Duplicate
         if !isBackgroundMenu {
-            addItem("Cut", symbol: "scissors", keyEquivalent: "x", modifiers: [.command]) {
+            addItem(
+                L10n.tr(lang, zh: "剪切", en: "Cut"),
+                symbol: "scissors",
+                keyEquivalent: "x",
+                modifiers: [.command]
+            ) {
                 callbacks.onClipboardAction(.cut, targetURLs)
             }
-            addItem("Copy", symbol: "doc.on.doc", keyEquivalent: "c", modifiers: [.command]) {
+            addItem(
+                L10n.tr(lang, zh: "复制", en: "Copy"),
+                symbol: "doc.on.doc",
+                keyEquivalent: "c",
+                modifiers: [.command]
+            ) {
                 callbacks.onClipboardAction(.copy, targetURLs)
             }
         }
 
-        addItem("Paste", symbol: "doc.on.clipboard", keyEquivalent: "v", modifiers: [.command]) {
+        addItem(
+            L10n.tr(lang, zh: "粘贴", en: "Paste"),
+            symbol: "doc.on.clipboard",
+            keyEquivalent: "v",
+            modifiers: [.command]
+        ) {
             callbacks.onPasteRequest(pasteDirectory, false)
         }
-        addItem("Move Items Here", symbol: "arrow.right.doc.on.clipboard", keyEquivalent: "v", modifiers: [.command, .option]) {
+        addItem(
+            L10n.tr(lang, zh: "移动到此处", en: "Move Items Here"),
+            symbol: "arrow.right.doc.on.clipboard",
+            keyEquivalent: "v",
+            modifiers: [.command, .option]
+        ) {
             callbacks.onPasteRequest(pasteDirectory, true)
         }
 
         if !isBackgroundMenu {
-            addItem("Duplicate", symbol: "plus.square.on.square", keyEquivalent: "d", modifiers: [.command]) {
+            addItem(
+                L10n.tr(lang, zh: "创建副本", en: "Duplicate"),
+                symbol: "plus.square.on.square",
+                keyEquivalent: "d",
+                modifiers: [.command]
+            ) {
                 callbacks.onRequestDuplicate(targetURLs)
             }
 
@@ -1063,7 +1129,7 @@ enum BrowserContextMenuBuilder {
             // Rename, Batch Rename, Add to Stash Shelf
             let f2Char = String(UnicodeScalar(NSF2FunctionKey)!)
             addItem(
-                "Rename",
+                L10n.tr(lang, zh: "重命名", en: "Rename"),
                 symbol: "character.cursor.ibeam",
                 keyEquivalent: f2Char,
                 modifiers: [],
@@ -1075,7 +1141,7 @@ enum BrowserContextMenuBuilder {
             }
 
             addItem(
-                "Batch Rename…",
+                L10n.tr(lang, zh: "批量重命名…", en: "Batch Rename…"),
                 symbol: "text.badge.checkmark",
                 keyEquivalent: "r",
                 modifiers: [.command, .shift]
@@ -1084,7 +1150,7 @@ enum BrowserContextMenuBuilder {
             }
 
             addItem(
-                "Add to Stash Shelf",
+                L10n.tr(lang, zh: "加入暂存架", en: "Add to Stash Shelf"),
                 symbol: "tray.and.arrow.down",
                 keyEquivalent: "s",
                 modifiers: [.command, .shift]
@@ -1095,23 +1161,30 @@ enum BrowserContextMenuBuilder {
             menu.addItem(.separator())
 
             // Compress > (.zip, .tar.gz, .7z) & Extract Here
-            let compressSub = NSMenu(title: "Compress")
+            let compressMenuTitle = L10n.tr(lang, zh: "压缩为", en: "Compress")
+            let compressSub = NSMenu(title: compressMenuTitle)
             compressSub.autoenablesItems = false
             for format in [ArchiveFormat.zip, .tarGz, .sevenZip] {
-                let cItem = NSMenuItem(title: format.displayName, action: nil, keyEquivalent: "")
-                cItem.image = NSImage(systemSymbolName: "doc.zipper", accessibilityDescription: format.displayName)
+                let formatTitle = format.localizedName(lang)
+                let cItem = NSMenuItem(title: formatTitle, action: nil, keyEquivalent: "")
+                cItem.image = NSImage(systemSymbolName: "doc.zipper", accessibilityDescription: formatTitle)
                 targetBag.bind(cItem) {
                     callbacks.onRequestArchiveCreate(targetURLs, format)
                 }
                 compressSub.addItem(cItem)
             }
-            let compressHolder = NSMenuItem(title: "Compress", action: nil, keyEquivalent: "")
-            compressHolder.image = NSImage(systemSymbolName: "archivebox", accessibilityDescription: "Compress")
+            let compressHolder = NSMenuItem(title: compressMenuTitle, action: nil, keyEquivalent: "")
+            compressHolder.image = NSImage(systemSymbolName: "archivebox", accessibilityDescription: compressMenuTitle)
             compressHolder.submenu = compressSub
             menu.addItem(compressHolder)
 
             if let singleItem, !singleItem.isDirectory, services.archive.isSupportedArchive(singleItem.url) {
-                addItem("Extract Here", symbol: "archivebox.circle", keyEquivalent: "", modifiers: []) {
+                addItem(
+                    L10n.tr(lang, zh: "解压到此处", en: "Extract Here"),
+                    symbol: "archivebox.circle",
+                    keyEquivalent: "",
+                    modifiers: []
+                ) {
                     callbacks.onRequestArchiveExtract(singleItem.url)
                 }
             }
@@ -1122,7 +1195,7 @@ enum BrowserContextMenuBuilder {
         // Copy POSIX Path
         let copyTargets = isBackgroundMenu ? [configuration.directoryURL] : targetURLs
         addItem(
-            "Copy POSIX Path",
+            L10n.tr(lang, zh: "复制路径", en: "Copy POSIX Path"),
             symbol: "link",
             keyEquivalent: "c",
             modifiers: [.command, .option]
@@ -1133,14 +1206,23 @@ enum BrowserContextMenuBuilder {
         if !isBackgroundMenu {
             // Checksums > (SHA-256, SHA-512, MD5, CRC32) for single non-directory file
             if let singleItem, !singleItem.isDirectory {
-                let checksumSub = NSMenu(title: "Checksums")
+                let checksumMenuTitle = L10n.tr(lang, zh: "计算校验和", en: "Checksums")
+                let checksumSub = NSMenu(title: checksumMenuTitle)
                 checksumSub.autoenablesItems = false
                 for algorithm in [ChecksumAlgorithm.sha256, .sha512, .md5, .crc32] {
-                    let csItem = NSMenuItem(title: "Copy \(algorithm.rawValue)", action: nil, keyEquivalent: "")
-                    csItem.image = NSImage(systemSymbolName: "number.square", accessibilityDescription: algorithm.rawValue)
+                    let alg = algorithm.rawValue
+                    let csTitle = L10n.tr(lang, zh: "复制 \(alg)", en: "Copy \(alg)")
+                    let csItem = NSMenuItem(title: csTitle, action: nil, keyEquivalent: "")
+                    csItem.image = NSImage(systemSymbolName: "number.square", accessibilityDescription: alg)
                     let fileURL = singleItem.url
                     targetBag.bind(csItem) {
-                        callbacks.onStatusMessage("Computing \(algorithm.rawValue) for \(fileURL.lastPathComponent)…")
+                        callbacks.onStatusMessage(
+                            L10n.tr(
+                                lang,
+                                zh: "正在计算 \(fileURL.lastPathComponent) 的 \(alg)…",
+                                en: "Calculating \(alg) for \(fileURL.lastPathComponent)…"
+                            )
+                        )
                         Task { @MainActor in
                             do {
                                 let result = try await services.fileOperations.computeChecksum(
@@ -1149,22 +1231,35 @@ enum BrowserContextMenuBuilder {
                                 )
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(result.hexDigest, forType: .string)
-                                callbacks.onStatusMessage("\(algorithm.rawValue) copied: \(result.hexDigest.prefix(16))…")
+                                callbacks.onStatusMessage(
+                                    L10n.tr(
+                                        lang,
+                                        zh: "已复制 \(alg) 校验和: \(result.hexDigest.prefix(16))…",
+                                        en: "Copied \(alg): \(result.hexDigest.prefix(16))…"
+                                    )
+                                )
                             } catch {
-                                callbacks.onStatusMessage("Checksum failed: \(error.localizedDescription)")
+                                callbacks.onStatusMessage(
+                                    L10n.tr(
+                                        lang,
+                                        zh: "校验和计算失败: \(error.localizedDescription)",
+                                        en: "Checksum failed: \(error.localizedDescription)"
+                                    )
+                                )
                             }
                         }
                     }
                     checksumSub.addItem(csItem)
                 }
-                let checksumHolder = NSMenuItem(title: "Checksums", action: nil, keyEquivalent: "")
-                checksumHolder.image = NSImage(systemSymbolName: "checkmark.shield", accessibilityDescription: "Checksums")
+                let checksumHolder = NSMenuItem(title: checksumMenuTitle, action: nil, keyEquivalent: "")
+                checksumHolder.image = NSImage(systemSymbolName: "checkmark.shield", accessibilityDescription: checksumMenuTitle)
                 checksumHolder.submenu = checksumSub
                 menu.addItem(checksumHolder)
             }
 
             // Tags > (toggle FinderTagColor + Clear Tags)
-            let tagsSub = NSMenu(title: "Tags")
+            let tagsMenuTitle = L10n.tr(lang, zh: "标签", en: "Tags")
+            let tagsSub = NSMenu(title: tagsMenuTitle)
             tagsSub.autoenablesItems = false
             let colorOrder: [FinderTagColor] = [.red, .orange, .yellow, .green, .blue, .purple, .gray]
             for color in colorOrder {
@@ -1174,7 +1269,8 @@ enum BrowserContextMenuBuilder {
                 let hasColorSome = targetItems.contains { item in
                     item.finderTags.contains { $0.color == color }
                 }
-                let tagItem = NSMenuItem(title: color.displayName, action: nil, keyEquivalent: "")
+                let localizedColorTitle = color.localizedName(lang)
+                let tagItem = NSMenuItem(title: localizedColorTitle, action: nil, keyEquivalent: "")
                 tagItem.state = shouldRemove ? .on : (hasColorSome ? .mixed : .off)
                 tagItem.image = makeTagSwatchImage(color: color)
                 targetBag.bind(tagItem) {
@@ -1184,7 +1280,7 @@ enum BrowserContextMenuBuilder {
                         if shouldRemove {
                             perItemTags.removeAll { $0.color == color }
                         } else if !perItemTags.contains(where: { $0.color == color }) {
-                            perItemTags.append(FinderTag(name: color.displayName, color: color))
+                            perItemTags.append(FinderTag(name: localizedColorTitle, color: color))
                         }
                         callbacks.onRequestSetTags([item.url], perItemTags)
                     }
@@ -1192,15 +1288,19 @@ enum BrowserContextMenuBuilder {
                 tagsSub.addItem(tagItem)
             }
             tagsSub.addItem(.separator())
-            let clearItem = NSMenuItem(title: "Clear Tags", action: nil, keyEquivalent: "")
+            let clearItem = NSMenuItem(
+                title: L10n.tr(lang, zh: "清除标签", en: "Clear Tags"),
+                action: nil,
+                keyEquivalent: ""
+            )
             clearItem.isEnabled = targetItems.contains { !$0.finderTags.isEmpty }
             targetBag.bind(clearItem) {
                 callbacks.onRequestSetTags(targetURLs, [])
             }
             tagsSub.addItem(clearItem)
 
-            let tagsHolder = NSMenuItem(title: "Tags", action: nil, keyEquivalent: "")
-            tagsHolder.image = NSImage(systemSymbolName: "tag", accessibilityDescription: "Tags")
+            let tagsHolder = NSMenuItem(title: tagsMenuTitle, action: nil, keyEquivalent: "")
+            tagsHolder.image = NSImage(systemSymbolName: "tag", accessibilityDescription: tagsMenuTitle)
             tagsHolder.submenu = tagsSub
             menu.addItem(tagsHolder)
         }
@@ -1209,7 +1309,12 @@ enum BrowserContextMenuBuilder {
 
         // Reveal in Apple Finder & Get Info
         let revealTargets = isBackgroundMenu ? [configuration.directoryURL] : targetURLs
-        addItem("Reveal in Apple Finder", symbol: "macwindow", keyEquivalent: "", modifiers: []) {
+        addItem(
+            L10n.tr(lang, zh: "在原生访达中显示", en: "Reveal in Apple Finder"),
+            symbol: "macwindow",
+            keyEquivalent: "",
+            modifiers: []
+        ) {
             Task {
                 await services.externalApps.revealInAppleFinder(urls: revealTargets)
             }
@@ -1218,7 +1323,12 @@ enum BrowserContextMenuBuilder {
         let infoItems = isBackgroundMenu
             ? [FileItem(url: configuration.directoryURL, isDirectory: true)]
             : targetItems
-        addItem("Get Info", symbol: "info.circle", keyEquivalent: "i", modifiers: [.command]) {
+        addItem(
+            L10n.tr(lang, zh: "显示简介", en: "Get Info"),
+            symbol: "info.circle",
+            keyEquivalent: "i",
+            modifiers: [.command]
+        ) {
             callbacks.onRequestShowInfo(infoItems)
         }
 
@@ -1227,7 +1337,7 @@ enum BrowserContextMenuBuilder {
 
             let backspaceChar = String(UnicodeScalar(NSBackspaceCharacter)!)
             addItem(
-                "Move to Trash",
+                L10n.tr(lang, zh: "移到废纸篓", en: "Move to Trash"),
                 symbol: "trash",
                 keyEquivalent: backspaceChar,
                 modifiers: [.command]
@@ -1236,7 +1346,7 @@ enum BrowserContextMenuBuilder {
             }
 
             addItem(
-                "Delete Permanently…",
+                L10n.tr(lang, zh: "彻底删除…", en: "Delete Permanently…"),
                 symbol: "trash.slash",
                 keyEquivalent: backspaceChar,
                 modifiers: [.command, .option]

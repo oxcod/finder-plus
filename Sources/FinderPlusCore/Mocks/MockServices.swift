@@ -32,12 +32,26 @@ public struct MockDirectoryScanner: DirectoryScannerProtocol {
 
 public actor MockFolderSizeService: FolderSizeServiceProtocol {
     private var cache: [URL: FolderSizeInfo]
+    private var excludedDirectoryNames: Set<String>
 
-    public init(seed: [URL: FolderSizeInfo] = [:]) {
+    public init(
+        seed: [URL: FolderSizeInfo] = [:],
+        excludedDirectoryNames: Set<String> = Set(AppSettings.defaultExcludedDirectoryNames)
+    ) {
         self.cache = seed
+        self.excludedDirectoryNames = excludedDirectoryNames
+    }
+
+    public func setExcludedDirectories(_ names: Set<String>) async {
+        guard excludedDirectoryNames != names else { return }
+        excludedDirectoryNames = names
+        cache.removeAll()
     }
 
     public func calculateFolderSize(at url: URL, forceRefresh: Bool) async throws -> FolderSizeInfo {
+        if !forceRefresh, excludedDirectoryNames.contains(url.standardizedFileURL.lastPathComponent) {
+            return FolderSizeInfo(logicalBytes: 0, allocatedBytes: 0, fileCount: 0, directoryCount: 0)
+        }
         if !forceRefresh, let hit = cache[url.standardizedFileURL] {
             return hit
         }
@@ -51,14 +65,25 @@ public actor MockFolderSizeService: FolderSizeServiceProtocol {
         maxSiblingHint: Int64
     ) -> AsyncStream<(URL, FolderSizeState)> {
         AsyncStream { continuation in
-            let maxBytes = max(maxSiblingHint, 2_097_152)
-            for (idx, url) in directoryURLs.enumerated() {
-                let bytes = Int64((idx + 1) * 524_288)
-                let info = FolderSizeInfo(logicalBytes: bytes, allocatedBytes: bytes, fileCount: 12, directoryCount: 2)
-                continuation.yield((url, .ready(from: info, maxSiblingBytes: maxBytes)))
+            Task {
+                let excluded = await self.currentExcludedDirectoryNames()
+                let maxBytes = max(maxSiblingHint, 2_097_152)
+                for (idx, url) in directoryURLs.enumerated() {
+                    if excluded.contains(url.standardizedFileURL.lastPathComponent) {
+                        continuation.yield((url, .uncalculated))
+                    } else {
+                        let bytes = Int64((idx + 1) * 524_288)
+                        let info = FolderSizeInfo(logicalBytes: bytes, allocatedBytes: bytes, fileCount: 12, directoryCount: 2)
+                        continuation.yield((url, .ready(from: info, maxSiblingBytes: maxBytes)))
+                    }
+                }
+                continuation.finish()
             }
-            continuation.finish()
         }
+    }
+
+    private func currentExcludedDirectoryNames() -> Set<String> {
+        excludedDirectoryNames
     }
 
     public func cachedSize(for url: URL) async -> FolderSizeState {

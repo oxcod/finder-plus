@@ -4,6 +4,31 @@ import Foundation
 import SwiftUI
 import FinderPlusCore
 
+/// Shared `@MainActor` live language bridge allowing sibling browser views (such as `QuickLookInspectorView`)
+/// to reactively switch between `简体中文` and `English` in `0ms` without breaking 4-argument caller signatures.
+@MainActor
+public final class BrowserUILanguageStore: ObservableObject {
+    public static let shared = BrowserUILanguageStore()
+
+    @Published public var language: AppLanguage
+
+    private init() {
+        if let raw = UserDefaults.standard.string(forKey: "FinderPlusActiveLanguage"),
+           let stored = AppLanguage(rawValue: raw) {
+            self.language = stored.resolved
+        } else {
+            self.language = AppSettings.default.language.resolved
+        }
+    }
+
+    public func sync(_ next: AppLanguage) {
+        let resolved = next.resolved
+        if language != resolved {
+            language = resolved
+        }
+    }
+}
+
 @MainActor
 private final class BrowserPaneLocalUIState: ObservableObject {
     @Published var isFilterBarExplicitlyOpen: Bool = false
@@ -34,6 +59,10 @@ public struct FileBrowserPaneView: View {
         self.callbacks = callbacks
     }
 
+    private var lang: AppLanguage {
+        configuration.settings.language.resolved
+    }
+
     private var isFilterBarVisible: Bool {
         localState.isFilterBarExplicitlyOpen || !configuration.inlineFilterText.isEmpty
     }
@@ -44,6 +73,7 @@ public struct FileBrowserPaneView: View {
                 InlineFilterBarView(
                     query: configuration.inlineFilterText,
                     matchCount: configuration.items.count,
+                    lang: lang,
                     theme: configuration.theme,
                     focusGeneration: localState.filterFocusGeneration,
                     onActivatePane: callbacks.onActivatePane,
@@ -76,6 +106,9 @@ public struct FileBrowserPaneView: View {
                 : configuration.theme.surfacePaneInactive
             ).swiftUIColor
         )
+        .onChange(of: configuration.settings.language, initial: true) { _, nextLanguage in
+            BrowserUILanguageStore.shared.sync(nextLanguage)
+        }
         .onChange(of: configuration.directoryURL) { _, _ in
             if configuration.inlineFilterText.isEmpty {
                 localState.isFilterBarExplicitlyOpen = false
@@ -123,27 +156,39 @@ public struct FileBrowserPaneView: View {
             if configuration.isLoading {
                 ProgressView()
                     .controlSize(.small)
-                Text("Scanning directory…")
+                Text(L10n.tr(lang, zh: "正在扫描目录…", en: "Scanning directory…"))
                     .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(configuration.theme.textTertiary.swiftUIColor)
             } else if !configuration.inlineFilterText.isEmpty {
                 Image(systemName: "line.3.horizontal.decrease.circle")
                     .font(.system(size: 20, weight: .regular))
                     .foregroundStyle(configuration.theme.textTertiary.swiftUIColor)
-                Text("No items matching “\(configuration.inlineFilterText)”")
+                Text(
+                    L10n.tr(
+                        lang,
+                        zh: "没有匹配“\(configuration.inlineFilterText)”的项目",
+                        en: "No items matching “\(configuration.inlineFilterText)”"
+                    )
+                )
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(configuration.theme.textSecondary.swiftUIColor)
-                Text("Press Esc to clear inline filter")
+                Text(L10n.tr(lang, zh: "按 Esc 清除当前目录筛选", en: "Press Esc to clear inline filter"))
                     .font(.system(size: 11, weight: .regular))
                     .foregroundStyle(configuration.theme.textTertiary.swiftUIColor)
             } else {
                 Image(systemName: "folder")
                     .font(.system(size: 22, weight: .regular))
                     .foregroundStyle(configuration.theme.textTertiary.swiftUIColor)
-                Text("Folder is Empty")
+                Text(L10n.tr(lang, zh: "此文件夹为空", en: "This folder is empty"))
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(configuration.theme.textSecondary.swiftUIColor)
-                Text("Right-click to create a New Folder or New File, or drop files here")
+                Text(
+                    L10n.tr(
+                        lang,
+                        zh: "右键可新建文件夹或文件，也可直接将文件拖入此处",
+                        en: "Right-click to create a New Folder or New File, or drop files here"
+                    )
+                )
                     .font(.system(size: 11, weight: .regular))
                     .foregroundStyle(configuration.theme.textTertiary.swiftUIColor)
             }
@@ -157,11 +202,28 @@ public struct FileBrowserPaneView: View {
 private struct InlineFilterBarView: View {
     let query: String
     let matchCount: Int
+    let lang: AppLanguage
     let theme: ThemePalette
     let focusGeneration: Int
     let onActivatePane: @MainActor () -> Void
     let onQueryChange: @MainActor (String) -> Void
     let onDismiss: @MainActor () -> Void
+
+    private var matchSummaryText: String {
+        L10n.tr(
+            lang,
+            zh: "\(matchCount) 项",
+            en: matchCount == 1 ? "1 item" : "\(matchCount) items"
+        )
+    }
+
+    private var clearButtonTitle: String {
+        L10n.tr(lang, zh: "清除", en: "Clear")
+    }
+
+    private var clearButtonTooltip: String {
+        L10n.tr(lang, zh: "清除筛选 (Esc)", en: "Clear Inline Filter (Esc)")
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -172,6 +234,7 @@ private struct InlineFilterBarView: View {
 
                 InlineFilterTextFieldRepresentable(
                     text: query,
+                    lang: lang,
                     theme: theme,
                     focusGeneration: focusGeneration,
                     onActivatePane: onActivatePane,
@@ -180,7 +243,7 @@ private struct InlineFilterBarView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                Text("\(matchCount) \(matchCount == 1 ? "match" : "matches")")
+                Text(matchSummaryText)
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(theme.textSecondary.swiftUIColor)
 
@@ -188,13 +251,13 @@ private struct InlineFilterBarView: View {
                     onDismiss()
                 } label: {
                     HStack(spacing: 3) {
-                        Text("Esc")
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        Text(clearButtonTitle)
+                            .font(.system(size: 10, weight: .medium))
                         Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 9.0, weight: .semibold))
                     }
                     .foregroundStyle(theme.textTertiary.swiftUIColor)
-                    .padding(.horizontal, 5)
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(
                         RoundedRectangle(cornerRadius: 4)
@@ -206,7 +269,7 @@ private struct InlineFilterBarView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("Clear Inline Filter (Esc)")
+                .help(clearButtonTooltip)
             }
             .padding(.horizontal, 10)
             .frame(height: 25)
@@ -222,6 +285,7 @@ private struct InlineFilterBarView: View {
 
 private struct InlineFilterTextFieldRepresentable: NSViewRepresentable {
     let text: String
+    let lang: AppLanguage
     let theme: ThemePalette
     let focusGeneration: Int
     let onActivatePane: @MainActor () -> Void
@@ -269,6 +333,10 @@ private struct InlineFilterTextFieldRepresentable: NSViewRepresentable {
         Coordinator()
     }
 
+    private var localizedPlaceholder: String {
+        L10n.tr(lang, zh: "筛选当前目录…", en: "Filter current folder…")
+    }
+
     func makeNSView(context: Context) -> FilterField {
         let field = FilterField(frame: .zero)
         field.isBordered = false
@@ -276,7 +344,7 @@ private struct InlineFilterTextFieldRepresentable: NSViewRepresentable {
         field.focusRingType = .none
         field.usesSingleLineMode = true
         field.lineBreakMode = .byTruncatingTail
-        field.placeholderString = "Filter current folder…"
+        field.placeholderString = localizedPlaceholder
         field.font = NSFont.systemFont(ofSize: 12.0, weight: .regular)
         field.textColor = theme.textPrimary.nsColor
         field.stringValue = text
@@ -293,6 +361,11 @@ private struct InlineFilterTextFieldRepresentable: NSViewRepresentable {
         context.coordinator.onEscape = onEscape
         field.onMouseDownActivate = onActivatePane
         field.textColor = theme.textPrimary.nsColor
+
+        let placeholder = localizedPlaceholder
+        if field.placeholderString != placeholder {
+            field.placeholderString = placeholder
+        }
 
         if field.stringValue != text {
             context.coordinator.isProgrammaticUpdate = true

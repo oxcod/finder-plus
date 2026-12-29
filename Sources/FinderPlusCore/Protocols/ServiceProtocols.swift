@@ -70,6 +70,7 @@ public protocol FolderSizeServiceProtocol: Sendable {
     func cachedSize(for url: URL) async -> FolderSizeState
     func invalidate(at url: URL) async
     func cancelCalculations(for urls: [URL]) async
+    func setExcludedDirectories(_ names: Set<String>) async
 }
 
 extension FolderSizeServiceProtocol {
@@ -80,6 +81,8 @@ extension FolderSizeServiceProtocol {
     public func streamFolderSizes(for directoryURLs: [URL]) -> AsyncStream<(URL, FolderSizeState)> {
         streamFolderSizes(for: directoryURLs, maxSiblingHint: 0)
     }
+
+    public func setExcludedDirectories(_ names: Set<String>) async {}
 }
 
 /// Coalesced `CoreServices` `FSEvents` directory watcher.

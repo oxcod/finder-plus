@@ -181,7 +181,7 @@ final class MillerColumnCellView: NSTableCellView {
         }
 
         if !sizeBadgeLabel.isHidden {
-            let sizeW = min(58.0, ceil(sizeBadgeLabel.intrinsicContentSize.width) + 2.0)
+            let sizeW = min(64.0, ceil(sizeBadgeLabel.intrinsicContentSize.width) + 2.0)
             let sizeH: CGFloat = 14.0
             sizeBadgeLabel.frame = NSRect(
                 x: rightCursor - sizeW,
@@ -227,6 +227,8 @@ final class MillerColumnCellView: NSTableCellView {
     func configure(
         item: FileItem,
         folderSizeState: FolderSizeState?,
+        isExcludedFromFolderSize: Bool,
+        lang: AppLanguage,
         maxSiblingBytes: Int64,
         showInlineBars: Bool,
         logarithmicBars: Bool,
@@ -256,18 +258,23 @@ final class MillerColumnCellView: NSTableCellView {
 
         tagDotsView.tags = item.finderTags
 
-        // Compact size & proportional bar
+        // Compact size & proportional bar (with subtle excluded directory `已跳过 / Skipped` badge)
         sizeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         sizeBadgeLabel.textColor = theme.textTertiary.nsColor
         barColor = theme.fillFolderSizeBar.nsColor
 
         if item.isDirectory && !item.isPackage {
-            if let readyBytes = folderSizeState?.logicalBytes, folderSizeState?.isReady == true {
+            let resolvedState = folderSizeState ?? .uncalculated
+            if let readyBytes = resolvedState.logicalBytes, resolvedState.isReady {
                 sizeBadgeLabel.stringValue = ByteSizeFormatter.format(readyBytes)
                 sizeBadgeLabel.isHidden = false
                 barProportion = showInlineBars
                     ? FolderSizeState.computeProportion(bytes: readyBytes, maxBytes: maxSiblingBytes, logarithmic: logarithmicBars)
                     : 0.0
+            } else if resolvedState == .uncalculated && isExcludedFromFolderSize {
+                sizeBadgeLabel.stringValue = L10n.tr(lang, zh: "已跳过", en: "Skipped")
+                sizeBadgeLabel.isHidden = false
+                barProportion = 0.0
             } else {
                 sizeBadgeLabel.stringValue = ""
                 sizeBadgeLabel.isHidden = true
@@ -430,7 +437,13 @@ final class MillerLeafPreviewView: NSView {
         ])
     }
 
-    func configure(item: FileItem, theme: ThemePalette, isPaneActive: Bool, showGitBadges: Bool) {
+    func configure(
+        item: FileItem,
+        lang: AppLanguage,
+        theme: ThemePalette,
+        isPaneActive: Bool,
+        showGitBadges: Bool
+    ) {
         let bg = (isPaneActive ? theme.surfacePaneActive : theme.surfacePaneInactive).nsColor
         layer?.backgroundColor = bg.cgColor
 
@@ -439,9 +452,13 @@ final class MillerLeafPreviewView: NSView {
         boundSignature = nextSignature
         boundURL = item.url
 
+        openButton.title = L10n.tr(lang, zh: "在默认应用中打开", en: "Open")
+        quickLookButton.title = L10n.tr(lang, zh: "快速预览", en: "Quick Look")
+
         nameLabel.stringValue = item.name
         nameLabel.textColor = theme.textPrimary.nsColor
-        kindLabel.stringValue = item.kindDescription
+        let localizedKind = item.localizedKindDescription(lang)
+        kindLabel.stringValue = localizedKind
         kindLabel.textColor = theme.textSecondary.nsColor
 
         iconView.showSymlinkBadge = item.isSymlink || item.isAlias
@@ -475,11 +492,12 @@ final class MillerLeafPreviewView: NSView {
         }
 
         let rows: [(String, String, Bool)] = [
-            ("Logical Size", ByteSizeFormatter.format(item.logicalSize), false),
-            ("On Disk", ByteSizeFormatter.format(item.allocatedSize), false),
-            ("Modified", TabularDateFormatter.compactString(for: item.modificationDate), false),
-            ("Created", TabularDateFormatter.compactString(for: item.creationDate), false),
-            ("Permissions", "\(item.permissions.symbolicString(isDirectory: item.isDirectory, isSymlink: item.isSymlink)) \(item.permissions.octalString)", true)
+            (L10n.tr(lang, zh: "类型", en: "Kind"), localizedKind, false),
+            (L10n.tr(lang, zh: "大小", en: "Size"), ByteSizeFormatter.format(item.logicalSize), false),
+            (L10n.tr(lang, zh: "占用磁盘", en: "Allocated"), ByteSizeFormatter.format(item.allocatedSize), false),
+            (L10n.tr(lang, zh: "修改时间", en: "Modified"), TabularDateFormatter.compactString(for: item.modificationDate, lang: lang), false),
+            (L10n.tr(lang, zh: "创建时间", en: "Created"), TabularDateFormatter.compactString(for: item.creationDate, lang: lang), false),
+            (L10n.tr(lang, zh: "权限", en: "Permissions"), "\(item.permissions.symbolicString(isDirectory: item.isDirectory, isSymlink: item.isSymlink)) \(item.permissions.octalString)", true)
         ]
 
         for (key, value, isMono) in rows {
@@ -595,9 +613,11 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
         let headerLabel = NSTextField(labelWithString: "")
         let scrollView = NSScrollView()
         let tableView = MillerSingleColumnTableView()
+        let emptyLabel = NSTextField(labelWithString: "")
         let dividerView = NSView()
         var directoryURL: URL
         var items: [FileItem] = []
+        var isScanComplete: Bool = false
 
         init(directoryURL: URL) {
             self.directoryURL = directoryURL
@@ -627,6 +647,8 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
     private var cachedSortDescriptor: FileSortDescriptor = .default
     private var activeColumnURLs: [URL] = []
     private var effectiveMaxSiblingBytes: Int64 = 0
+    private var effectiveExcludedFolderSizeNames: Set<String> = []
+    private var activeLanguage: AppLanguage = .chineseSimplified
     private var isProgrammaticSelectionSync = false
 
     override func loadView() {
@@ -723,6 +745,10 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
             maxBytes = item.logicalSize
         }
         self.effectiveMaxSiblingBytes = maxBytes
+        self.effectiveExcludedFolderSizeNames = nextConfig.settings.effectiveFolderSizeExcludedDirectories
+        let lang = nextConfig.settings.language.resolved
+        self.activeLanguage = lang
+        BrowserUILanguageStore.shared.sync(lang)
 
         let bg = (nextConfig.isActivePane ? nextConfig.theme.surfacePaneActive : nextConfig.theme.surfacePaneInactive).nsColor
         horizontalScrollView.backgroundColor = bg
@@ -885,16 +911,20 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
 
             if let cached = directoryScanCache[targetURL] {
                 loadedChildDirectoryURL = targetURL
+                pane.isScanComplete = true
                 if pane.items != cached {
                     pane.items = cached
                     pane.tableView.reloadData()
                 } else {
                     refreshVisibleRows(in: pane, isPrimary: false)
                 }
+                updateColumnEmptyState(pane)
             } else if loadedChildDirectoryURL != targetURL {
                 loadedChildDirectoryURL = targetURL
+                pane.isScanComplete = false
                 pane.items = []
                 pane.tableView.reloadData()
+                updateColumnEmptyState(pane)
                 childScanTask?.cancel()
 
                 let scanner = services.scanner
@@ -908,13 +938,17 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
                         let sorted = sortDesc.sorted(snapshot.items)
                         self.directoryScanCache[targetURL] = sorted
                         if let childPane = self.childDirectoryPane, childPane.directoryURL.standardizedFileURL == targetURL {
+                            childPane.isScanComplete = true
                             childPane.items = sorted
                             childPane.tableView.reloadData()
+                            self.updateColumnEmptyState(childPane)
                         }
                     } catch {
                         // Permission denied or unmounted folder
                     }
                 }
+            } else {
+                updateColumnEmptyState(pane)
             }
         } else {
             // Selected item is a leaf file or package -> render rich Leaf File Preview Column!
@@ -922,6 +956,7 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
             loadedChildDirectoryURL = nil
             leafPreviewView.configure(
                 item: single,
+                lang: activeLanguage,
                 theme: configuration.theme,
                 isPaneActive: configuration.isActivePane,
                 showGitBadges: configuration.settings.showGitStatusBadges
@@ -983,11 +1018,30 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
         pane.scrollView.drawsBackground = true
         pane.scrollView.documentView = pane.tableView
 
+        pane.emptyLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        pane.emptyLabel.alignment = .center
+        pane.emptyLabel.lineBreakMode = .byTruncatingTail
+        pane.emptyLabel.usesSingleLineMode = true
+        pane.emptyLabel.isHidden = true
+
         pane.dividerView.wantsLayer = true
 
         pane.containerView.addSubview(pane.headerLabel)
         pane.containerView.addSubview(pane.scrollView)
+        pane.containerView.addSubview(pane.emptyLabel)
         pane.containerView.addSubview(pane.dividerView)
+    }
+
+    private func updateColumnEmptyState(_ pane: HostedColumnPane) {
+        let lang = activeLanguage
+        pane.emptyLabel.stringValue = L10n.tr(lang, zh: "此文件夹为空", en: "This folder is empty")
+        pane.emptyLabel.textColor = configuration.theme.textTertiary.nsColor
+        if case .active = pane.tableView.role {
+            // `FileBrowserPaneView.emptyOverlayView` renders the full-pane empty state when `activePane` is empty.
+            pane.emptyLabel.isHidden = true
+        } else {
+            pane.emptyLabel.isHidden = !(pane.isScanComplete && pane.items.isEmpty)
+        }
     }
 
     private func styleColumnPane(_ pane: HostedColumnPane) {
@@ -1005,6 +1059,7 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
         pane.tableView.backgroundColor = bg
         pane.headerLabel.textColor = (isPrimary ? theme.textPrimary : theme.textSecondary).nsColor
         pane.dividerView.layer?.backgroundColor = theme.borderSubtle.nsColor.cgColor
+        updateColumnEmptyState(pane)
     }
 
     private func layoutColumnsHorizontally(autoScrollToEnd: Bool) {
@@ -1026,6 +1081,12 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
             // Note: AppKit NSView default non-flipped coordinates (y=0 at bottom)
             pane.headerLabel.frame = NSRect(x: 10.0, y: viewportHeight - headerHeight + 4.0, width: w - 20.0, height: 16.0)
             pane.scrollView.frame = NSRect(x: 0, y: 0, width: w - 1.0, height: viewportHeight - headerHeight)
+            pane.emptyLabel.frame = NSRect(
+                x: 10.0,
+                y: round((viewportHeight - headerHeight) * 0.5) - 9.0,
+                width: w - 20.0,
+                height: 18.0
+            )
             pane.dividerView.frame = NSRect(x: w - 1.0, y: 0, width: 1.0, height: viewportHeight)
             if let col = pane.tableView.tableColumns.first {
                 col.width = w - 2.0
@@ -1050,13 +1111,23 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
     }
 
     private func refreshVisibleRows(in pane: HostedColumnPane, isPrimary: Bool) {
+        guard pane.tableView.numberOfRows > 0 else { return }
+        var indices = IndexSet()
         let range = pane.tableView.rows(in: pane.tableView.visibleRect)
-        guard range.length > 0 else { return }
-        let lower = max(0, range.location)
-        let upper = min(pane.items.count, range.location + range.length)
-        guard lower < upper else { return }
+        if range.length > 0 {
+            let lower = max(0, range.location)
+            let upper = min(pane.items.count, range.location + range.length)
+            if lower < upper {
+                indices.insert(integersIn: lower..<upper)
+            }
+        }
+        pane.tableView.enumerateAvailableRowViews { _, idx in
+            if idx >= 0 && idx < pane.items.count {
+                indices.insert(idx)
+            }
+        }
 
-        for idx in lower..<upper {
+        for idx in indices {
             let item = pane.items[idx]
             if let rv = pane.tableView.rowView(atRow: idx, makeIfNecessary: false) as? MillerColumnRowView {
                 rv.theme = configuration.theme
@@ -1246,9 +1317,12 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
 
     private func configureCell(_ cell: MillerColumnCellView, item: FileItem, isPrimaryColumn: Bool) {
         let isRenaming = isPrimaryColumn && (configuration.inlineRenameTargetURL == item.url)
+        let isExcluded = item.isDirectory && !item.isPackage && effectiveExcludedFolderSizeNames.contains(item.name)
         cell.configure(
             item: item,
             folderSizeState: isPrimaryColumn ? configuration.folderSizes[item.url] : nil,
+            isExcludedFromFolderSize: isExcluded,
+            lang: activeLanguage,
             maxSiblingBytes: isPrimaryColumn ? effectiveMaxSiblingBytes : 0,
             showInlineBars: isPrimaryColumn && configuration.settings.showInlineFolderSizeBars,
             logarithmicBars: configuration.settings.logarithmicFolderSizeBars,

@@ -187,6 +187,7 @@ public struct SearchQuery: Sendable, Hashable, Codable {
     public var modifiedBefore: Date?
     public var tagFilter: FinderTag?
     public var maxResults: Int
+    public var excludedDirectoryNames: Set<String>
 
     public init(
         text: String,
@@ -202,7 +203,8 @@ public struct SearchQuery: Sendable, Hashable, Codable {
         modifiedAfter: Date? = nil,
         modifiedBefore: Date? = nil,
         tagFilter: FinderTag? = nil,
-        maxResults: Int = 2_000
+        maxResults: Int = 2_000,
+        excludedDirectoryNames: Set<String> = Set(AppSettings.defaultExcludedDirectoryNames)
     ) {
         self.text = text
         self.mode = mode
@@ -218,6 +220,7 @@ public struct SearchQuery: Sendable, Hashable, Codable {
         self.modifiedBefore = modifiedBefore
         self.tagFilter = tagFilter
         self.maxResults = maxResults
+        self.excludedDirectoryNames = excludedDirectoryNames
     }
 
     /// Parses Voidtools Everything query tokens (`ext:swift,md`, `size:>10mb`, `dm:today`, `/regex/`) into a structured `SearchQuery`.
@@ -225,15 +228,29 @@ public struct SearchQuery: Sendable, Hashable, Codable {
         _ rawInput: String,
         rootURL: URL = FileManager.default.homeDirectoryForCurrentUser,
         mode: SearchMode = .filename,
-        scope: SearchScope = .currentSubtree
+        scope: SearchScope = .currentSubtree,
+        excludedDirectoryNames: Set<String> = Set(AppSettings.defaultExcludedDirectoryNames)
     ) -> SearchQuery {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.count >= 2 && trimmed.hasPrefix("/") && trimmed.hasSuffix("/") {
             let pattern = String(trimmed.dropFirst().dropLast())
-            return SearchQuery(text: pattern, mode: mode, scope: scope, rootURL: rootURL, useRegex: true)
+            return SearchQuery(
+                text: pattern,
+                mode: mode,
+                scope: scope,
+                rootURL: rootURL,
+                useRegex: true,
+                excludedDirectoryNames: excludedDirectoryNames
+            )
         }
 
-        var query = SearchQuery(text: "", mode: mode, scope: scope, rootURL: rootURL)
+        var query = SearchQuery(
+            text: "",
+            mode: mode,
+            scope: scope,
+            rootURL: rootURL,
+            excludedDirectoryNames: excludedDirectoryNames
+        )
         var textParts: [String] = []
         let now = Date()
 

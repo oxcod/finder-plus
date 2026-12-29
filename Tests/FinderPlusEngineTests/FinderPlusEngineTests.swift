@@ -849,4 +849,182 @@ struct FinderPlusEngineTests {
             try await manager.ejectVolume(at: URL(fileURLWithPath: "/", isDirectory: true))
         }
     }
+
+    // MARK: 7. Shallow-First Search Priority & Excluded Scan Directories Regression Suite
+
+    @Test("subhub vs 600 node_modules & .cache files: subhub ranks #1, subhub.tar.gz ranks #2, and excluded dirs produce 0 noise across fd and native BFS")
+    func subhubVsNodeModulesShallowFirstAndExclusions() async throws {
+        let sandbox = try TempSandbox(prefix: "fp-subhub-regression")
+        defer { sandbox.cleanup() }
+
+        let projectsDir = try sandbox.makeDir("projects")
+        let nodeModulesDir = try sandbox.makeDir("projects/alpha/node_modules")
+        let nmPath = nodeModulesDir.path
+        let jsPayload = Array("export const token = 'SUB_CONTENT_NEEDLE';\n".utf8)
+        for idx in 0..<600 {
+            let filePath = "\(nmPath)/sub_pkg_\(String(format: "%03d", idx)).js"
+            let fd = filePath.withCString { Darwin.open($0, O_CREAT | O_WRONLY | O_TRUNC, 0o644) }
+            #expect(fd >= 0)
+            if fd >= 0 {
+                _ = jsPayload.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
+                _ = Darwin.close(fd)
+            }
+        }
+
+        let cacheFile = try sandbox.writeText("projects/beta/.cache/sub_cache.bin", "SUB_CONTENT_NEEDLE")
+        let subhubDir = try sandbox.makeDir("projects/subhub")
+        let subhubReadme = try sandbox.writeText("projects/subhub/README.md", "# subhub\nSUB_CONTENT_NEEDLE\n")
+        let subhubArchive = try sandbox.writeFile("projects/subhub.tar.gz", data: Data(repeating: 0x1F, count: 512))
+
+        let engines: [HybridSearchEngine] = [
+            HybridSearchEngine(preferNativeFallbacks: false),
+            HybridSearchEngine(preferNativeFallbacks: true)
+        ]
+
+        for engine in engines {
+            // 1. Default exclusions active: `subhub` MUST be Result #1, `subhub.tar.gz` Result #2, and 0 hits from `node_modules` / `.cache`
+            let defaultQuery = SearchQuery(
+                text: "sub",
+                mode: .filename,
+                scope: .currentSubtree,
+                rootURL: projectsDir,
+                includeHidden: true
+            )
+            let hits = try await engine.searchAll(defaultQuery)
+            #expect(hits.count == 2)
+            #expect(hits[0].item.url == subhubDir)
+            #expect(hits[1].item.url == subhubArchive)
+            #expect(hits[0].score > 100.0)
+            #expect(hits[0].score > hits[1].score)
+            #expect(!hits.contains { $0.item.url.path.contains("/node_modules/") })
+            #expect(!hits.contains { $0.item.url == cacheFile })
+
+            // 2. Clearing `excludedDirectoryNames: []` includes all 600 `node_modules` files + `.cache` file,
+            //    with zero duplicates AND still ranks `subhub` #1 and `subhub.tar.gz` #2!
+            let unexcludedQuery = SearchQuery(
+                text: "sub",
+                mode: .filename,
+                scope: .currentSubtree,
+                rootURL: projectsDir,
+                includeHidden: true,
+                maxResults: 2_000,
+                excludedDirectoryNames: []
+            )
+            let allHits = try await engine.searchAll(unexcludedQuery)
+            #expect(allHits.count == 603)
+            #expect(Set(allHits.map(\.item.url)).count == 603)
+            #expect(allHits[0].item.url == subhubDir)
+            #expect(allHits[1].item.url == subhubArchive)
+            #expect(allHits.contains { $0.item.url.path.contains("/node_modules/sub_pkg_000.js") })
+            #expect(allHits.contains { $0.item.url == cacheFile })
+            let maxDeepScore = allHits.dropFirst(2).map(\.score).max() ?? 0.0
+            #expect(allHits[0].score > maxDeepScore)
+            #expect(allHits[1].score > maxDeepScore)
+
+            // 3. Searching `"node_mod"` directly inside `projects/alpha` still finds Depth-1 `./node_modules` itself without descending
+            let alphaDir = projectsDir.appendingPathComponent("alpha", isDirectory: true).standardizedFileURL
+            let directExcludedNameQuery = SearchQuery(
+                text: "node_mod",
+                mode: .filename,
+                scope: .currentSubtree,
+                rootURL: alphaDir,
+                includeHidden: true
+            )
+            let directHits = try await engine.searchAll(directExcludedNameQuery)
+            #expect(directHits.map(\.item.url) == [nodeModulesDir])
+
+            // 4. Content search (`rg` and native fallback) also prunes `node_modules` and `.cache`
+            let contentQuery = SearchQuery(
+                text: "SUB_CONTENT_NEEDLE",
+                mode: .content,
+                scope: .currentSubtree,
+                rootURL: projectsDir,
+                includeHidden: true
+            )
+            let contentHits = try await engine.searchAll(contentQuery)
+            #expect(contentHits.map(\.item.url) == [subhubReadme])
+        }
+
+        // 5. Live verification against `/Users/pkq/projects` when `/Users/pkq/projects/subhub` exists on host:
+        let realProjectsURL = URL(fileURLWithPath: "/Users/pkq/projects", isDirectory: true)
+        let realSubhubURL = realProjectsURL.appendingPathComponent("subhub", isDirectory: true).standardizedFileURL
+        if FileManager.default.fileExists(atPath: realSubhubURL.path) {
+            let liveEngine = HybridSearchEngine(preferNativeFallbacks: false)
+            let liveQuery = SearchQuery(
+                text: "sub",
+                mode: .filename,
+                scope: .currentSubtree,
+                rootURL: realProjectsURL,
+                includeHidden: true,
+                maxResults: 200
+            )
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            var firstBatchLatencyMs: Double?
+            var firstBatchTopURL: URL?
+            var collected: [SearchResult] = []
+            for try await batch in liveEngine.search(liveQuery) {
+                if firstBatchLatencyMs == nil, !batch.isEmpty {
+                    firstBatchLatencyMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+                    firstBatchTopURL = batch.first?.item.url.standardizedFileURL
+                }
+                collected.append(contentsOf: batch)
+                if collected.count >= liveQuery.maxResults {
+                    break
+                }
+            }
+            let totalLatencyMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            print("[Live Verification ~/projects 'sub'] firstBatch=\(String(format: "%.2f", firstBatchLatencyMs ?? -1))ms, total=\(String(format: "%.2f", totalLatencyMs))ms, top=\(firstBatchTopURL?.path ?? "nil"), count=\(collected.count)")
+            #expect(firstBatchTopURL == realSubhubURL)
+            #expect(collected.first?.item.url.standardizedFileURL == realSubhubURL)
+            #expect(!collected.contains { $0.item.url.path.contains("/node_modules/") })
+        }
+    }
+
+    @Test("DarwinFolderSizeService skips excluded directories in recursive walks and sibling streams, and updates dynamically via setExcludedDirectories")
+    func folderSizeExclusionsAndDynamicUpdate() async throws {
+        let sandbox = try TempSandbox(prefix: "fp-sizer-exclusions")
+        defer { sandbox.cleanup() }
+
+        let projectDir = try sandbox.makeDir("my-project")
+        let srcDir = try sandbox.makeDir("my-project/src")
+        try sandbox.writeFile("my-project/src/main.swift", data: Data(repeating: 0x41, count: 6_000))
+        try sandbox.writeFile("my-project/src/helper.swift", data: Data(repeating: 0x42, count: 4_000))
+
+        let nodeModulesDir = try sandbox.makeDir("my-project/node_modules")
+        try sandbox.writeFile("my-project/node_modules/pkg_a/index.js", data: Data(repeating: 0x43, count: 250_000))
+        try sandbox.writeFile("my-project/node_modules/pkg_b/bundle.js", data: Data(repeating: 0x44, count: 250_000))
+
+        let sizer = DarwinFolderSizeService()
+
+        // 1. With default exclusions (`node_modules` excluded), `my-project` reports `10_000` bytes (10 KB)
+        let excludedInfo = try await sizer.calculateFolderSize(at: projectDir, forceRefresh: false)
+        #expect(excludedInfo.logicalBytes == 10_000)
+        #expect(excludedInfo.fileCount == 2)
+
+        // 2. Streaming sibling folders inside `my-project` yields `.uncalculated` immediately for `node_modules` (0 disk I/O)
+        //    and `.ready(10_000)` for `src`
+        var siblingStates: [URL: FolderSizeState] = [:]
+        var nodeModulesWasCalculating = false
+        for await (url, state) in sizer.streamFolderSizes(for: [srcDir, nodeModulesDir], maxSiblingHint: 0) {
+            if url == nodeModulesDir && state.isCalculating {
+                nodeModulesWasCalculating = true
+            }
+            siblingStates[url] = state
+        }
+        #expect(!nodeModulesWasCalculating)
+        #expect(siblingStates[nodeModulesDir] == .uncalculated)
+        #expect(siblingStates[srcDir]?.logicalBytes == 10_000)
+
+        // 3. Explicit forced Get Info (`forceRefresh: true`) directly on `node_modules` walks it on demand
+        let explicitNodeModulesInfo = try await sizer.calculateFolderSize(at: nodeModulesDir, forceRefresh: true)
+        #expect(explicitNodeModulesInfo.logicalBytes == 500_000)
+
+        // 4. Clearing exclusions (`setExcludedDirectories([])`) invalidates cache and updates `my-project` to `510_000` bytes (510 KB)
+        await sizer.setExcludedDirectories([])
+        #expect(await sizer.cachedSize(for: projectDir) == .uncalculated)
+
+        let fullInfo = try await sizer.calculateFolderSize(at: projectDir, forceRefresh: false)
+        #expect(fullInfo.logicalBytes == 510_000)
+        #expect(fullInfo.fileCount == 4)
+    }
 }

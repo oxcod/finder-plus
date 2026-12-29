@@ -104,6 +104,7 @@ final class GridFileCollectionViewItem: NSCollectionViewItem {
     private let iconView = FileIconImageView()
     private let gitDotView = GridGitDotView()
     private let titleLabel = NSTextField(wrappingLabelWithString: "")
+    private let sizeBadgeLabel = NSTextField(labelWithString: "")
     private let tagDotsView = FinderTagDotsView()
     private let renameEditor = InlineRenameEditorView(frame: .zero)
 
@@ -129,6 +130,17 @@ final class GridFileCollectionViewItem: NSCollectionViewItem {
         titleLabel.isSelectable = false
         titleLabel.frame = NSRect(x: 6.0, y: 76.0, width: 96.0, height: 32.0)
 
+        sizeBadgeLabel.alignment = .center
+        sizeBadgeLabel.usesSingleLineMode = true
+        sizeBadgeLabel.lineBreakMode = .byTruncatingTail
+        sizeBadgeLabel.drawsBackground = false
+        sizeBadgeLabel.isBordered = false
+        sizeBadgeLabel.isEditable = false
+        sizeBadgeLabel.isSelectable = false
+        sizeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .regular)
+        sizeBadgeLabel.frame = NSRect(x: 6.0, y: 107.0, width: 96.0, height: 13.0)
+        sizeBadgeLabel.isHidden = true
+
         tagDotsView.dotDiameter = 6.0
         tagDotsView.dotSpacing = 3.0
         tagDotsView.frame = NSRect(x: 24.0, y: 110.0, width: 60.0, height: 8.0)
@@ -140,6 +152,7 @@ final class GridFileCollectionViewItem: NSCollectionViewItem {
         tileView.addSubview(iconView)
         tileView.addSubview(gitDotView)
         tileView.addSubview(titleLabel)
+        tileView.addSubview(sizeBadgeLabel)
         tileView.addSubview(tagDotsView)
         tileView.addSubview(renameEditor)
 
@@ -172,7 +185,10 @@ final class GridFileCollectionViewItem: NSCollectionViewItem {
 
     func configure(
         item: FileItem,
+        folderSizeState: FolderSizeState?,
+        isExcludedFromFolderSize: Bool,
         theme: ThemePalette,
+        language: AppLanguage,
         isPaneActive: Bool,
         showExtensions: Bool,
         showGitBadges: Bool,
@@ -208,9 +224,38 @@ final class GridFileCollectionViewItem: NSCollectionViewItem {
             gitDotView.dotColor = nil
         }
 
-        // Finder color tag dots (`6pt`)
+        // Finder color tag dots (`6pt`) & subtle folder size / excluded directory badge (`已跳过 / Skipped`)
         tagDotsView.tags = item.finderTags
         tagDotsView.isHidden = item.finderTags.isEmpty
+
+        sizeBadgeLabel.textColor = theme.textTertiary.nsColor
+        let badgeText: String? = {
+            guard item.isDirectory && !item.isPackage else { return nil }
+            let state = folderSizeState ?? .uncalculated
+            if let readyBytes = state.logicalBytes, state.isReady {
+                return ByteSizeFormatter.format(readyBytes)
+            }
+            if state == .uncalculated && isExcludedFromFolderSize {
+                return L10n.tr(language, zh: "已跳过", en: "Skipped")
+            }
+            return nil
+        }()
+
+        if let badgeText, item.finderTags.isEmpty && !isRenaming {
+            if sizeBadgeLabel.stringValue != badgeText {
+                sizeBadgeLabel.stringValue = badgeText
+            }
+            sizeBadgeLabel.isHidden = false
+        } else {
+            sizeBadgeLabel.stringValue = ""
+            sizeBadgeLabel.isHidden = true
+        }
+
+        if let badgeText {
+            tileView.toolTip = "\(item.name)\n\(item.localizedKindDescription(language)) · \(badgeText)"
+        } else {
+            tileView.toolTip = "\(item.name)\n\(item.localizedKindDescription(language))"
+        }
 
         if signatureChanged {
             ThumbnailCacheManager.shared.cancelRequest(thumbnailToken)
@@ -356,6 +401,8 @@ final class GridCollectionBrowserViewController: NSViewController, NSCollectionV
     private var displayedItems: [FileItem] = []
     private var displayedURLs: [URL] = []
     private var currentDirectoryURL: URL?
+    private var effectiveExcludedFolderSizeNames: Set<String> = []
+    private var activeLanguage: AppLanguage = .chineseSimplified
     private var lastAppliedScrollToURL: URL?
     private var lastRenameTargetURL: URL?
     private var isProgrammaticSelectionSync = false
@@ -417,8 +464,19 @@ final class GridCollectionBrowserViewController: NSViewController, NSCollectionV
         self.services = nextServices
         self.callbacks = nextCallbacks
         self.onActivateFilter = nextActivateFilter
+        self.effectiveExcludedFolderSizeNames = nextConfig.settings.effectiveFolderSizeExcludedDirectories
+        let lang = nextConfig.settings.language.resolved
+        self.activeLanguage = lang
+        BrowserUILanguageStore.shared.sync(lang)
 
         guard isViewLoaded else { return }
+
+        collectionView.setAccessibilityLabel(nextConfig.viewMode.localizedName(lang))
+        collectionView.setAccessibilityHelp(
+            nextConfig.items.isEmpty
+                ? L10n.tr(lang, zh: "此文件夹为空", en: "This folder is empty")
+                : nil
+        )
 
         let bgColor = (nextConfig.isActivePane ? nextConfig.theme.surfacePaneActive : nextConfig.theme.surfacePaneInactive).nsColor
         scrollView.backgroundColor = bgColor
@@ -500,9 +558,13 @@ final class GridCollectionBrowserViewController: NSViewController, NSCollectionV
 
     private func configureTile(_ tile: GridFileCollectionViewItem, item: FileItem) {
         let isRenaming = (configuration.inlineRenameTargetURL == item.url)
+        let isExcluded = item.isDirectory && !item.isPackage && effectiveExcludedFolderSizeNames.contains(item.name)
         tile.configure(
             item: item,
+            folderSizeState: configuration.folderSizes[item.url],
+            isExcludedFromFolderSize: isExcluded,
             theme: configuration.theme,
+            language: activeLanguage,
             isPaneActive: configuration.isActivePane,
             showExtensions: configuration.settings.showFileExtensions,
             showGitBadges: configuration.settings.showGitStatusBadges,
