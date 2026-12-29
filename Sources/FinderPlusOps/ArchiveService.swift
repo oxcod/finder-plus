@@ -302,11 +302,11 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
     }
 
     static func validateSafeArchiveEntryPath(_ rawPath: String) throws {
-        if rawPath.hasPrefix("/") || rawPath.hasPrefix("\\") {
+        if rawPath.hasPrefix("/") {
             throw FinderPlusError.archiveOperationFailed("Blocked unsafe absolute archive entry path: \(rawPath)")
         }
-        let normalized = rawPath.replacingOccurrences(of: "\\", with: "/")
-        for segment in normalized.split(separator: "/", omittingEmptySubsequences: false) {
+        // On POSIX/macOS, `/` is the sole directory separator (`\` is a literal filename character).
+        for segment in rawPath.split(separator: "/", omittingEmptySubsequences: false) {
             if segment == ".." {
                 throw FinderPlusError.archiveOperationFailed("Blocked unsafe parent-traversal archive entry: \(rawPath)")
             }
@@ -322,25 +322,48 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
             path == canonicalRoot.path || path.hasPrefix(allowedPrefix)
         }
 
-        func resolveContainedSymlink(
-            target rawTarget: String,
-            fromDirectory baseDir: URL,
-            linkName: String,
-            depth: Int
-        ) throws -> URL {
-            if depth > 32 {
+        // O(N) memoized symlink resolution + active-stack cycle detection (prevents exponential O(2^K) symlink DAG blowup).
+        var resolvedLinkCache: [String: URL] = [:]
+        var currentlyResolving: Set<String> = []
+
+        func resolveSymlinkNode(at symlinkURL: URL) throws -> URL {
+            let linkKey = symlinkURL.standardizedFileURL.path
+            if let cached = resolvedLinkCache[linkKey] {
+                return cached
+            }
+            if currentlyResolving.contains(linkKey) {
                 throw FinderPlusError.archiveOperationFailed(
-                    "Blocked cyclic symlink \"\(linkName)\" exceeding maximum link depth"
+                    "Blocked cyclic symlink \"\(symlinkURL.lastPathComponent)\""
                 )
             }
-            if rawTarget.hasPrefix("/") || rawTarget.hasPrefix("\\") {
-                let absPath = URL(fileURLWithPath: rawTarget).standardizedFileURL.path
-                guard isContained(absPath) else {
+            currentlyResolving.insert(linkKey)
+            defer { currentlyResolving.remove(linkKey) }
+
+            let rawTarget = try fm.destinationOfSymbolicLink(atPath: symlinkURL.path)
+            let baseDir = symlinkURL.deletingLastPathComponent().standardizedFileURL
+            let resolved = try resolveTargetPath(
+                rawTarget,
+                fromDirectory: baseDir,
+                linkName: symlinkURL.lastPathComponent
+            )
+            resolvedLinkCache[linkKey] = resolved
+            return resolved
+        }
+
+        func resolveTargetPath(
+            _ rawTarget: String,
+            fromDirectory baseDir: URL,
+            linkName: String
+        ) throws -> URL {
+            // Strictly POSIX: only leading `/` is absolute; `\` is a literal filename character on macOS/Darwin!
+            if rawTarget.hasPrefix("/") {
+                let absURL = URL(fileURLWithPath: rawTarget).standardizedFileURL
+                guard isContained(absURL.path) else {
                     throw FinderPlusError.archiveOperationFailed(
                         "Blocked unsafe symlink \"\(linkName)\" escaping extraction directory"
                     )
                 }
-                return URL(fileURLWithPath: absPath)
+                return absURL
             }
 
             var cursor = baseDir.standardizedFileURL
@@ -350,8 +373,9 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
                 )
             }
 
-            let normalized = rawTarget.replacingOccurrences(of: "\\", with: "/")
-            for segment in normalized.split(separator: "/", omittingEmptySubsequences: true) {
+            // Split strictly on POSIX `/` (never convert `\` to `/`, otherwise a literal folder `a\b` followed by `../..`
+            // would be miscounted as 2 levels down instead of 1!).
+            for segment in rawTarget.split(separator: "/", omittingEmptySubsequences: true) {
                 if segment == "." {
                     continue
                 } else if segment == ".." {
@@ -364,13 +388,7 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
                 } else {
                     let nextURL = cursor.appendingPathComponent(String(segment))
                     if let nextStat = POSIXFileHelpers.lstatInfo(at: nextURL), nextStat.isSymlink {
-                        let nestedTarget = try fm.destinationOfSymbolicLink(atPath: nextURL.path)
-                        cursor = try resolveContainedSymlink(
-                            target: nestedTarget,
-                            fromDirectory: cursor,
-                            linkName: nextURL.lastPathComponent,
-                            depth: depth + 1
-                        )
+                        cursor = try resolveSymlinkNode(at: nextURL)
                     } else {
                         cursor = nextURL.standardizedFileURL
                     }
@@ -385,7 +403,7 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
         }
 
         guard let enumerator = fm.enumerator(
-            at: containmentRootDir,
+            at: canonicalRoot,
             includingPropertiesForKeys: nil,
             options: []
         ) else {
@@ -396,14 +414,7 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
             guard let st = POSIXFileHelpers.lstatInfo(at: itemURL) else { continue }
             if st.isSymlink {
                 enumerator.skipDescendants()
-                let linkTarget = try fm.destinationOfSymbolicLink(atPath: itemURL.path)
-                let parentCanonical = itemURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-                _ = try resolveContainedSymlink(
-                    target: linkTarget,
-                    fromDirectory: parentCanonical,
-                    linkName: itemURL.lastPathComponent,
-                    depth: 0
-                )
+                _ = try resolveSymlinkNode(at: itemURL)
             }
         }
     }

@@ -618,6 +618,17 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         var replacedBackups: [ReplacedItemBackupEntry] = []
         /// `originalSourceURL -> finalDestinationURL` pairs for safe undo of moves / cut-pastes.
         var movedPairs: [URL: URL] = [:]
+        /// Exact `(dev, ino)` recorded at destination right after an item in `movedPairs` was moved.
+        var movedDestinationInodes: [URL: (dev: dev_t, ino: ino_t)] = [:]
+
+        mutating func recordMovedPair(from src: URL, to dst: URL) {
+            let cleanSrc = src.standardizedFileURL
+            let cleanDst = dst.standardizedFileURL
+            movedPairs[cleanSrc] = cleanDst
+            if let st = POSIXFileHelpers.lstatInfo(at: cleanDst) {
+                movedDestinationInodes[cleanSrc] = (st.device, st.inode)
+            }
+        }
 
         var hasCommittedMutations: Bool {
             !createdManifest.isEmpty || !movedPairs.isEmpty || !replacedBackups.isEmpty
@@ -775,7 +786,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         guard let initialDstStat = POSIXFileHelpers.lstatInfo(at: dst) else {
             if isMove {
                 try moveNonColliding(from: src, to: dst, tracker: &tracker)
-                tracker.movedPairs[src] = dst
+                tracker.recordMovedPair(from: src, to: dst)
             } else {
                 try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
                 tracker.createdTopArtifacts.append(dst)
@@ -818,7 +829,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             // Destination was removed while awaiting user decision — proceed safely without collision!
             if isMove {
                 try moveNonColliding(from: src, to: dst, tracker: &tracker)
-                tracker.movedPairs[src] = dst
+                tracker.recordMovedPair(from: src, to: dst)
             } else {
                 try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
                 tracker.createdTopArtifacts.append(dst)
@@ -844,7 +855,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             let disambiguated = POSIXFileHelpers.disambiguatedKeepBothURL(for: dst)
             if isMove {
                 try moveNonColliding(from: src, to: disambiguated, tracker: &tracker)
-                tracker.movedPairs[src] = disambiguated
+                tracker.recordMovedPair(from: src, to: disambiguated)
             } else {
                 try cloneTreeNonColliding(from: src, to: disambiguated, tracker: &tracker)
                 tracker.createdTopArtifacts.append(disambiguated)
@@ -854,7 +865,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         case .replace:
             try replaceDestinationJournaled(from: src, at: dst, isMove: isMove, tracker: &tracker)
             if isMove {
-                tracker.movedPairs[src] = dst
+                tracker.recordMovedPair(from: src, to: dst)
             } else if !tracker.createdTopArtifacts.contains(dst) {
                 tracker.createdTopArtifacts.append(dst)
             }
@@ -866,7 +877,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 let disambiguated = POSIXFileHelpers.disambiguatedKeepBothURL(for: dst)
                 if isMove {
                     try moveNonColliding(from: src, to: disambiguated, tracker: &tracker)
-                    tracker.movedPairs[src] = disambiguated
+                    tracker.recordMovedPair(from: src, to: disambiguated)
                 } else {
                     try cloneTreeNonColliding(from: src, to: disambiguated, tracker: &tracker)
                     tracker.createdTopArtifacts.append(disambiguated)
@@ -1156,33 +1167,47 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         let cleanDst = dst.standardizedFileURL
         let cleanDstPrefix = cleanDst.path.hasSuffix("/") ? cleanDst.path : cleanDst.path + "/"
 
-        // Check whether `dst` was created or moved into place earlier within THIS SAME batch operation
-        // (e.g. copying/moving `[Dir1/foo.txt, Dir2/foo.txt]` into an initially empty destination and choosing `.replace`).
-        let wasCreatedEarlierInThisBatch = tracker.createdManifest.contains {
-            $0.url == cleanDst || $0.url.path.hasPrefix(cleanDstPrefix)
+        guard let displacedStat = POSIXFileHelpers.lstatInfo(at: cleanDst) else {
+            throw FinderPlusError.itemNotFound(cleanDst)
         }
-        let displacedIntraBatchMoveSource = tracker.movedPairs.first {
-            $0.value.standardizedFileURL == cleanDst
+
+        // `cleanDst` itself is a disposable intra-batch copy ONLY if `tracker.createdManifest` has an
+        // exact root URL + `(dev, inode)` identity match! (Never match via `hasPrefix(cleanDstPrefix)`,
+        // because an earlier item in the batch may have merged children into a *pre-existing* folder!)
+        let wasRootCreatedInThisBatch = tracker.createdManifest.contains { entry in
+            entry.url == cleanDst
+                && entry.device == Int32(displacedStat.device)
+                && entry.inode == UInt64(displacedStat.inode)
+        }
+
+        let displacedIntraBatchMoveSource: URL? = tracker.movedPairs.first { origSrc, movedDst in
+            guard movedDst.standardizedFileURL == cleanDst else { return false }
+            if let recorded = tracker.movedDestinationInodes[origSrc] {
+                return recorded.dev == displacedStat.device && recorded.ino == displacedStat.inode
+            }
+            return true
         }?.key
 
-        let savedManifestEntries: [CreatedArtifactManifestEntry] = wasCreatedEarlierInThisBatch
-            ? tracker.createdManifest.filter { $0.url == cleanDst || $0.url.path.hasPrefix(cleanDstPrefix) }
-            : []
+        let detachedManifestEntries = tracker.createdManifest.filter {
+            $0.url == cleanDst || $0.url.path.hasPrefix(cleanDstPrefix)
+        }
 
         let stageBackupURL = cleanDst.deletingLastPathComponent()
             .appendingPathComponent(".fp-replace-bak-\(UUID().uuidString)")
+            .standardizedFileURL
         do {
             try fm.moveItem(at: cleanDst, to: stageBackupURL)
         } catch {
             throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: cleanDst)
         }
 
-        if wasCreatedEarlierInThisBatch {
+        if !detachedManifestEntries.isEmpty {
             tracker.createdManifest.removeAll {
                 $0.url == cleanDst || $0.url.path.hasPrefix(cleanDstPrefix)
             }
         }
 
+        let manifestCountBeforeInstall = tracker.createdManifest.count
         do {
             if isMove {
                 try moveNonColliding(from: src, to: cleanDst, tracker: &tracker)
@@ -1190,49 +1215,159 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 try cloneTreeNonColliding(from: src, to: cleanDst, tracker: &tracker)
             }
         } catch {
+            if tracker.createdManifest.count > manifestCountBeforeInstall {
+                tracker.createdManifest.removeSubrange(manifestCountBeforeInstall..<tracker.createdManifest.count)
+            }
             try? fm.removeItem(at: cleanDst)
             try? fm.moveItem(at: stageBackupURL, to: cleanDst)
-            if wasCreatedEarlierInThisBatch {
-                tracker.createdManifest.append(contentsOf: savedManifestEntries)
+            if !detachedManifestEntries.isEmpty {
+                tracker.createdManifest.append(contentsOf: detachedManifestEntries)
             }
             throw error
         }
 
-        if wasCreatedEarlierInThisBatch && displacedIntraBatchMoveSource == nil {
-            // Displaced item was only an intra-batch intermediate copy that did NOT exist before this operation started:
-            // discard the intermediate backup so Undo cleanly unlinks the final `dst` back to an empty destination!
+        func relocateIntoStageBackup(_ urlInsideCleanDst: URL) -> URL {
+            let fullPath = urlInsideCleanDst.standardizedFileURL.path
+            if fullPath == cleanDst.path {
+                return stageBackupURL
+            }
+            let relativeSuffix = String(fullPath.dropFirst(cleanDstPrefix.count))
+            return stageBackupURL.appendingPathComponent(relativeSuffix).standardizedFileURL
+        }
+
+        func storeBackupFile(_ stagedItemURL: URL, restoreTarget: URL) {
+            tracker.nextBackupSlot += 1
+            let persistentBackupDir = tracker.backupDirectory
+            let persistentBackupURL = persistentBackupDir
+                .appendingPathComponent("\(tracker.nextBackupSlot)-\(restoreTarget.lastPathComponent)")
+            do {
+                try fm.createDirectory(at: persistentBackupDir, withIntermediateDirectories: true)
+                try fm.moveItem(at: stagedItemURL, to: persistentBackupURL)
+                tracker.replacedBackups.append(ReplacedItemBackupEntry(
+                    destinationURL: restoreTarget,
+                    backupURL: persistentBackupURL
+                ))
+            } catch {
+                tracker.replacedBackups.append(ReplacedItemBackupEntry(
+                    destinationURL: restoreTarget,
+                    backupURL: stagedItemURL
+                ))
+            }
+        }
+
+        // Rescue any intra-batch `movedPairs` descendants that were merged inside `cleanDst` earlier in this batch
+        // so Undo restores them back to their original source paths!
+        let descendantMovedEntries = tracker.movedPairs
+            .filter { $0.value.standardizedFileURL.path.hasPrefix(cleanDstPrefix) }
+            .sorted { $0.value.pathComponents.count > $1.value.pathComponents.count }
+
+        for (origSrc, movedDst) in descendantMovedEntries {
+            let stagedChildURL = relocateIntoStageBackup(movedDst)
+            if let childStat = POSIXFileHelpers.lstatInfo(at: stagedChildURL) {
+                let matchesExpected: Bool
+                if let expected = tracker.movedDestinationInodes[origSrc] {
+                    matchesExpected = (childStat.device == expected.dev && childStat.inode == expected.ino)
+                } else {
+                    matchesExpected = true
+                }
+                if matchesExpected {
+                    let parentURL = stagedChildURL.deletingLastPathComponent()
+                    let parentOrigMode = POSIXFileHelpers.lstatInfo(at: parentURL)?.mode
+                    if let pm = parentOrigMode, (pm & 0o700) != 0o700 {
+                        _ = Darwin.chmod(parentURL.path, (pm & 0o7777) | 0o700)
+                    }
+                    storeBackupFile(stagedChildURL, restoreTarget: origSrc)
+                    if let pm = parentOrigMode, (pm & 0o700) != 0o700 {
+                        _ = Darwin.chmod(parentURL.path, pm & 0o7777)
+                    }
+                    tracker.movedPairs.removeValue(forKey: origSrc)
+                    tracker.movedDestinationInodes.removeValue(forKey: origSrc)
+                }
+            }
+        }
+
+        // Strip any intra-batch `createdManifest` descendants that were merged inside `stageBackupURL` earlier in this batch!
+        let descendantCreatedEntries = detachedManifestEntries
+            .filter { $0.url.path.hasPrefix(cleanDstPrefix) }
+
+        if !descendantCreatedEntries.isEmpty {
+            // Relax restrictive permissions shallowest-first before unlinking/rmdir-ing.
+            var restoredModes: [(url: URL, mode: mode_t)] = []
+            if !wasRootCreatedInThisBatch,
+               let rootSt = POSIXFileHelpers.lstatInfo(at: stageBackupURL),
+               rootSt.isDirectory && !rootSt.isSymlink,
+               (rootSt.mode & 0o700) != 0o700 {
+                let orig = rootSt.mode & 0o7777
+                if Darwin.chmod(stageBackupURL.path, orig | 0o700) == 0 {
+                    restoredModes.append((stageBackupURL, orig))
+                }
+            }
+            for dirEntry in descendantCreatedEntries.filter(\.isDirectory).sorted(by: { $0.url.pathComponents.count < $1.url.pathComponents.count }) {
+                let stagedDir = relocateIntoStageBackup(dirEntry.url)
+                if let st = POSIXFileHelpers.lstatInfo(at: stagedDir),
+                   st.isDirectory && !st.isSymlink,
+                   Int32(st.device) == dirEntry.device && UInt64(st.inode) == dirEntry.inode,
+                   (st.mode & 0o700) != 0o700 {
+                    let orig = st.mode & 0o7777
+                    if Darwin.chmod(stagedDir.path, orig | 0o700) == 0 {
+                        restoredModes.append((stagedDir, orig))
+                    }
+                }
+            }
+
+            let orderedDeepestFirst = descendantCreatedEntries.sorted { lhs, rhs in
+                let ld = lhs.url.pathComponents.count
+                let rd = rhs.url.pathComponents.count
+                if ld != rd { return ld > rd }
+                if lhs.isDirectory != rhs.isDirectory { return !lhs.isDirectory }
+                return lhs.url.path > rhs.url.path
+            }
+            for item in orderedDeepestFirst {
+                let stagedURL = relocateIntoStageBackup(item.url)
+                guard let st = POSIXFileHelpers.lstatInfo(at: stagedURL),
+                      Int32(st.device) == item.device && UInt64(st.inode) == item.inode else {
+                    continue
+                }
+                if item.isDirectory {
+                    _ = Darwin.rmdir(stagedURL.path)
+                } else {
+                    _ = Darwin.unlink(stagedURL.path)
+                }
+            }
+
+            for entry in restoredModes.reversed() {
+                if POSIXFileHelpers.existsNoFollow(at: entry.url) {
+                    _ = Darwin.chmod(entry.url.path, entry.mode)
+                }
+            }
+        }
+
+        // Case 1: `cleanDst` root itself was newly created earlier in this same batch (disposable intermediate):
+        if wasRootCreatedInThisBatch && displacedIntraBatchMoveSource == nil {
+            if let st = POSIXFileHelpers.lstatInfo(at: stageBackupURL), st.isDirectory && !st.isSymlink {
+                _ = Darwin.chmod(stageBackupURL.path, mode_t(0o700))
+            }
             try? fm.removeItem(at: stageBackupURL)
+            // Remove stale `createdTopArtifacts` entries under `cleanDstPrefix` from earlier intra-batch merges.
+            tracker.createdTopArtifacts.removeAll { $0.path.hasPrefix(cleanDstPrefix) }
             return
         }
 
-        // If an earlier item in a multi-source Move batch was displaced by a later item in the same batch,
-        // route its backup restoration back to its own `displacedIntraBatchMoveSource`!
+        // Remove stale `createdTopArtifacts` entries under `cleanDstPrefix` from earlier intra-batch merges.
+        tracker.createdTopArtifacts.removeAll { $0.path.hasPrefix(cleanDstPrefix) }
+
+        // Case 2: `cleanDst` root was moved from `displacedIntraBatchMoveSource` earlier in this same batch,
+        // OR Case 3: `cleanDst` pre-existed before this batch started (now stripped back to its exact pre-batch contents!).
         let backupRestoreTarget: URL
         if let displacedSrc = displacedIntraBatchMoveSource {
             tracker.movedPairs.removeValue(forKey: displacedSrc)
+            tracker.movedDestinationInodes.removeValue(forKey: displacedSrc)
             backupRestoreTarget = displacedSrc
         } else {
             backupRestoreTarget = cleanDst
         }
 
-        // Preserve the displaced original inside `UndoBackups/<opID>/...` so `Cmd+Z` restores it cleanly!
-        tracker.nextBackupSlot += 1
-        let persistentBackupDir = tracker.backupDirectory
-        let persistentBackupURL = persistentBackupDir
-            .appendingPathComponent("\(tracker.nextBackupSlot)-\(cleanDst.lastPathComponent)")
-        do {
-            try fm.createDirectory(at: persistentBackupDir, withIntermediateDirectories: true)
-            try fm.moveItem(at: stageBackupURL, to: persistentBackupURL)
-            tracker.replacedBackups.append(ReplacedItemBackupEntry(
-                destinationURL: backupRestoreTarget,
-                backupURL: persistentBackupURL
-            ))
-        } catch {
-            tracker.replacedBackups.append(ReplacedItemBackupEntry(
-                destinationURL: backupRestoreTarget,
-                backupURL: stageBackupURL
-            ))
-        }
+        storeBackupFile(stageBackupURL, restoreTarget: backupRestoreTarget)
     }
 
     private func estimateWorkload(for urls: [URL]) -> (fileCount: Int, byteCount: Int64) {

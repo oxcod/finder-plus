@@ -549,6 +549,42 @@ struct FinderPlusOpsTests {
         #expect(undoneIntraCopy?.kind == .copy)
         #expect(!FileManager.default.fileExists(atPath: intraDstFile.path))
 
+        // 5b. Pre-existing folder merged in item #1 then `.replace`d in item #2 of the SAME batch:
+        // Undo MUST restore the pre-existing folder to its exact pre-batch state (preserving `pre_existing.txt`
+        // and removing both `merged_from_1.txt` and `from_2.txt`)!
+        let preBatchPrecious = try sandbox.writeText("PRECIOUS-PRE-BATCH", at: "BatchMergeReplaceDst/Shared/pre_existing.txt")
+        try sandbox.writeText("MERGED-FROM-1", at: "BatchMR1/Shared/merged_from_1.txt")
+        try sandbox.writeText("REPLACED-FROM-2", at: "BatchMR2/Shared/from_2.txt")
+
+        final class StepCounter: @unchecked Sendable {
+            var count = 0
+        }
+        let stepCounter = StepCounter()
+        _ = try await replaceOps.copyItems(
+            from: [
+                sandbox.url("BatchMR1/Shared", isDirectory: true),
+                sandbox.url("BatchMR2/Shared", isDirectory: true)
+            ],
+            to: sandbox.url("BatchMergeReplaceDst", isDirectory: true),
+            conflictHandler: { conflict in
+                if conflict.isDirectoryConflict {
+                    stepCounter.count += 1
+                    // Item #1 merges into pre-existing `Shared`; Item #2 replaces `Shared`!
+                    return ConflictDecision(resolution: stepCounter.count == 1 ? .merge : .replace)
+                }
+                return ConflictDecision(resolution: .keepBoth)
+            },
+            progressHandler: nil
+        )
+        #expect(!FileManager.default.fileExists(atPath: preBatchPrecious.path))
+        #expect(try sandbox.readText(at: sandbox.url("BatchMergeReplaceDst/Shared/from_2.txt")) == "REPLACED-FROM-2")
+
+        let undoneMergeThenReplace = try await replaceOps.undoLastOperation()
+        #expect(undoneMergeThenReplace?.kind == .copy)
+        #expect(try sandbox.readText(at: preBatchPrecious) == "PRECIOUS-PRE-BATCH")
+        #expect(!FileManager.default.fileExists(atPath: sandbox.url("BatchMergeReplaceDst/Shared/merged_from_1.txt").path))
+        #expect(!FileManager.default.fileExists(atPath: sandbox.url("BatchMergeReplaceDst/Shared/from_2.txt").path))
+
         // 6. Choosing `.skip` when destination disappears while conflict prompt is open MUST still honor `.skip`!
         let skipSrc = try sandbox.writeText("DO-NOT-MOVE-ME", at: "SkipRaceSrc/race.txt")
         let skipDst = try sandbox.writeText("EPHEMERAL-DST", at: "SkipRaceDst/race.txt")
@@ -784,6 +820,35 @@ struct FinderPlusOpsTests {
             _ = try await archiveService.extractArchive(at: escapingSymTar, to: symOutDir)
         }
         #expect(!FileManager.default.fileExists(atPath: symOutDir.appendingPathComponent("EscapeRoot").path))
+
+        // POSIX literal backslash (`a\b/../../outside`) escape MUST be blocked, and 36-level diamond symlink DAG must validate in O(N)!
+        let backslashRoot = sandbox.url("BackslashTree", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: backslashRoot.appendingPathComponent("a\\b", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: backslashRoot.appendingPathComponent("sneaky").path,
+            withDestinationPath: "a\\b/../../outside_secret"
+        )
+        #expect(throws: FinderPlusError.self) {
+            try ArchiveService.validateExtractedTreeContainsNoEscapingSymlinks(in: backslashRoot)
+        }
+
+        let dagRoot = sandbox.url("DiamondDAG", isDirectory: true)
+        try FileManager.default.createDirectory(at: dagRoot, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: dagRoot.appendingPathComponent("L0").path,
+            withDestinationPath: "."
+        )
+        for level in 1...36 {
+            let prev = "L\(level - 1)"
+            try FileManager.default.createSymbolicLink(
+                atPath: dagRoot.appendingPathComponent("L\(level)").path,
+                withDestinationPath: "\(prev)/\(prev)"
+            )
+        }
+        try ArchiveService.validateExtractedTreeContainsNoEscapingSymlinks(in: dagRoot)
 
         // `.7z`, `.tar.xz`, `.tar.zst`, and plain `.tar` round-trip & `-slt` parser
         let rootFile1 = try sandbox.writeText("one", at: "FlatSrc/one.txt")
