@@ -187,7 +187,8 @@ struct FinderPlusOpsTests {
         #expect(Darwin.lstat(upperURL.path, &st) == 0)
         #expect((st.st_mode & 0o777) == 0o640)
 
-        // Copying a restrictive read-only `0o555` directory containing children must succeed cleanly!
+        // Copying a restrictive read-only `0o555` directory containing children must succeed cleanly,
+        // AND `undoLastOperation()` must unwind the `0o555` cloned directory and its child file without `EACCES`!
         let roSrc = sandbox.url("ReadOnlySrc", isDirectory: true)
         try sandbox.writeText("locked-child", at: "ReadOnlySrc/inside.txt")
         _ = Darwin.chmod(roSrc.path, mode_t(0o555))
@@ -196,6 +197,10 @@ struct FinderPlusOpsTests {
         #expect(try sandbox.readText(at: copiedRO[0].appendingPathComponent("inside.txt")) == "locked-child")
         #expect(Darwin.lstat(copiedRO[0].path, &st) == 0)
         #expect((st.st_mode & 0o777) == 0o555)
+
+        let undoneROCopy = try await ops.undoLastOperation()
+        #expect(undoneROCopy?.kind == .copy)
+        #expect(!FileManager.default.fileExists(atPath: copiedRO[0].path))
 
         // setFinderTags (`com.apple.metadata:_kMDItemUserTags` binary plist xattr)
         let tags = [FinderTag(name: "Urgent", color: .red), FinderTag(name: "Spec", color: .blue)]
@@ -524,6 +529,42 @@ struct FinderPlusOpsTests {
         #expect(undoneReplaceMove?.kind == .move)
         #expect(try sandbox.readText(at: incomingMoveConfig) == "MOVED-OVERWRITE-CONFIG")
         #expect(try sandbox.readText(at: targetConfig) == "ORIGINAL-PRODUCTION-CONFIG")
+
+        // 5. Intra-batch `.replace` (two same-named sources into initially empty destination) deduplicates `createdManifest`
+        // so Undo removes the final file without inode mismatch and restores intra-batch moved originals!
+        let intraSrc1 = try sandbox.writeText("FIRST-IN-BATCH", at: "IntraCopy1/same.txt")
+        let intraSrc2 = try sandbox.writeText("SECOND-IN-BATCH", at: "IntraCopy2/same.txt")
+        let intraEmptyDst = try await replaceOps.createFolder(named: "IntraEmptyDst", in: sandbox.rootURL)
+
+        _ = try await replaceOps.copyItems(
+            from: [intraSrc1, intraSrc2],
+            to: intraEmptyDst,
+            conflictHandler: { _ in ConflictDecision(resolution: .replace) },
+            progressHandler: nil
+        )
+        let intraDstFile = intraEmptyDst.appendingPathComponent("same.txt")
+        #expect(try sandbox.readText(at: intraDstFile) == "SECOND-IN-BATCH")
+
+        let undoneIntraCopy = try await replaceOps.undoLastOperation()
+        #expect(undoneIntraCopy?.kind == .copy)
+        #expect(!FileManager.default.fileExists(atPath: intraDstFile.path))
+
+        // 6. Choosing `.skip` when destination disappears while conflict prompt is open MUST still honor `.skip`!
+        let skipSrc = try sandbox.writeText("DO-NOT-MOVE-ME", at: "SkipRaceSrc/race.txt")
+        let skipDst = try sandbox.writeText("EPHEMERAL-DST", at: "SkipRaceDst/race.txt")
+        let skipResults = try await replaceOps.moveItems(
+            from: [skipSrc],
+            to: sandbox.url("SkipRaceDst", isDirectory: true),
+            conflictHandler: { _ in
+                // Simulate external process deleting conflicting destination while dialog is open
+                try? FileManager.default.removeItem(at: skipDst)
+                return ConflictDecision(resolution: .skip)
+            },
+            progressHandler: nil
+        )
+        #expect(skipResults.isEmpty)
+        #expect(try sandbox.readText(at: skipSrc) == "DO-NOT-MOVE-ME")
+        #expect(!FileManager.default.fileExists(atPath: skipDst.path))
     }
 
     @Test("BatchRenameService executes cycle-safe chain shift (a->b, b->c), swap (x<->y), sibling collision detection & undo")
@@ -697,6 +738,52 @@ struct FinderPlusOpsTests {
         #expect(throws: FinderPlusError.self) {
             try ArchiveService.validateSafeArchiveEntryPath("/etc/passwd")
         }
+
+        // Single-folder archive flattening relative `..` symlink containment test:
+        // `SingleRoot/bad_link -> ../outside_target` stays inside `stageDir` before flattening,
+        // MUST be blocked before flattening into `destinationDirectory`, while valid `SingleRoot/Sub/ok_link -> ../hello.txt` succeeds!
+        let validSymlinkPkg = sandbox.url("SymlinkValidSrc/SingleRoot", isDirectory: true)
+        try sandbox.writeText("hello", at: "SymlinkValidSrc/SingleRoot/hello.txt")
+        try FileManager.default.createDirectory(
+            at: validSymlinkPkg.appendingPathComponent("Sub", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: validSymlinkPkg.appendingPathComponent("Sub/ok_link").path,
+            withDestinationPath: "../hello.txt"
+        )
+        let validSymTar = sandbox.url("Archives/valid-symlink.tar.gz")
+        _ = try await archiveService.createArchive(
+            from: [validSymlinkPkg],
+            destinationArchiveURL: validSymTar,
+            format: .tarGz,
+            stripDSStore: true,
+            progressHandler: nil
+        )
+        let symOutDir = sandbox.url("OutSym", isDirectory: true)
+        try FileManager.default.createDirectory(at: symOutDir, withIntermediateDirectories: true)
+        let extractedValidSym = try await archiveService.extractArchive(at: validSymTar, to: symOutDir)
+        #expect(extractedValidSym.lastPathComponent == "SingleRoot")
+        #expect(try sandbox.readText(at: extractedValidSym.appendingPathComponent("Sub/ok_link")) == "hello")
+
+        let escapingSymlinkPkg = sandbox.url("SymlinkEscapeSrc/EscapeRoot", isDirectory: true)
+        try sandbox.writeText("payload", at: "SymlinkEscapeSrc/EscapeRoot/payload.txt")
+        try FileManager.default.createSymbolicLink(
+            atPath: escapingSymlinkPkg.appendingPathComponent("bad_link").path,
+            withDestinationPath: "../outside_sibling"
+        )
+        let escapingSymTar = sandbox.url("Archives/escape-single-root.tar.gz")
+        _ = try await archiveService.createArchive(
+            from: [escapingSymlinkPkg],
+            destinationArchiveURL: escapingSymTar,
+            format: .tarGz,
+            stripDSStore: true,
+            progressHandler: nil
+        )
+        await #expect(throws: FinderPlusError.self) {
+            _ = try await archiveService.extractArchive(at: escapingSymTar, to: symOutDir)
+        }
+        #expect(!FileManager.default.fileExists(atPath: symOutDir.appendingPathComponent("EscapeRoot").path))
 
         // `.7z`, `.tar.xz`, `.tar.zst`, and plain `.tar` round-trip & `-slt` parser
         let rootFile1 = try sandbox.writeText("one", at: "FlatSrc/one.txt")

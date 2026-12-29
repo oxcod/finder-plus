@@ -177,7 +177,18 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
         if topEntries.count == 1 {
             let singleItem = topEntries[0]
             let singleStat = POSIXFileHelpers.lstatInfo(at: singleItem)
+            if singleStat?.isSymlink == true {
+                throw FinderPlusError.archiveOperationFailed(
+                    "Blocked unsafe top-level symlink \"\(singleItem.lastPathComponent)\" in single-entry archive"
+                )
+            }
             let isDir = singleStat?.isDirectory ?? false
+            if isDir {
+                // Critical containment check BEFORE flattening 1 level upward into `destinationDirectory`:
+                // every relative symlink inside `singleItem` (e.g. `../sibling`) must resolve strictly inside
+                // `singleItem` itself — not merely inside `stageDir`!
+                try Self.validateExtractedTreeContainsNoEscapingSymlinks(in: singleItem)
+            }
             let candidateTarget = dstDir.appendingPathComponent(singleItem.lastPathComponent, isDirectory: isDir).standardizedFileURL
             let disambiguatedTarget = POSIXFileHelpers.disambiguatedKeepBothURL(for: candidateTarget)
             do {
@@ -302,13 +313,79 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
         }
     }
 
-    static func validateExtractedTreeContainsNoEscapingSymlinks(in stageDir: URL) throws {
-        let canonicalStage = stageDir.resolvingSymlinksInPath().standardizedFileURL
-        let allowedPrefix = canonicalStage.path.hasSuffix("/") ? canonicalStage.path : canonicalStage.path + "/"
+    static func validateExtractedTreeContainsNoEscapingSymlinks(in containmentRootDir: URL) throws {
+        let canonicalRoot = containmentRootDir.resolvingSymlinksInPath().standardizedFileURL
+        let allowedPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
         let fm = FileManager.default
 
+        func isContained(_ path: String) -> Bool {
+            path == canonicalRoot.path || path.hasPrefix(allowedPrefix)
+        }
+
+        func resolveContainedSymlink(
+            target rawTarget: String,
+            fromDirectory baseDir: URL,
+            linkName: String,
+            depth: Int
+        ) throws -> URL {
+            if depth > 32 {
+                throw FinderPlusError.archiveOperationFailed(
+                    "Blocked cyclic symlink \"\(linkName)\" exceeding maximum link depth"
+                )
+            }
+            if rawTarget.hasPrefix("/") || rawTarget.hasPrefix("\\") {
+                let absPath = URL(fileURLWithPath: rawTarget).standardizedFileURL.path
+                guard isContained(absPath) else {
+                    throw FinderPlusError.archiveOperationFailed(
+                        "Blocked unsafe symlink \"\(linkName)\" escaping extraction directory"
+                    )
+                }
+                return URL(fileURLWithPath: absPath)
+            }
+
+            var cursor = baseDir.standardizedFileURL
+            guard isContained(cursor.path) else {
+                throw FinderPlusError.archiveOperationFailed(
+                    "Blocked unsafe symlink \"\(linkName)\" escaping extraction directory"
+                )
+            }
+
+            let normalized = rawTarget.replacingOccurrences(of: "\\", with: "/")
+            for segment in normalized.split(separator: "/", omittingEmptySubsequences: true) {
+                if segment == "." {
+                    continue
+                } else if segment == ".." {
+                    cursor = cursor.deletingLastPathComponent().standardizedFileURL
+                    guard isContained(cursor.path) else {
+                        throw FinderPlusError.archiveOperationFailed(
+                            "Blocked unsafe symlink \"\(linkName)\" escaping extraction root via '..'"
+                        )
+                    }
+                } else {
+                    let nextURL = cursor.appendingPathComponent(String(segment))
+                    if let nextStat = POSIXFileHelpers.lstatInfo(at: nextURL), nextStat.isSymlink {
+                        let nestedTarget = try fm.destinationOfSymbolicLink(atPath: nextURL.path)
+                        cursor = try resolveContainedSymlink(
+                            target: nestedTarget,
+                            fromDirectory: cursor,
+                            linkName: nextURL.lastPathComponent,
+                            depth: depth + 1
+                        )
+                    } else {
+                        cursor = nextURL.standardizedFileURL
+                    }
+                    guard isContained(cursor.path) else {
+                        throw FinderPlusError.archiveOperationFailed(
+                            "Blocked unsafe symlink \"\(linkName)\" escaping extraction directory"
+                        )
+                    }
+                }
+            }
+            return cursor
+        }
+
         guard let enumerator = fm.enumerator(
-            at: stageDir,
+            at: containmentRootDir,
             includingPropertiesForKeys: nil,
             options: []
         ) else {
@@ -320,19 +397,13 @@ public struct ArchiveService: ArchiveServiceProtocol, Sendable {
             if st.isSymlink {
                 enumerator.skipDescendants()
                 let linkTarget = try fm.destinationOfSymbolicLink(atPath: itemURL.path)
-                let resolvedTargetURL: URL
-                if linkTarget.hasPrefix("/") {
-                    resolvedTargetURL = URL(fileURLWithPath: linkTarget).standardizedFileURL
-                } else {
-                    let parentCanonical = itemURL.deletingLastPathComponent().resolvingSymlinksInPath()
-                    resolvedTargetURL = URL(fileURLWithPath: linkTarget, relativeTo: parentCanonical).standardizedFileURL
-                }
-                let resolvedPath = resolvedTargetURL.path
-                if resolvedPath != canonicalStage.path && !resolvedPath.hasPrefix(allowedPrefix) {
-                    throw FinderPlusError.archiveOperationFailed(
-                        "Blocked unsafe symlink \"\(itemURL.lastPathComponent)\" escaping extraction directory"
-                    )
-                }
+                let parentCanonical = itemURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+                _ = try resolveContainedSymlink(
+                    target: linkTarget,
+                    fromDirectory: parentCanonical,
+                    linkName: itemURL.lastPathComponent,
+                    depth: 0
+                )
             }
         }
     }

@@ -233,6 +233,39 @@ public actor FootprintsJournal {
             return
         }
 
+        // Temporarily add owner `rwx` (`0o700`) on any identity-verified operation-owned directories that have
+        // restrictive modes (e.g. `0o555` cloned read-only folders), walking shallowest-first so nested `lstat`,
+        // `unlink`, and `rmdir` succeed cleanly. Any owned directory that survives undo (e.g. `ENOTEMPTY` due to
+        // user-added files or Phase-1 modification abort) has its original mode restored in `defer`!
+        let ownedDirsShallowFirst = entry.createdManifest
+            .filter(\.isDirectory)
+            .sorted { $0.url.pathComponents.count < $1.url.pathComponents.count }
+
+        var relaxedOwnedDirectories: [(entry: CreatedArtifactManifestEntry, originalMode: mode_t)] = []
+        for dirEntry in ownedDirsShallowFirst {
+            guard let cur = POSIXFileHelpers.lstatInfo(at: dirEntry.url),
+                  cur.isDirectory && !cur.isSymlink,
+                  Int32(cur.device) == dirEntry.device && UInt64(cur.inode) == dirEntry.inode else {
+                continue
+            }
+            let origMode = cur.mode & 0o7777
+            if (origMode & 0o700) != 0o700 {
+                if Darwin.chmod(dirEntry.url.path, origMode | 0o700) == 0 {
+                    relaxedOwnedDirectories.append((dirEntry, origMode))
+                }
+            }
+        }
+
+        defer {
+            for item in relaxedOwnedDirectories.reversed() {
+                if let cur = POSIXFileHelpers.lstatInfo(at: item.entry.url),
+                   cur.isDirectory && !cur.isSymlink,
+                   Int32(cur.device) == item.entry.device && UInt64(cur.inode) == item.entry.inode {
+                    _ = Darwin.chmod(item.entry.url.path, item.originalMode)
+                }
+            }
+        }
+
         // Order deepest paths first; at equal path depth, unlink leaf files/symlinks before `rmdir` on directories!
         let ordered = entry.createdManifest.sorted { lhs, rhs in
             let lDepth = lhs.url.pathComponents.count

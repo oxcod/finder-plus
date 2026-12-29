@@ -800,6 +800,12 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             tracker: &tracker
         )
 
+        // Honor `.skip` immediately — even if `dst` disappeared while the conflict dialog was open,
+        // choosing Skip must NEVER execute a copy or move!
+        if chosenResolution == .skip {
+            return nil
+        }
+
         // TOCTOU re-verification after `await conflictHandler` suspension:
         guard let srcStat = POSIXFileHelpers.lstatInfo(at: src) else {
             throw FinderPlusError.itemNotFound(src)
@@ -849,7 +855,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             try replaceDestinationJournaled(from: src, at: dst, isMove: isMove, tracker: &tracker)
             if isMove {
                 tracker.movedPairs[src] = dst
-            } else {
+            } else if !tracker.createdTopArtifacts.contains(dst) {
                 tracker.createdTopArtifacts.append(dst)
             }
             return dst
@@ -1147,42 +1153,83 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         tracker: inout TransferTracker
     ) throws {
         let fm = FileManager.default
-        let stageBackupURL = dst.deletingLastPathComponent()
+        let cleanDst = dst.standardizedFileURL
+        let cleanDstPrefix = cleanDst.path.hasSuffix("/") ? cleanDst.path : cleanDst.path + "/"
+
+        // Check whether `dst` was created or moved into place earlier within THIS SAME batch operation
+        // (e.g. copying/moving `[Dir1/foo.txt, Dir2/foo.txt]` into an initially empty destination and choosing `.replace`).
+        let wasCreatedEarlierInThisBatch = tracker.createdManifest.contains {
+            $0.url == cleanDst || $0.url.path.hasPrefix(cleanDstPrefix)
+        }
+        let displacedIntraBatchMoveSource = tracker.movedPairs.first {
+            $0.value.standardizedFileURL == cleanDst
+        }?.key
+
+        let savedManifestEntries: [CreatedArtifactManifestEntry] = wasCreatedEarlierInThisBatch
+            ? tracker.createdManifest.filter { $0.url == cleanDst || $0.url.path.hasPrefix(cleanDstPrefix) }
+            : []
+
+        let stageBackupURL = cleanDst.deletingLastPathComponent()
             .appendingPathComponent(".fp-replace-bak-\(UUID().uuidString)")
         do {
-            try fm.moveItem(at: dst, to: stageBackupURL)
+            try fm.moveItem(at: cleanDst, to: stageBackupURL)
         } catch {
-            throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: dst)
+            throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: cleanDst)
+        }
+
+        if wasCreatedEarlierInThisBatch {
+            tracker.createdManifest.removeAll {
+                $0.url == cleanDst || $0.url.path.hasPrefix(cleanDstPrefix)
+            }
         }
 
         do {
             if isMove {
-                try moveNonColliding(from: src, to: dst, tracker: &tracker)
+                try moveNonColliding(from: src, to: cleanDst, tracker: &tracker)
             } else {
-                try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
+                try cloneTreeNonColliding(from: src, to: cleanDst, tracker: &tracker)
             }
         } catch {
-            try? fm.removeItem(at: dst)
-            try? fm.moveItem(at: stageBackupURL, to: dst)
+            try? fm.removeItem(at: cleanDst)
+            try? fm.moveItem(at: stageBackupURL, to: cleanDst)
+            if wasCreatedEarlierInThisBatch {
+                tracker.createdManifest.append(contentsOf: savedManifestEntries)
+            }
             throw error
+        }
+
+        if wasCreatedEarlierInThisBatch && displacedIntraBatchMoveSource == nil {
+            // Displaced item was only an intra-batch intermediate copy that did NOT exist before this operation started:
+            // discard the intermediate backup so Undo cleanly unlinks the final `dst` back to an empty destination!
+            try? fm.removeItem(at: stageBackupURL)
+            return
+        }
+
+        // If an earlier item in a multi-source Move batch was displaced by a later item in the same batch,
+        // route its backup restoration back to its own `displacedIntraBatchMoveSource`!
+        let backupRestoreTarget: URL
+        if let displacedSrc = displacedIntraBatchMoveSource {
+            tracker.movedPairs.removeValue(forKey: displacedSrc)
+            backupRestoreTarget = displacedSrc
+        } else {
+            backupRestoreTarget = cleanDst
         }
 
         // Preserve the displaced original inside `UndoBackups/<opID>/...` so `Cmd+Z` restores it cleanly!
         tracker.nextBackupSlot += 1
         let persistentBackupDir = tracker.backupDirectory
         let persistentBackupURL = persistentBackupDir
-            .appendingPathComponent("\(tracker.nextBackupSlot)-\(dst.lastPathComponent)")
+            .appendingPathComponent("\(tracker.nextBackupSlot)-\(cleanDst.lastPathComponent)")
         do {
             try fm.createDirectory(at: persistentBackupDir, withIntermediateDirectories: true)
             try fm.moveItem(at: stageBackupURL, to: persistentBackupURL)
             tracker.replacedBackups.append(ReplacedItemBackupEntry(
-                destinationURL: dst,
+                destinationURL: backupRestoreTarget,
                 backupURL: persistentBackupURL
             ))
         } catch {
-            // If moving to Application Support fails (e.g. read-only test env), keep the stage backup tracked where it sits.
             tracker.replacedBackups.append(ReplacedItemBackupEntry(
-                destinationURL: dst,
+                destinationURL: backupRestoreTarget,
                 backupURL: stageBackupURL
             ))
         }

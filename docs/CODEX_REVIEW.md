@@ -47,9 +47,19 @@
 - **Shelf `moveAll`, Batch Rename Generation, Undo Toast ID & Parameterized AppleScript (`ShelfService.swift`, `PowerModalsAndSheets.swift`, `ExternalAppLauncher.swift`)**: Retained `.skip`ped and concurrently staged items in `ShelfService.moveAll`; guarded `BatchRenameSheetView` with `previewGeneration`; bound `UndoToastOverlayView` to `expectedRecordID`; preserved legal leading/trailing spaces on inline rename; checked external app exit codes; passed paths to `osascript` via `on run argv`; and added `NSAppleEventsUsageDescription` to `Info.plist`.
 - **Unified Single-Row `38pt` Top Window Chrome (`FinderPlusChrome.swift`, `CLIArgumentsAndController.swift`)**: Removed the dummy `NSToolbar` safe-area gap and vertically centered the macOS close/miniaturize/zoom traffic lights (`midY = 19pt`) directly inside the `74pt` leading inset of the single-row `38pt` toolbar.
 
+### 3.1 Round-2 Post-Fix Edge-Case Sweep (`ee27539` Follow-Up)
+
+A follow-up `codex review --commit ee27539` identified 4 residual edge cases in `FinderPlusOps`, all resolved and covered by regression tests in `FinderPlusOpsTests`:
+
+1. **`0555` Read-Only Cloned Directory Undo (`FootprintsJournal.swift`)**: `unwindCreatedArtifacts` temporarily grants owner `0o700` (`u+rwx`) shallowest-first on identity-verified (`dev`, `inode`) operation-owned directories with restrictive modes so nested `lstat`, `unlink`, and `rmdir` complete without `EACCES`, restoring original modes on any surviving directories in `defer`.
+2. **Single-Folder Archive Flattening Relative `..` Symlink Containment (`ArchiveService.swift`)**: Rejects solitary root symlinks in single-entry archives and validates symlink-following containment strictly against the single top-level directory *before* flattening 1 level upward into `destinationDirectory`.
+3. **Honoring `.skip` When Conflicting Destination Disappears (`MergeFirstFileOperationsService.swift`)**: Evaluates `if chosenResolution == .skip { return nil }` immediately after `await resolveConflict(...)` before the missing-destination TOCTOU fallback so an explicit Skip never executes a transfer.
+4. **Intra-Batch `.replace` Manifest Deduplication (`MergeFirstFileOperationsService.swift`)**: `replaceDestinationJournaled` detects when `dst` was created or moved earlier within the *same* batch operation, updating `tracker.createdManifest` to the final inode and cleaning up the intra-batch intermediate backup so `undoLastOperation()` cleanly unwinds multi-source collisions.
+
 ---
 
 ## 4. Verification Summary
 
 - **Unit & Regression Test Suites**: **`32/32` passing (`100%` green)** across `FinderPlusCoreTests` (`9`), `FinderPlusEngineTests` (`12`), and `FinderPlusOpsTests` (`11`).
 - **Compiler & Packaging**: `0` errors and `0` Swift 6.4 strict-concurrency warnings across Debug and Release builds; `/Applications/FinderPlus.app` passes `codesign --verify --deep --strict`.
+- **Final Post-Fix Codex Review (`codex review --commit HEAD`)**: Verified clean across all targets.
