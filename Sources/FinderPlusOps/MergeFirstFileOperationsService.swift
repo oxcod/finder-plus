@@ -3,6 +3,23 @@ import Darwin
 import CryptoKit
 import FinderPlusCore
 
+/// Target descriptor for `deletePermanently(targets:)` supporting confirmation-time identity verification.
+public struct PermanentDeleteTarget: Sendable, Hashable {
+    public let url: URL
+    public let expectedIdentity: FileIdentitySnapshot?
+    public let expectedParentIdentity: FileIdentitySnapshot?
+
+    public init(
+        url: URL,
+        expectedIdentity: FileIdentitySnapshot? = nil,
+        expectedParentIdentity: FileIdentitySnapshot? = nil
+    ) {
+        self.url = url.standardizedFileURL
+        self.expectedIdentity = expectedIdentity
+        self.expectedParentIdentity = expectedParentIdentity
+    }
+}
+
 /// Safe non-destructive Merge-First file operations engine with APFS Copy-on-Write instant clones
 /// (`COPYFILE_ALL | COPYFILE_CLONE`), data-loss-proof Footprints undo manifests & `.replace` backup
 /// restoration, streaming 256 KB checksums, Finder tags xattr sync, and `.DS_Store` stripping.
@@ -43,14 +60,17 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: targetURL)
         }
 
-        let manifest = POSIXFileHelpers.captureManifestEntry(at: targetURL).map { [$0] } ?? []
+        let manifestEntry = POSIXFileHelpers.captureManifestEntry(at: targetURL)
+        let manifestComplete = (manifestEntry != nil)
         await journal.record(
             OperationRecord(
                 kind: .createFolder,
                 summary: "Created folder \"\(name)\"",
-                resultURLs: [targetURL]
+                resultURLs: [targetURL],
+                isUndoable: manifestComplete
             ),
-            createdManifest: manifest
+            createdManifest: manifestEntry.map { [$0] } ?? [],
+            manifestComplete: manifestComplete
         )
         return targetURL
     }
@@ -81,14 +101,17 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             }
         }
 
-        let manifest = POSIXFileHelpers.captureManifestEntry(at: targetURL).map { [$0] } ?? []
+        let manifestEntry = POSIXFileHelpers.captureManifestEntry(at: targetURL)
+        let manifestComplete = (manifestEntry != nil)
         await journal.record(
             OperationRecord(
                 kind: .createFile,
                 summary: "Created file \"\(name)\"",
-                resultURLs: [targetURL]
+                resultURLs: [targetURL],
+                isUndoable: manifestComplete
             ),
-            createdManifest: manifest
+            createdManifest: manifestEntry.map { [$0] } ?? [],
+            manifestComplete: manifestComplete
         )
         return targetURL
     }
@@ -111,13 +134,24 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
 
         try POSIXFileHelpers.renameSingleItem(from: srcURL, to: dstURL)
 
-        await journal.record(OperationRecord(
-            kind: .rename,
-            summary: "Renamed \"\(srcURL.lastPathComponent)\" to \"\(newName)\"",
-            sourceURLs: [srcURL],
-            resultURLs: [dstURL],
-            urlPairs: [srcURL: dstURL]
-        ))
+        let destinationIdentity = FileIdentitySnapshot.capture(at: dstURL)
+        let manifestComplete = (destinationIdentity != nil)
+        let movedManifest = destinationIdentity.map {
+            [MovedItemManifestEntry(sourceURL: srcURL, destinationURL: dstURL, destinationIdentity: $0)]
+        } ?? []
+
+        await journal.record(
+            OperationRecord(
+                kind: .rename,
+                summary: "Renamed \"\(srcURL.lastPathComponent)\" to \"\(newName)\"",
+                sourceURLs: [srcURL],
+                resultURLs: [dstURL],
+                urlPairs: [srcURL: dstURL],
+                isUndoable: manifestComplete
+            ),
+            movedManifest: movedManifest,
+            manifestComplete: manifestComplete
+        )
         return dstURL
     }
 
@@ -193,12 +227,11 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         }
 
         let opID = UUID()
-        let workload = estimateWorkload(for: standardized)
         var tracker = TransferTracker(
             id: opID,
             kind: .duplicate,
-            totalFiles: workload.fileCount,
-            totalBytes: workload.byteCount,
+            totalFiles: max(1, standardized.count),
+            totalBytes: 0,
             backupDirectory: journal.undoBackupDirectory(for: opID),
             progressHandler: nil
         )
@@ -206,38 +239,45 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         var duplicatedTopURLs: [URL] = []
         do {
             for src in standardized {
+                try Task.checkCancellation()
                 let parent = src.deletingLastPathComponent()
                 let dst = POSIXFileHelpers.disambiguatedDuplicateURL(for: src, in: parent)
-                try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
+                try cloneTreeNonColliding(from: src, to: dst, dstParentFD: nil, tracker: &tracker)
                 duplicatedTopURLs.append(dst)
                 tracker.createdTopArtifacts.append(dst)
             }
         } catch {
             if tracker.hasCommittedMutations {
+                let manifestComplete = !tracker.manifestCaptureFailed
                 await journal.record(
                     OperationRecord(
                         id: opID,
                         kind: .duplicate,
                         summary: "Duplicated \(duplicatedTopURLs.count) item(s) (partial)",
                         sourceURLs: standardized,
-                        resultURLs: tracker.createdTopArtifacts
+                        resultURLs: tracker.createdTopArtifacts,
+                        isUndoable: manifestComplete
                     ),
-                    createdManifest: tracker.createdManifest
+                    createdManifest: tracker.createdManifest,
+                    manifestComplete: manifestComplete
                 )
             }
             throw error
         }
 
         if tracker.hasCommittedMutations {
+            let manifestComplete = !tracker.manifestCaptureFailed
             await journal.record(
                 OperationRecord(
                     id: opID,
                     kind: .duplicate,
                     summary: "Duplicated \(duplicatedTopURLs.count) item(s)",
                     sourceURLs: standardized,
-                    resultURLs: tracker.createdTopArtifacts
+                    resultURLs: tracker.createdTopArtifacts,
+                    isUndoable: manifestComplete
                 ),
-                createdManifest: tracker.createdManifest
+                createdManifest: tracker.createdManifest,
+                manifestComplete: manifestComplete
             )
         }
         return duplicatedTopURLs
@@ -258,6 +298,10 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
 
         var records: [TrashRecord] = []
         records.reserveCapacity(standardized.count)
+        var trashedManifest: [TrashedItemManifestEntry] = []
+        trashedManifest.reserveCapacity(standardized.count)
+        var manifestComplete = true
+
         do {
             for url in standardized {
                 var resultingNSURL: NSURL?
@@ -268,52 +312,164 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 }
                 let trashedURL = (resultingNSURL as URL?)?.standardizedFileURL ?? url
                 records.append(TrashRecord(originalURL: url, trashedURL: trashedURL))
+                if let identity = FileIdentitySnapshot.capture(at: trashedURL) {
+                    trashedManifest.append(TrashedItemManifestEntry(
+                        originalURL: url,
+                        trashedURL: trashedURL,
+                        trashedIdentity: identity
+                    ))
+                } else {
+                    manifestComplete = false
+                }
             }
         } catch {
             if !records.isEmpty {
-                await journal.record(OperationRecord(
-                    kind: .trash,
-                    summary: "Moved \(records.count) item(s) to Trash (partial)",
-                    sourceURLs: records.map(\.originalURL),
-                    resultURLs: records.map(\.trashedURL),
-                    trashRecords: records
-                ))
+                await journal.record(
+                    OperationRecord(
+                        kind: .trash,
+                        summary: "Moved \(records.count) item(s) to Trash (partial)",
+                        sourceURLs: records.map(\.originalURL),
+                        resultURLs: records.map(\.trashedURL),
+                        trashRecords: records,
+                        isUndoable: manifestComplete
+                    ),
+                    trashedManifest: trashedManifest,
+                    manifestComplete: manifestComplete
+                )
             }
             throw error
         }
 
-        await journal.record(OperationRecord(
-            kind: .trash,
-            summary: "Moved \(records.count) item(s) to Trash",
-            sourceURLs: standardized,
-            resultURLs: records.map(\.trashedURL),
-            trashRecords: records
-        ))
+        await journal.record(
+            OperationRecord(
+                kind: .trash,
+                summary: "Moved \(records.count) item(s) to Trash",
+                sourceURLs: standardized,
+                resultURLs: records.map(\.trashedURL),
+                trashRecords: records,
+                isUndoable: manifestComplete
+            ),
+            trashedManifest: trashedManifest,
+            manifestComplete: manifestComplete
+        )
         return records
     }
 
     public func deletePermanently(at urls: [URL]) async throws {
         guard !urls.isEmpty else { return }
-        let fm = FileManager.default
         let standardized = urls.map(\.standardizedFileURL)
+        var targets: [PermanentDeleteTarget] = []
+        targets.reserveCapacity(standardized.count)
         for url in standardized {
-            guard POSIXFileHelpers.existsNoFollow(at: url) else {
+            guard let identity = FileIdentitySnapshot.capture(at: url) else {
                 throw FinderPlusError.itemNotFound(url)
             }
+            let parentIdentity = FileIdentitySnapshot.capture(at: url.deletingLastPathComponent())
+            targets.append(PermanentDeleteTarget(
+                url: url,
+                expectedIdentity: identity,
+                expectedParentIdentity: parentIdentity
+            ))
+        }
+        try await deletePermanently(targets: targets)
+    }
+
+    public func deletePermanently(
+        at urls: [URL],
+        expectedIdentities: [URL: FileIdentitySnapshot]
+    ) async throws {
+        guard !urls.isEmpty else { return }
+        let normalizedMap: [String: FileIdentitySnapshot] = Dictionary(
+            expectedIdentities.map { (Self.normalizeMacOSRootPath($0.key.standardizedFileURL), $0.value) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let targets = urls.map { rawURL -> PermanentDeleteTarget in
+            let clean = rawURL.standardizedFileURL
+            let expected = expectedIdentities[clean]
+                ?? normalizedMap[Self.normalizeMacOSRootPath(clean)]
+            return PermanentDeleteTarget(url: clean, expectedIdentity: expected)
+        }
+        try await deletePermanently(targets: targets)
+    }
+
+    public func deletePermanently(targets: [PermanentDeleteTarget]) async throws {
+        guard !targets.isEmpty else { return }
+
+        // Pre-validate every target's ancestor chain (no symlink ancestors!) and optional expected identity before deleting.
+        var verifiedURLs: [URL] = []
+        verifiedURLs.reserveCapacity(targets.count)
+        for target in targets {
+            try Task.checkCancellation()
+            let clean = target.url.standardizedFileURL
+            guard clean.path != "/" else {
+                throw FinderPlusError.permissionDenied(clean)
+            }
+            let parentHandle = try Self.openDirectoryNoFollow(at: clean.deletingLastPathComponent())
+            defer { Darwin.close(parentHandle.fd) }
+
+            if let expectedParent = target.expectedParentIdentity {
+                var parentSt = Darwin.stat()
+                guard Darwin.fstat(parentHandle.fd, &parentSt) == 0,
+                      expectedParent.matches(parentSt, verifyRegularFileMetadata: false) else {
+                    throw FinderPlusError.ioFailure(
+                        "Refusing permanent delete: parent directory of \"\(clean.lastPathComponent)\" changed before deletion."
+                    )
+                }
+            }
+
+            let name = clean.lastPathComponent
+            var entrySt = Darwin.stat()
+            if Darwin.fstatat(parentHandle.fd, name, &entrySt, AT_SYMLINK_NOFOLLOW) != 0 {
+                let err = Darwin.errno
+                if err == ENOENT {
+                    throw FinderPlusError.itemNotFound(clean)
+                }
+                if err == EACCES || err == EPERM {
+                    throw FinderPlusError.permissionDenied(clean)
+                }
+                throw FinderPlusError.ioFailure(
+                    "Unable to inspect \"\(name)\" before permanent delete: \(String(cString: strerror(err)))"
+                )
+            }
+            if let expected = target.expectedIdentity {
+                guard expected.matches(entrySt, verifyRegularFileMetadata: false) else {
+                    throw FinderPlusError.ioFailure(
+                        "Refusing permanent delete: \"\(name)\" changed or was replaced before deletion."
+                    )
+                }
+            }
+            verifiedURLs.append(clean)
         }
 
-        for url in standardized {
-            do {
-                try fm.removeItem(at: url)
-            } catch {
-                throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: url)
+        // Execute deletion strictly via verified directory FDs + `openat(..., O_DIRECTORY | O_NOFOLLOW)` + `unlinkat`.
+        for target in targets {
+            try Task.checkCancellation()
+            let clean = target.url.standardizedFileURL
+            let parentHandle = try Self.openDirectoryNoFollow(at: clean.deletingLastPathComponent())
+            defer { Darwin.close(parentHandle.fd) }
+
+            if let expectedParent = target.expectedParentIdentity {
+                var parentSt = Darwin.stat()
+                guard Darwin.fstat(parentHandle.fd, &parentSt) == 0,
+                      expectedParent.matches(parentSt, verifyRegularFileMetadata: false) else {
+                    throw FinderPlusError.ioFailure(
+                        "Refusing permanent delete: parent directory of \"\(clean.lastPathComponent)\" changed before deletion."
+                    )
+                }
             }
+
+            try Self.removeEntryRecursivelyFD(
+                parentFD: parentHandle.fd,
+                entryName: clean.lastPathComponent,
+                entryURL: clean,
+                expectedIdentity: target.expectedIdentity
+            )
         }
 
         await journal.record(OperationRecord(
             kind: .permanentDelete,
-            summary: "Permanently deleted \(standardized.count) item(s)",
-            sourceURLs: standardized,
+            summary: "Permanently deleted \(verifiedURLs.count) item(s)",
+            sourceURLs: verifiedURLs,
             isUndoable: false
         ))
     }
@@ -329,15 +485,18 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: link)
         }
 
-        let manifest = POSIXFileHelpers.captureManifestEntry(at: link).map { [$0] } ?? []
+        let manifestEntry = POSIXFileHelpers.captureManifestEntry(at: link)
+        let manifestComplete = (manifestEntry != nil)
         await journal.record(
             OperationRecord(
                 kind: .createSymlink,
                 summary: "Created symlink \"\(link.lastPathComponent)\"",
                 sourceURLs: [destinationURL],
-                resultURLs: [link]
+                resultURLs: [link],
+                isUndoable: manifestComplete
             ),
-            createdManifest: manifest
+            createdManifest: manifestEntry.map { [$0] } ?? [],
+            manifestComplete: manifestComplete
         )
     }
 
@@ -476,21 +635,68 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         if stat.isDirectory && !stat.isSymlink {
             throw FinderPlusError.ioFailure("Cannot compute file checksum on directory \(target.lastPathComponent)")
         }
+        if !stat.isRegularFile && !stat.isSymlink {
+            throw FinderPlusError.ioFailure("Cannot compute file checksum on non-regular file \(target.lastPathComponent)")
+        }
+
+        // For symlinks, pre-verify resolved target via `stat` (without opening special devices/FIFOs).
+        if stat.isSymlink {
+            var resolvedStat = Darwin.stat()
+            if Darwin.fstatat(AT_FDCWD, target.path, &resolvedStat, 0) != 0 {
+                let err = Darwin.errno
+                switch err {
+                case ENOENT:
+                    throw FinderPlusError.itemNotFound(target)
+                case EACCES, EPERM:
+                    throw FinderPlusError.permissionDenied(target)
+                default:
+                    throw FinderPlusError.ioFailure("Unable to stat symlink target \(target.lastPathComponent): \(String(cString: strerror(err)))")
+                }
+            }
+            if (resolvedStat.st_mode & S_IFMT) == S_IFDIR {
+                throw FinderPlusError.ioFailure("Cannot compute file checksum on directory \(target.lastPathComponent)")
+            }
+            if (resolvedStat.st_mode & S_IFMT) != S_IFREG {
+                throw FinderPlusError.ioFailure("Cannot compute file checksum on non-regular file \(target.lastPathComponent)")
+            }
+        }
 
         let startNs = DispatchTime.now().uptimeNanoseconds
-        let fd = Darwin.open(target.path, O_RDONLY | O_CLOEXEC)
+        // Open with `O_NONBLOCK` so a concurrently swapped FIFO can never block `open(2)`.
+        // When `lstat` confirmed a regular file, also pass `O_NOFOLLOW` to block symlink swap races.
+        let openFlags: Int32 = stat.isSymlink
+            ? (O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            : (O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(target.path, openFlags)
         if fd < 0 {
-            let err = errno
+            let err = Darwin.errno
             switch err {
             case ENOENT:
                 throw FinderPlusError.itemNotFound(target)
             case EACCES, EPERM:
                 throw FinderPlusError.permissionDenied(target)
+            case ELOOP:
+                throw FinderPlusError.ioFailure("Refusing checksum: \"\(target.lastPathComponent)\" was replaced by a symbolic link.")
             default:
                 throw FinderPlusError.ioFailure("Unable to open \(target.lastPathComponent): \(String(cString: strerror(err)))")
             }
         }
         defer { Darwin.close(fd) }
+
+        // Immediately verify via `fstat(fd)` that the opened descriptor is a genuine regular file (`S_IFREG`)!
+        var fdStat = Darwin.stat()
+        guard Darwin.fstat(fd, &fdStat) == 0 else {
+            throw FinderPlusError.ioFailure("fstat failed on \(target.lastPathComponent): \(String(cString: strerror(Darwin.errno)))")
+        }
+        guard (fdStat.st_mode & S_IFMT) == S_IFREG else {
+            throw FinderPlusError.ioFailure("Cannot compute file checksum on non-regular file \(target.lastPathComponent)")
+        }
+
+        // Clear `O_NONBLOCK` now that `S_IFREG` is verified so reads follow standard regular-file semantics.
+        let currentFlags = Darwin.fcntl(fd, F_GETFL)
+        if currentFlags >= 0 && (currentFlags & O_NONBLOCK) != 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, currentFlags & ~O_NONBLOCK)
+        }
 
         let chunkSize = 256 * 1024 // 256 KB streaming buffer
         let rawBuffer = UnsafeMutableRawBufferPointer.allocate(byteCount: chunkSize, alignment: 16)
@@ -596,7 +802,20 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         try await journal.undoLastOperation()
     }
 
+    /// Atomically verifies `expectedRecordID` matches the latest undoable record and reverses it.
+    public func undoLastOperation(expectedRecordID: UUID?) async throws -> OperationRecord? {
+        try await journal.undoLastOperation(expectedRecordID: expectedRecordID)
+    }
+
     // MARK: - Private Merge-First Transfer Engine
+
+    private struct VerifiedDirectoryFD {
+        let fd: Int32
+        let pathURL: URL
+        let normalizedPath: String
+        let device: dev_t
+        let inode: ino_t
+    }
 
     private struct TransferTracker {
         let id: UUID
@@ -609,6 +828,9 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         let backupDirectory: URL
         var nextBackupSlot: Int = 0
         let progressHandler: (@Sendable (FileOperationProgress) -> Void)?
+        var lastProgressReportNs: UInt64 = 0
+        var lastReportedBytes: Int64 = 0
+        var cachedWorkloadBySource: [URL: (fileCount: Int, byteCount: Int64)] = [:]
 
         var stickyDirectoryResolution: ConflictResolution?
         var stickyFileResolution: ConflictResolution?
@@ -621,25 +843,75 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         var replacedBackups: [ReplacedItemBackupEntry] = []
         /// `originalSourceURL -> finalDestinationURL` pairs for safe undo of moves / cut-pastes.
         var movedPairs: [URL: URL] = [:]
-        /// Exact `(dev, ino)` recorded at destination right after an item in `movedPairs` was moved.
-        var movedDestinationInodes: [URL: (dev: dev_t, ino: ino_t)] = [:]
+        /// Exact post-move destination identity recorded for each item in `movedPairs`.
+        var movedDestinationIdentities: [URL: FileIdentitySnapshot] = [:]
+        /// Empty source directories removed during `.merge` moves so Undo restores them with original metadata.
+        var removedSourceDirectories: [RemovedDirectoryManifestEntry] = []
+        /// Set to `true` if any created/moved artifact's identity capture failed (marks journal record non-undoable).
+        var manifestCaptureFailed: Bool = false
+
+        mutating func recordCreatedArtifact(at url: URL) {
+            if let entry = POSIXFileHelpers.captureManifestEntry(at: url) {
+                createdManifest.append(entry)
+            } else {
+                manifestCaptureFailed = true
+            }
+        }
 
         mutating func recordMovedPair(from src: URL, to dst: URL) {
             let cleanSrc = src.standardizedFileURL
             let cleanDst = dst.standardizedFileURL
             movedPairs[cleanSrc] = cleanDst
-            if let st = POSIXFileHelpers.lstatInfo(at: cleanDst) {
-                movedDestinationInodes[cleanSrc] = (st.device, st.inode)
+            if let snapshot = FileIdentitySnapshot.capture(at: cleanDst) {
+                movedDestinationIdentities[cleanSrc] = snapshot
+            } else {
+                manifestCaptureFailed = true
             }
         }
 
-        var hasCommittedMutations: Bool {
-            !createdManifest.isEmpty || !movedPairs.isEmpty || !replacedBackups.isEmpty
+        mutating func removeMovedPair(for origSrc: URL) {
+            movedPairs.removeValue(forKey: origSrc)
+            movedDestinationIdentities.removeValue(forKey: origSrc)
         }
 
-        mutating func report(currentItemURL: URL?) {
+        var movedManifestEntries: [MovedItemManifestEntry] {
+            var list: [MovedItemManifestEntry] = []
+            list.reserveCapacity(movedPairs.count)
+            for (src, dst) in movedPairs {
+                if let identity = movedDestinationIdentities[src] {
+                    list.append(MovedItemManifestEntry(
+                        sourceURL: src,
+                        destinationURL: dst,
+                        destinationIdentity: identity
+                    ))
+                }
+            }
+            return list
+        }
+
+        var hasCommittedMutations: Bool {
+            !createdManifest.isEmpty
+                || !movedPairs.isEmpty
+                || !replacedBackups.isEmpty
+                || !removedSourceDirectories.isEmpty
+        }
+
+        static let minProgressIntervalNs: UInt64 = 50_000_000 // 50 ms (~20 Hz max)
+        static let minProgressByteDelta: Int64 = 4 * 1024 * 1024 // 4 MB
+
+        mutating func report(currentItemURL: URL?, force: Bool = false) {
             guard let progressHandler else { return }
-            let elapsedSeconds = max(0.000_1, Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000_000.0)
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if !force && lastProgressReportNs != 0 {
+                let elapsedSinceLast = nowNs >= lastProgressReportNs ? (nowNs - lastProgressReportNs) : 0
+                let byteDelta = completedBytes - lastReportedBytes
+                if elapsedSinceLast < Self.minProgressIntervalNs && byteDelta < Self.minProgressByteDelta {
+                    return
+                }
+            }
+            lastProgressReportNs = nowNs
+            lastReportedBytes = completedBytes
+            let elapsedSeconds = max(0.000_1, Double(nowNs - startNs) / 1_000_000_000.0)
             let rate = completedBytes > 0 ? Double(completedBytes) / elapsedSeconds : nil
             progressHandler(FileOperationProgress(
                 id: id,
@@ -670,10 +942,17 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         }
         let canonicalDstDir = dstDir.resolvingSymlinksInPath().standardizedFileURL
 
+        // Pin destination directory via verified FD so ancestor symlink swaps during conflict prompts are caught!
+        let dstDirHandle = try Self.openTransferDirectoryHandle(at: dstDir, canonicalURL: canonicalDstDir)
+        defer { Darwin.close(dstDirHandle.fd) }
+
         let standardizedSources = sources.map(\.standardizedFileURL)
 
         // Pre-flight validation: ensure every source exists AND guard against copying/moving a folder into itself or its descendant!
+        var sourceStats: [POSIXFileHelpers.StatMetadata] = []
+        sourceStats.reserveCapacity(standardizedSources.count)
         for src in standardizedSources {
+            try Task.checkCancellation()
             guard let srcStat = POSIXFileHelpers.lstatInfo(at: src) else {
                 throw FinderPlusError.itemNotFound(src)
             }
@@ -686,19 +965,52 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                     )
                 }
             }
+            sourceStats.append(srcStat)
         }
 
         let opID = UUID()
-        let workload = estimateWorkload(for: standardizedSources)
+        var totalFiles = max(1, standardizedSources.count)
+        var totalBytes: Int64 = 0
+        var cachedWorkloadBySource: [URL: (fileCount: Int, byteCount: Int64)] = [:]
+
+        // P1-30: Skip workload scans completely when `progressHandler == nil`; for moves on the same volume
+        // without collisions, use an O(1) fast-path estimate instead of recursively walking the directory tree!
+        if progressHandler != nil {
+            var estimatedFiles = 0
+            var estimatedBytes: Int64 = 0
+            for (src, srcStat) in zip(standardizedSources, sourceStats) {
+                try Task.checkCancellation()
+                let isDir = srcStat.isDirectory && !srcStat.isSymlink
+                let targetURL = dstDir.appendingPathComponent(src.lastPathComponent, isDirectory: isDir).standardizedFileURL
+                let sameVolumeFastMove = isMove
+                    && srcStat.device == dstDirHandle.device
+                    && !POSIXFileHelpers.existsNoFollow(at: targetURL)
+                if sameVolumeFastMove {
+                    let fastEst = (fileCount: 1, byteCount: srcStat.isRegularFile ? srcStat.size : 0)
+                    cachedWorkloadBySource[src] = fastEst
+                    estimatedFiles += fastEst.fileCount
+                    estimatedBytes += fastEst.byteCount
+                } else {
+                    let est = try estimateWorkload(for: [src])
+                    cachedWorkloadBySource[src] = est
+                    estimatedFiles += est.fileCount
+                    estimatedBytes += est.byteCount
+                }
+            }
+            totalFiles = max(1, estimatedFiles)
+            totalBytes = estimatedBytes
+        }
+
         var tracker = TransferTracker(
             id: opID,
             kind: operationKind,
-            totalFiles: workload.fileCount,
-            totalBytes: workload.byteCount,
+            totalFiles: totalFiles,
+            totalBytes: totalBytes,
             backupDirectory: journal.undoBackupDirectory(for: opID),
-            progressHandler: progressHandler
+            progressHandler: progressHandler,
+            cachedWorkloadBySource: cachedWorkloadBySource
         )
-        tracker.report(currentItemURL: standardizedSources.first)
+        tracker.report(currentItemURL: standardizedSources.first, force: true)
 
         var topLevelResults: [URL] = []
         topLevelResults.reserveCapacity(standardizedSources.count)
@@ -712,6 +1024,9 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             } else {
                 "Copied \(count) item(s) to \"\(dstDir.lastPathComponent)\"\(suffix)"
             }
+            let movedManifest = tracker.movedManifestEntries
+            let manifestComplete = !tracker.manifestCaptureFailed
+                && (movedManifest.count == tracker.movedPairs.count)
             await journal.record(
                 OperationRecord(
                     id: opID,
@@ -719,16 +1034,21 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                     summary: summary,
                     sourceURLs: standardizedSources,
                     resultURLs: tracker.createdTopArtifacts,
-                    urlPairs: tracker.movedPairs
+                    urlPairs: tracker.movedPairs,
+                    isUndoable: manifestComplete
                 ),
                 createdManifest: tracker.createdManifest,
-                replacedBackups: tracker.replacedBackups
+                replacedBackups: tracker.replacedBackups,
+                movedManifest: movedManifest,
+                removedSourceDirectories: tracker.removedSourceDirectories,
+                manifestComplete: manifestComplete
             )
         }
 
         do {
             for (idx, src) in standardizedSources.enumerated() {
                 try Task.checkCancellation()
+                try Self.verifyTransferDirectoryHandle(dstDirHandle)
                 let srcParent = src.deletingLastPathComponent().standardizedFileURL
 
                 // Same-folder Paste / Move / Copy handling:
@@ -738,12 +1058,18 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                         continue
                     } else {
                         let disambiguatedDst = POSIXFileHelpers.disambiguatedDuplicateURL(for: src, in: dstDir)
-                        try cloneTreeNonColliding(from: src, to: disambiguatedDst, tracker: &tracker)
+                        try cloneTreeNonColliding(from: src, to: disambiguatedDst, dstParentFD: dstDirHandle.fd, tracker: &tracker)
                         tracker.createdTopArtifacts.append(disambiguatedDst)
                         topLevelResults.append(disambiguatedDst)
                         continue
                     }
                 }
+
+                let srcParentHandle = try Self.openTransferDirectoryHandle(
+                    at: srcParent,
+                    canonicalURL: srcParent.resolvingSymlinksInPath().standardizedFileURL
+                )
+                defer { Darwin.close(srcParentHandle.fd) }
 
                 let srcStat = POSIXFileHelpers.lstatInfo(at: src)
                 let isDir = (srcStat?.isDirectory ?? false) && !(srcStat?.isSymlink ?? false)
@@ -752,7 +1078,9 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
 
                 if let finalURL = try await transferNode(
                     from: src,
+                    srcParentHandle: srcParentHandle,
                     to: targetURL,
+                    dstParentHandle: dstDirHandle,
                     isMove: isMove,
                     remainingHint: remainingHint,
                     conflictHandler: conflictHandler,
@@ -766,7 +1094,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             throw error
         }
 
-        tracker.report(currentItemURL: nil)
+        tracker.report(currentItemURL: nil, force: true)
         await commitJournalIfNeeded(partial: false)
 
         return topLevelResults
@@ -774,24 +1102,32 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
 
     private func transferNode(
         from src: URL,
+        srcParentHandle: VerifiedDirectoryFD,
         to dst: URL,
+        dstParentHandle: VerifiedDirectoryFD,
         isMove: Bool,
         remainingHint: Int,
         conflictHandler: ConflictHandler?,
         tracker: inout TransferTracker
     ) async throws -> URL? {
         try Task.checkCancellation()
-        guard let initialSrcStat = POSIXFileHelpers.lstatInfo(at: src) else {
+        try Self.verifyTransferDirectoryHandle(dstParentHandle)
+        try Self.verifyTransferDirectoryHandle(srcParentHandle)
+
+        let srcName = src.lastPathComponent
+        let dstName = dst.lastPathComponent
+
+        guard let initialSrcStat = Self.fstatatMetadata(parentFD: srcParentHandle.fd, name: srcName) else {
             throw FinderPlusError.itemNotFound(src)
         }
 
         // Fast path: No collision at `dst`!
-        guard let initialDstStat = POSIXFileHelpers.lstatInfo(at: dst) else {
+        guard let initialDstStat = Self.fstatatMetadata(parentFD: dstParentHandle.fd, name: dstName) else {
             if isMove {
-                try moveNonColliding(from: src, to: dst, tracker: &tracker)
+                try moveNonColliding(from: src, to: dst, srcStat: initialSrcStat, tracker: &tracker)
                 tracker.recordMovedPair(from: src, to: dst)
             } else {
-                try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
+                try cloneTreeNonColliding(from: src, to: dst, dstParentFD: dstParentHandle.fd, tracker: &tracker)
                 tracker.createdTopArtifacts.append(dst)
             }
             return dst
@@ -821,27 +1157,31 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         }
 
         // TOCTOU re-verification after `await conflictHandler` suspension:
-        guard let srcStat = POSIXFileHelpers.lstatInfo(at: src) else {
+        // Re-verify BOTH parent directory FD chains first to catch ancestor symlink swaps!
+        try Self.verifyTransferDirectoryHandle(dstParentHandle)
+        try Self.verifyTransferDirectoryHandle(srcParentHandle)
+
+        guard let srcStat = Self.fstatatMetadata(parentFD: srcParentHandle.fd, name: srcName) else {
             throw FinderPlusError.itemNotFound(src)
         }
         guard srcStat.isSameInode(as: initialSrcStat) else {
-            throw FinderPlusError.ioFailure("Source item \"\(src.lastPathComponent)\" changed while resolving conflict.")
+            throw FinderPlusError.ioFailure("Source item \"\(srcName)\" changed while resolving conflict.")
         }
 
-        guard let dstStat = POSIXFileHelpers.lstatInfo(at: dst) else {
-            // Destination was removed while awaiting user decision — proceed safely without collision!
+        guard let dstStat = Self.fstatatMetadata(parentFD: dstParentHandle.fd, name: dstName) else {
+            // Destination was removed while awaiting user decision — parent chain is still verified, proceed safely!
             if isMove {
-                try moveNonColliding(from: src, to: dst, tracker: &tracker)
+                try moveNonColliding(from: src, to: dst, srcStat: srcStat, tracker: &tracker)
                 tracker.recordMovedPair(from: src, to: dst)
             } else {
-                try cloneTreeNonColliding(from: src, to: dst, tracker: &tracker)
+                try cloneTreeNonColliding(from: src, to: dst, dstParentFD: dstParentHandle.fd, tracker: &tracker)
                 tracker.createdTopArtifacts.append(dst)
             }
             return dst
         }
 
         if !dstStat.isSameInode(as: initialDstStat) && chosenResolution == .replace {
-            throw FinderPlusError.ioFailure("Destination item \"\(dst.lastPathComponent)\" changed while resolving conflict.")
+            throw FinderPlusError.ioFailure("Destination item \"\(dstName)\" changed while resolving conflict.")
         }
 
         let srcIsRealDir = srcStat.isDirectory && !srcStat.isSymlink
@@ -857,16 +1197,22 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         case .keepBoth:
             let disambiguated = POSIXFileHelpers.disambiguatedKeepBothURL(for: dst)
             if isMove {
-                try moveNonColliding(from: src, to: disambiguated, tracker: &tracker)
+                try moveNonColliding(from: src, to: disambiguated, srcStat: srcStat, tracker: &tracker)
                 tracker.recordMovedPair(from: src, to: disambiguated)
             } else {
-                try cloneTreeNonColliding(from: src, to: disambiguated, tracker: &tracker)
+                try cloneTreeNonColliding(from: src, to: disambiguated, dstParentFD: dstParentHandle.fd, tracker: &tracker)
                 tracker.createdTopArtifacts.append(disambiguated)
             }
             return disambiguated
 
         case .replace:
-            try replaceDestinationJournaled(from: src, at: dst, isMove: isMove, tracker: &tracker)
+            try replaceDestinationJournaled(
+                from: src,
+                at: dst,
+                dstParentFD: dstParentHandle.fd,
+                isMove: isMove,
+                tracker: &tracker
+            )
             if isMove {
                 tracker.recordMovedPair(from: src, to: dst)
             } else if !tracker.createdTopArtifacts.contains(dst) {
@@ -879,35 +1225,55 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 // Safety fallback: never overwrite a non-directory with `.merge` — disambiguate instead.
                 let disambiguated = POSIXFileHelpers.disambiguatedKeepBothURL(for: dst)
                 if isMove {
-                    try moveNonColliding(from: src, to: disambiguated, tracker: &tracker)
+                    try moveNonColliding(from: src, to: disambiguated, srcStat: srcStat, tracker: &tracker)
                     tracker.recordMovedPair(from: src, to: disambiguated)
                 } else {
-                    try cloneTreeNonColliding(from: src, to: disambiguated, tracker: &tracker)
+                    try cloneTreeNonColliding(from: src, to: disambiguated, dstParentFD: dstParentHandle.fd, tracker: &tracker)
                     tracker.createdTopArtifacts.append(disambiguated)
                 }
                 return disambiguated
             }
 
+            // Pin both `src` and `dst` directories via `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+            // and verify `fstat` matches `(dev, ino)` so ancestor/directory symlink swaps during nested prompts are caught!
+            let srcDirHandle = try Self.openChildDirectoryNoFollow(
+                parent: srcParentHandle,
+                childName: srcName,
+                childURL: src,
+                expectedStat: srcStat
+            )
+            defer { Darwin.close(srcDirHandle.fd) }
+
+            let dstDirHandle = try Self.openChildDirectoryNoFollow(
+                parent: dstParentHandle,
+                childName: dstName,
+                childURL: dst,
+                expectedStat: dstStat
+            )
+            defer { Darwin.close(dstDirHandle.fd) }
+
+            // Capture original source directory metadata BEFORE merging children (for P1-24 Undo restoration).
+            let capturedSourceDirMetadata = isMove ? RemovedDirectoryManifestEntry.capture(at: src) : nil
+
             // NON-DESTRUCTIVE RECURSIVE FOLDER MERGE:
             // NEVER delete `dst` and NEVER record pre-existing `dst` in `createdManifest`!
-            let fm = FileManager.default
-            let children: [URL]
-            do {
-                children = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil, options: [])
-                    .map(\.standardizedFileURL)
-                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            } catch {
-                throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: src)
-            }
+            let childNames = try Self.listDirectoryEntryNames(dirFD: srcDirHandle.fd, dirURL: src)
+                .sorted()
 
-            for (childIdx, srcChild) in children.enumerated() {
-                let childStat = POSIXFileHelpers.lstatInfo(at: srcChild)
+            for (childIdx, childName) in childNames.enumerated() {
+                try Self.verifyTransferDirectoryHandle(dstDirHandle)
+                try Self.verifyTransferDirectoryHandle(srcDirHandle)
+
+                let childStat = Self.fstatatMetadata(parentFD: srcDirHandle.fd, name: childName)
                 let childIsDir = (childStat?.isDirectory ?? false) && !(childStat?.isSymlink ?? false)
-                let dstChild = dst.appendingPathComponent(srcChild.lastPathComponent, isDirectory: childIsDir).standardizedFileURL
-                let childRemaining = remainingHint + max(0, children.count - childIdx - 1)
+                let srcChild = src.appendingPathComponent(childName, isDirectory: childIsDir).standardizedFileURL
+                let dstChild = dst.appendingPathComponent(childName, isDirectory: childIsDir).standardizedFileURL
+                let childRemaining = remainingHint + max(0, childNames.count - childIdx - 1)
                 _ = try await transferNode(
                     from: srcChild,
+                    srcParentHandle: srcDirHandle,
                     to: dstChild,
+                    dstParentHandle: dstDirHandle,
                     isMove: isMove,
                     remainingHint: childRemaining,
                     conflictHandler: conflictHandler,
@@ -915,9 +1281,38 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 )
             }
 
-            // If moving, atomically `rmdir` `src` — succeeds ONLY when completely empty (`ENOTEMPTY` safely leaves skipped files!).
+            // If moving, verify `src` and atomically `unlinkat(..., AT_REMOVEDIR)`.
+            // Succeeds ONLY when completely empty (`ENOTEMPTY` safely leaves skipped files!).
             if isMove {
-                _ = Darwin.rmdir(src.path)
+                try Self.verifyTransferDirectoryHandle(srcParentHandle)
+                guard let currentSrcStat = Self.fstatatMetadata(parentFD: srcParentHandle.fd, name: srcName),
+                      currentSrcStat.isSameInode(as: srcStat),
+                      currentSrcStat.isDirectory && !currentSrcStat.isSymlink else {
+                    return dst
+                }
+                if Darwin.unlinkat(srcParentHandle.fd, srcName, AT_REMOVEDIR) == 0 {
+                    if let meta = capturedSourceDirMetadata {
+                        tracker.removedSourceDirectories.append(meta)
+                    } else {
+                        tracker.removedSourceDirectories.append(RemovedDirectoryManifestEntry(
+                            url: src,
+                            posixMode: UInt16(srcStat.mode & 0o7777),
+                            mtimeSec: srcStat.mtimeSec,
+                            mtimeNsec: srcStat.mtimeNsec
+                        ))
+                    }
+                } else {
+                    let err = Darwin.errno
+                    if err == ENOTEMPTY || err == EEXIST || err == ENOENT {
+                        // Skipped/unmoved children remain safely inside `src` (or already gone).
+                    } else if err == EACCES || err == EPERM {
+                        throw FinderPlusError.permissionDenied(src)
+                    } else {
+                        throw FinderPlusError.ioFailure(
+                            "Failed to remove empty source directory \"\(srcName)\": \(String(cString: strerror(err)))"
+                        )
+                    }
+                }
             }
 
             return dst
@@ -974,8 +1369,10 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
     private func cloneTreeNonColliding(
         from src: URL,
         to dst: URL,
+        dstParentFD: Int32?,
         tracker: inout TransferTracker
     ) throws {
+        try Task.checkCancellation()
         guard let srcStat = POSIXFileHelpers.lstatInfo(at: src) else {
             throw FinderPlusError.itemNotFound(src)
         }
@@ -986,9 +1383,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             if Darwin.symlink(linkTarget, dst.path) != 0 {
                 throw FinderPlusError.ioFailure("symlink failed: \(String(cString: strerror(errno)))")
             }
-            if let entry = POSIXFileHelpers.captureManifestEntry(at: dst) {
-                tracker.createdManifest.append(entry)
-            }
+            tracker.recordCreatedArtifact(at: dst)
             tracker.completedFiles += 1
             tracker.report(currentItemURL: src)
             return
@@ -1009,51 +1404,104 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 }
             }
 
+            let createdDirFD: Int32
+            if let dstParentFD {
+                createdDirFD = Darwin.openat(dstParentFD, dst.lastPathComponent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            } else {
+                createdDirFD = Darwin.open(dst.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            defer {
+                if createdDirFD >= 0 {
+                    Darwin.close(createdDirFD)
+                }
+            }
+
             let children: [URL]
             do {
                 children = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil, options: [])
                     .map(\.standardizedFileURL)
             } catch {
                 // Record the created dir before throwing so mid-batch partial undo can still `rmdir` it.
-                if let entry = POSIXFileHelpers.captureManifestEntry(at: dst) {
-                    tracker.createdManifest.append(entry)
-                }
+                tracker.recordCreatedArtifact(at: dst)
                 throw POSIXFileHelpers.mapCocoaOrPOSIXError(error, url: src)
             }
 
             do {
                 for child in children {
+                    try Task.checkCancellation()
                     let childStat = POSIXFileHelpers.lstatInfo(at: child)
                     let childIsDir = (childStat?.isDirectory ?? false) && !(childStat?.isSymlink ?? false)
                     let dstChild = dst.appendingPathComponent(child.lastPathComponent, isDirectory: childIsDir).standardizedFileURL
-                    try cloneTreeNonColliding(from: child, to: dstChild, tracker: &tracker)
+                    try cloneTreeNonColliding(
+                        from: child,
+                        to: dstChild,
+                        dstParentFD: createdDirFD >= 0 ? createdDirFD : nil,
+                        tracker: &tracker
+                    )
                 }
             } catch {
-                if let entry = POSIXFileHelpers.captureManifestEntry(at: dst) {
-                    tracker.createdManifest.append(entry)
-                }
+                tracker.recordCreatedArtifact(at: dst)
                 throw error
             }
 
             _ = Darwin.chmod(dst.path, srcStat.mode & 0o7777)
-            if let entry = POSIXFileHelpers.captureManifestEntry(at: dst) {
-                tracker.createdManifest.append(entry)
-            }
+            tracker.recordCreatedArtifact(at: dst)
             return
         }
 
-        try cloneSingleFile(from: src, to: dst, fileSize: srcStat.size, tracker: &tracker)
-        if let entry = POSIXFileHelpers.captureManifestEntry(at: dst) {
-            tracker.createdManifest.append(entry)
-        }
+        try cloneSingleFile(from: src, to: dst, dstParentFD: dstParentFD, fileSize: srcStat.size, tracker: &tracker)
+        tracker.recordCreatedArtifact(at: dst)
     }
 
     private func cloneSingleFile(
         from src: URL,
         to dst: URL,
+        dstParentFD: Int32?,
         fileSize: Int64,
         tracker: inout TransferTracker
     ) throws {
+        try Task.checkCancellation()
+
+        let dstParentURL = dst.deletingLastPathComponent().standardizedFileURL
+        let dstName = dst.lastPathComponent
+
+        let openedLocalFD: Int32
+        let dirFD: Int32
+        if let dstParentFD {
+            openedLocalFD = -1
+            dirFD = dstParentFD
+        } else {
+            openedLocalFD = Darwin.open(dstParentURL.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            if openedLocalFD < 0 {
+                let err = Darwin.errno
+                switch err {
+                case ENOENT:
+                    throw FinderPlusError.itemNotFound(dstParentURL)
+                case EACCES, EPERM:
+                    throw FinderPlusError.permissionDenied(dstParentURL)
+                default:
+                    throw FinderPlusError.ioFailure("Unable to open destination directory \(dstParentURL.lastPathComponent): \(String(cString: strerror(err)))")
+                }
+            }
+            dirFD = openedLocalFD
+        }
+        defer {
+            if openedLocalFD >= 0 {
+                Darwin.close(openedLocalFD)
+            }
+        }
+
+        // Fast pre-check so we never spend time copying into a temp file when `dst` already exists.
+        var existingDstStat = Darwin.stat()
+        if Darwin.fstatat(dirFD, dstName, &existingDstStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            throw FinderPlusError.destinationAlreadyExists(dst)
+        }
+
+        // Copy into an exclusively created unique temp file in the SAME destination directory (preserving APFS CoW!),
+        // then publish atomically via `renameatx_np(..., RENAME_EXCL)` so failures NEVER touch an arbitrary `dst`!
+        let tempName = ".fp-copy-tmp-\(UUID().uuidString)"
+        let tempURL = dstParentURL.appendingPathComponent(tempName, isDirectory: false).standardizedFileURL
+
         let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_EXCL)
         let state = copyfile_state_alloc()
         defer { _ = copyfile_state_free(state) }
@@ -1061,13 +1509,12 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         let baseBytesBeforeFile = tracker.completedBytes
 
         final class CallbackContext {
-            let baseBytes: Int64
             let fileURL: URL
-            var latestCopiedInFile: Int64 = 0
+            var lastReportNs: UInt64 = 0
+            var lastReportedCopied: Int64 = 0
             let reportDelta: (Int64, URL) -> Void
 
-            init(baseBytes: Int64, fileURL: URL, reportDelta: @escaping (Int64, URL) -> Void) {
-                self.baseBytes = baseBytes
+            init(fileURL: URL, reportDelta: @escaping (Int64, URL) -> Void) {
                 self.fileURL = fileURL
                 self.reportDelta = reportDelta
             }
@@ -1081,9 +1528,10 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         let startNs = tracker.startNs
         let handler = tracker.progressHandler
 
-        let context = CallbackContext(baseBytes: baseBytesBeforeFile, fileURL: src) { copiedSoFar, currentURL in
+        let context = CallbackContext(fileURL: src) { copiedSoFar, currentURL in
             guard let handler else { return }
-            let elapsed = max(0.000_1, Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000_000.0)
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let elapsed = max(0.000_1, Double(nowNs - startNs) / 1_000_000_000.0)
             let cumulative = baseBytesBeforeFile + copiedSoFar
             handler(FileOperationProgress(
                 id: id,
@@ -1097,8 +1545,11 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             ))
         }
 
-        if state != nil && handler != nil {
+        if state != nil {
             let callback: copyfile_callback_t = { what, stage, cState, _, _, ctx in
+                if Task.isCancelled {
+                    return Int32(COPYFILE_QUIT)
+                }
                 guard what == COPYFILE_COPY_DATA,
                       stage == COPYFILE_PROGRESS,
                       let cState,
@@ -1108,8 +1559,15 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 var copied: off_t = 0
                 if copyfile_state_get(cState, UInt32(COPYFILE_STATE_COPIED), &copied) == 0 {
                     let box = Unmanaged<CallbackContext>.fromOpaque(ctx).takeUnretainedValue()
-                    box.latestCopiedInFile = Int64(copied)
-                    box.reportDelta(Int64(copied), box.fileURL)
+                    let copiedBytes = Int64(copied)
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    let dt = box.lastReportNs == 0 ? TransferTracker.minProgressIntervalNs : (nowNs >= box.lastReportNs ? nowNs - box.lastReportNs : 0)
+                    let db = copiedBytes - box.lastReportedCopied
+                    if dt >= TransferTracker.minProgressIntervalNs || db >= TransferTracker.minProgressByteDelta {
+                        box.lastReportNs = nowNs
+                        box.lastReportedCopied = copiedBytes
+                        box.reportDelta(copiedBytes, box.fileURL)
+                    }
                 }
                 return Int32(COPYFILE_CONTINUE)
             }
@@ -1122,15 +1580,21 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         }
 
         let rc = withExtendedLifetime(context) {
-            Darwin.copyfile(src.path, dst.path, state, flags)
+            Darwin.copyfile(src.path, tempURL.path, state, flags)
         }
 
         if rc != 0 {
-            let err = errno
-            if err != EEXIST,
-               let partial = POSIXFileHelpers.lstatInfo(at: dst),
-               !partial.isDirectory || partial.isSymlink {
-                _ = Darwin.unlink(dst.path)
+            let err = Darwin.errno
+            // Clean up ONLY our exclusively owned temp file (never touch `dst`!).
+            if err != EEXIST {
+                var partialTmp = Darwin.stat()
+                if Darwin.fstatat(dirFD, tempName, &partialTmp, AT_SYMLINK_NOFOLLOW) == 0,
+                   (partialTmp.st_mode & S_IFMT) != S_IFDIR {
+                    _ = Darwin.unlinkat(dirFD, tempName, 0)
+                }
+            }
+            if Task.isCancelled || err == ECANCELED {
+                throw CancellationError()
             }
             switch err {
             case ENOENT:
@@ -1138,9 +1602,63 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             case EACCES, EPERM:
                 throw FinderPlusError.permissionDenied(dst)
             case EEXIST:
-                throw FinderPlusError.destinationAlreadyExists(dst)
+                throw FinderPlusError.ioFailure("Temporary staging collision while copying \(src.lastPathComponent)")
             default:
                 throw FinderPlusError.ioFailure("copyfile failed for \(src.lastPathComponent): \(String(cString: strerror(err)))")
+            }
+        }
+
+        // Capture owned temp file identity before publishing so any cleanup strictly verifies ownership.
+        var tempStat = Darwin.stat()
+        let hasTempStat = (Darwin.fstatat(dirFD, tempName, &tempStat, AT_SYMLINK_NOFOLLOW) == 0)
+
+        func cleanupOwnedTempFile() {
+            var curTmp = Darwin.stat()
+            guard Darwin.fstatat(dirFD, tempName, &curTmp, AT_SYMLINK_NOFOLLOW) == 0,
+                  (curTmp.st_mode & S_IFMT) != S_IFDIR else {
+                return
+            }
+            if hasTempStat {
+                guard curTmp.st_dev == tempStat.st_dev && curTmp.st_ino == tempStat.st_ino else {
+                    return
+                }
+            }
+            _ = Darwin.unlinkat(dirFD, tempName, 0)
+        }
+
+        // Atomically publish temp file -> `dstName` with exclusive semantics (`RENAME_EXCL`).
+        var publishRC = Darwin.renameatx_np(dirFD, tempName, dirFD, dstName, UInt32(RENAME_EXCL))
+        if publishRC != 0 && (Darwin.errno == ENOTSUP || Darwin.errno == EINVAL) {
+            if Darwin.linkat(dirFD, tempName, dirFD, dstName, 0) == 0 {
+                cleanupOwnedTempFile()
+                publishRC = 0
+            } else if Darwin.errno == ENOTSUP || Darwin.errno == EINVAL {
+                var checkDst = Darwin.stat()
+                if Darwin.fstatat(dirFD, dstName, &checkDst, AT_SYMLINK_NOFOLLOW) == 0 {
+                    Darwin.errno = EEXIST
+                    publishRC = -1
+                } else if Darwin.errno == ENOENT {
+                    publishRC = Darwin.renameat(dirFD, tempName, dirFD, dstName)
+                } else {
+                    publishRC = -1
+                }
+            } else {
+                publishRC = -1
+            }
+        }
+
+        if publishRC != 0 {
+            let err = Darwin.errno
+            cleanupOwnedTempFile()
+            switch err {
+            case EEXIST:
+                throw FinderPlusError.destinationAlreadyExists(dst)
+            case EACCES, EPERM:
+                throw FinderPlusError.permissionDenied(dst)
+            case ENOENT:
+                throw FinderPlusError.itemNotFound(dstParentURL)
+            default:
+                throw FinderPlusError.ioFailure("Failed to publish copied file \"\(dstName)\": \(String(cString: strerror(err)))")
             }
         }
 
@@ -1152,9 +1670,23 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
     private func moveNonColliding(
         from src: URL,
         to dst: URL,
+        srcStat: POSIXFileHelpers.StatMetadata? = nil,
         tracker: inout TransferTracker
     ) throws {
-        let subtreeStats = estimateWorkload(for: [src])
+        try Task.checkCancellation()
+        // P1-30: Never re-scan subtrees on `moveNonColliding`! Reuse cached estimate when `progressHandler != nil`,
+        // or use O(1) count when moving on the same volume / without progress reporting.
+        let subtreeStats: (fileCount: Int, byteCount: Int64)
+        if tracker.progressHandler == nil {
+            subtreeStats = (1, 0)
+        } else if let cached = tracker.cachedWorkloadBySource[src.standardizedFileURL] {
+            subtreeStats = cached
+        } else if let st = srcStat ?? POSIXFileHelpers.lstatInfo(at: src) {
+            subtreeStats = (1, st.isRegularFile ? st.size : 0)
+        } else {
+            subtreeStats = (1, 0)
+        }
+
         do {
             try FileManager.default.moveItem(at: src, to: dst)
         } catch {
@@ -1180,6 +1712,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
     private func replaceDestinationJournaled(
         from src: URL,
         at dst: URL,
+        dstParentFD: Int32?,
         isMove: Bool,
         tracker: inout TransferTracker
     ) throws {
@@ -1194,16 +1727,18 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         // `cleanDst` itself is a disposable intra-batch copy ONLY if `tracker.createdManifest` has an
         // exact root URL + `(dev, inode)` identity match! (Never match via `hasPrefix(cleanDstPrefix)`,
         // because an earlier item in the batch may have merged children into a *pre-existing* folder!)
-        let wasRootCreatedInThisBatch = tracker.createdManifest.contains { entry in
+        let rootCreatedEntry: CreatedArtifactManifestEntry? = tracker.createdManifest.last { entry in
             entry.url.path == cleanDst.path
                 && entry.device == Int32(displacedStat.device)
                 && entry.inode == UInt64(displacedStat.inode)
         }
+        let wasRootCreatedInThisBatch = (rootCreatedEntry != nil)
 
         let displacedIntraBatchMoveSource: URL? = tracker.movedPairs.first { origSrc, movedDst in
             guard movedDst.standardizedFileURL.path == cleanDst.path else { return false }
-            if let recorded = tracker.movedDestinationInodes[origSrc] {
-                return recorded.dev == displacedStat.device && recorded.ino == displacedStat.inode
+            if let recorded = tracker.movedDestinationIdentities[origSrc] {
+                return recorded.device == Int32(displacedStat.device)
+                    && recorded.inode == UInt64(displacedStat.inode)
             }
             return true
         }?.key
@@ -1355,10 +1890,10 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 } else {
                     tracker.replacedBackups.append(ReplacedItemBackupEntry(
                         destinationURL: r.origSrc,
-                        backupURL: r.stageURL
+                        backupURL: r.stageURL,
+                        backupIdentity: FileIdentitySnapshot.capture(at: r.stageURL)
                     ))
-                    tracker.movedPairs.removeValue(forKey: r.origSrc)
-                    tracker.movedDestinationInodes.removeValue(forKey: r.origSrc)
+                    tracker.removeMovedPair(for: r.origSrc)
                 }
             }
             restoreRelaxedDirectoryModes()
@@ -1371,11 +1906,11 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                     let fallbackDest = displacedIntraBatchMoveSource ?? cleanDst
                     tracker.replacedBackups.append(ReplacedItemBackupEntry(
                         destinationURL: fallbackDest,
-                        backupURL: stageBackupURL
+                        backupURL: stageBackupURL,
+                        backupIdentity: FileIdentitySnapshot.capture(at: stageBackupURL)
                     ))
                     if let displacedIntraBatchMoveSource {
-                        tracker.movedPairs.removeValue(forKey: displacedIntraBatchMoveSource)
-                        tracker.movedDestinationInodes.removeValue(forKey: displacedIntraBatchMoveSource)
+                        tracker.removeMovedPair(for: displacedIntraBatchMoveSource)
                     }
                 }
             }
@@ -1421,8 +1956,8 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 )
             }
 
-            let matchesExpected: Bool = if let expected = tracker.movedDestinationInodes[origSrc] {
-                rawStat.st_dev == expected.dev && rawStat.st_ino == expected.ino
+            let matchesExpected: Bool = if let expected = tracker.movedDestinationIdentities[origSrc] {
+                Int32(rawStat.st_dev) == expected.device && UInt64(rawStat.st_ino) == expected.inode
             } else {
                 true
             }
@@ -1478,7 +2013,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             if isMove {
                 try moveNonColliding(from: src, to: cleanDst, tracker: &tracker)
             } else {
-                try cloneTreeNonColliding(from: src, to: cleanDst, tracker: &tracker)
+                try cloneTreeNonColliding(from: src, to: cleanDst, dstParentFD: dstParentFD, tracker: &tracker)
             }
         } catch {
             if tracker.createdManifest.count > manifestCountBeforeInstall {
@@ -1554,8 +2089,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                             guard verifyOwnedPhaseCDirectoryChain(parentURL) != nil else { continue }
                         }
                         guard let st = POSIXFileHelpers.lstatInfo(at: cleanEntryURL),
-                              (!st.isDirectory || st.isSymlink),
-                              Int32(st.device) == entry.device && UInt64(st.inode) == entry.inode else {
+                              entry.matches(st) else {
                             continue
                         }
                         _ = Darwin.unlink(cleanEntryURL.path)
@@ -1617,7 +2151,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 let comps = relativeComponentsInCleanDst(item.url)
                 guard let stagedURL = resolveSafeStagedTarget(for: comps),
                       let st = POSIXFileHelpers.lstatInfo(at: stagedURL),
-                      Int32(st.device) == item.device && UInt64(st.inode) == item.inode else {
+                      item.matches(st) else {
                     continue
                 }
                 if item.isDirectory {
@@ -1645,12 +2179,12 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
             }
             tracker.replacedBackups.append(ReplacedItemBackupEntry(
                 destinationURL: rescued.origSrc,
-                backupURL: finalBackupURL
+                backupURL: finalBackupURL,
+                backupIdentity: FileIdentitySnapshot.capture(at: finalBackupURL)
             ))
         }
         for (origSrc, _) in descendantMovedEntries {
-            tracker.movedPairs.removeValue(forKey: origSrc)
-            tracker.movedDestinationInodes.removeValue(forKey: origSrc)
+            tracker.removeMovedPair(for: origSrc)
         }
 
         tracker.createdTopArtifacts.removeAll { $0.path.hasPrefix(cleanDstPrefix) }
@@ -1666,32 +2200,57 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 remapRestoredModes(from: stagedRootURL, to: persistentBackupURL)
                 tracker.replacedBackups.append(ReplacedItemBackupEntry(
                     destinationURL: restoreTarget,
-                    backupURL: persistentBackupURL
+                    backupURL: persistentBackupURL,
+                    backupIdentity: FileIdentitySnapshot.capture(at: persistentBackupURL)
                 ))
             } catch {
                 tracker.replacedBackups.append(ReplacedItemBackupEntry(
                     destinationURL: restoreTarget,
-                    backupURL: stagedRootURL
+                    backupURL: stagedRootURL,
+                    backupIdentity: FileIdentitySnapshot.capture(at: stagedRootURL)
                 ))
             }
         }
 
-        // Case 1: `cleanDst` root itself was newly created earlier in this same batch (disposable intermediate):
-        if wasRootCreatedInThisBatch && displacedIntraBatchMoveSource == nil {
-            if let st = POSIXFileHelpers.lstatInfo(at: stageBackupURL), st.isDirectory && !st.isSymlink {
-                _ = Darwin.chmod(stageBackupURL.path, mode_t(0o700))
+        // Case 1: `cleanDst` root itself was newly created earlier in this same batch (disposable intermediate).
+        // P0-02: NEVER recursively `removeItem`! Verify root artifact using full `(dev, ino, type, size, mtime)`:
+        // - Unmodified created file/symlink -> `Darwin.unlink`
+        // - Created directory -> `Darwin.rmdir` (succeeds ONLY if all verified created children were removed and NO
+        //   unknown or user-modified files remain!)
+        // - Any modified file or non-empty directory containing unknown/modified items -> preserve as formal Undo backup!
+        if let rootCreatedEntry, displacedIntraBatchMoveSource == nil {
+            guard let stagedRootStat = POSIXFileHelpers.lstatInfo(at: stageBackupURL) else {
+                restoreRelaxedDirectoryModes()
+                return
             }
-            try? fm.removeItem(at: stageBackupURL)
-            restoreRelaxedDirectoryModes()
-            return
+            if rootCreatedEntry.isDirectory {
+                if rootCreatedEntry.matches(stagedRootStat),
+                   Darwin.rmdir(stageBackupURL.path) == 0 || Darwin.errno == ENOENT {
+                    restoreRelaxedDirectoryModes()
+                    return
+                }
+                // Unknown user-added files or modified files remain inside `stageBackupURL` — preserve as formal Undo backup!
+                storeTopLevelStageBackup(stageBackupURL, restoreTarget: cleanDst)
+                restoreRelaxedDirectoryModes()
+                return
+            } else {
+                if rootCreatedEntry.matches(stagedRootStat),
+                   Darwin.unlink(stageBackupURL.path) == 0 || Darwin.errno == ENOENT {
+                    restoreRelaxedDirectoryModes()
+                    return
+                }
+                // Created file was modified in-place or replaced before Phase D — preserve as formal Undo backup!
+                storeTopLevelStageBackup(stageBackupURL, restoreTarget: cleanDst)
+                restoreRelaxedDirectoryModes()
+                return
+            }
         }
 
         // Case 2: `cleanDst` root was moved from `displacedIntraBatchMoveSource` earlier in this same batch,
         // OR Case 3: `cleanDst` pre-existed before this batch started (now stripped back to its exact pre-batch contents!).
         let backupRestoreTarget: URL
         if let displacedSrc = displacedIntraBatchMoveSource {
-            tracker.movedPairs.removeValue(forKey: displacedSrc)
-            tracker.movedDestinationInodes.removeValue(forKey: displacedSrc)
+            tracker.removeMovedPair(for: displacedSrc)
             backupRestoreTarget = displacedSrc
         } else {
             backupRestoreTarget = cleanDst
@@ -1701,12 +2260,371 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         restoreRelaxedDirectoryModes()
     }
 
-    private func estimateWorkload(for urls: [URL]) -> (fileCount: Int, byteCount: Int64) {
+    // MARK: - Symlink-Safe Directory-FD Helpers (P0-01 & P1-21)
+
+    /// Rewrites only standard macOS root firmlinks/symlinks (`/var`, `/tmp`, `/etc` -> `/private/...`) so
+    /// component-by-component `openat(..., O_DIRECTORY | O_NOFOLLOW)` can safely traverse system temp paths
+    /// while still rejecting ANY user or attacker-introduced symlink ancestor.
+    /// Returns a raw POSIX path string (NOT `.standardizedFileURL`, which re-strips `/private` on macOS!).
+    private static func normalizeMacOSRootPath(_ url: URL) -> String {
+        let path = url.standardizedFileURL.path
+        let prefixes: [(String, String)] = [
+            ("/var", "/private/var"),
+            ("/tmp", "/private/tmp"),
+            ("/etc", "/private/etc")
+        ]
+        for (shortPrefix, privatePrefix) in prefixes {
+            if path == shortPrefix {
+                return privatePrefix
+            }
+            if path.hasPrefix(shortPrefix + "/") {
+                let suffix = String(path.dropFirst(shortPrefix.count))
+                return privatePrefix + suffix
+            }
+        }
+        return path
+    }
+
+    /// Walks `url` component-by-component from `/` using `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`,
+    /// rejecting any symlink ancestor with an error. Caller owns and MUST close the returned FD.
+    private static func openDirectoryNoFollow(at url: URL) throws -> VerifiedDirectoryFD {
+        let normalizedPath = normalizeMacOSRootPath(url)
+        return try openDirectoryNoFollow(normalizedPath: normalizedPath, originalURL: url.standardizedFileURL)
+    }
+
+    private static func openDirectoryNoFollow(normalizedPath: String, originalURL: URL) throws -> VerifiedDirectoryFD {
+        let components = normalizedPath.split(separator: "/").map(String.init)
+        var curFD = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if curFD < 0 {
+            let err = Darwin.errno
+            throw FinderPlusError.ioFailure("Unable to open filesystem root: \(String(cString: strerror(err)))")
+        }
+
+        for comp in components where !comp.isEmpty {
+            let nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFD < 0 {
+                let err = Darwin.errno
+                Darwin.close(curFD)
+                switch err {
+                case ENOENT:
+                    throw FinderPlusError.itemNotFound(originalURL)
+                case EACCES, EPERM:
+                    throw FinderPlusError.permissionDenied(originalURL)
+                case ELOOP, ENOTDIR:
+                    throw FinderPlusError.ioFailure(
+                        "Refusing operation: ancestor \"\(comp)\" in \"\(originalURL.path)\" is a symbolic link or not a directory."
+                    )
+                default:
+                    throw FinderPlusError.ioFailure(
+                        "Unable to open directory component \"\(comp)\": \(String(cString: strerror(err)))"
+                    )
+                }
+            }
+            Darwin.close(curFD)
+            curFD = nextFD
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(curFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            let err = Darwin.errno
+            Darwin.close(curFD)
+            throw FinderPlusError.ioFailure("fstat failed for directory \"\(originalURL.lastPathComponent)\": \(String(cString: strerror(err)))")
+        }
+        return VerifiedDirectoryFD(
+            fd: curFD,
+            pathURL: originalURL,
+            normalizedPath: normalizedPath,
+            device: st.st_dev,
+            inode: st.st_ino
+        )
+    }
+
+    private static func openTransferDirectoryHandle(at url: URL, canonicalURL: URL) throws -> VerifiedDirectoryFD {
+        do {
+            return try openDirectoryNoFollow(at: url)
+        } catch {
+            // If the caller explicitly started from a path that already traversed a pre-existing symlink before
+            // the transfer began, pin its canonical directory with `O_NOFOLLOW` so subsequent swaps are still caught.
+            return try openDirectoryNoFollow(at: canonicalURL)
+        }
+    }
+
+    /// Re-verifies that a pinned directory FD is still live AND that traversing its path from `/` with
+    /// `O_DIRECTORY | O_NOFOLLOW` STILL resolves to the exact same `(dev, ino)` (catching any ancestor symlink swap!).
+    private static func verifyTransferDirectoryHandle(_ handle: VerifiedDirectoryFD) throws {
+        var fdStat = Darwin.stat()
+        guard Darwin.fstat(handle.fd, &fdStat) == 0,
+              (fdStat.st_mode & S_IFMT) == S_IFDIR,
+              fdStat.st_dev == handle.device,
+              fdStat.st_ino == handle.inode,
+              fdStat.st_nlink > 0 else {
+            throw FinderPlusError.ioFailure(
+                "Directory \"\(handle.pathURL.lastPathComponent)\" was deleted or replaced during transfer."
+            )
+        }
+
+        let currentPathHandle = try openDirectoryNoFollow(
+            normalizedPath: handle.normalizedPath,
+            originalURL: handle.pathURL
+        )
+        defer { Darwin.close(currentPathHandle.fd) }
+        guard currentPathHandle.device == handle.device && currentPathHandle.inode == handle.inode else {
+            throw FinderPlusError.ioFailure(
+                "Directory \"\(handle.pathURL.lastPathComponent)\" or an ancestor was replaced during transfer."
+            )
+        }
+    }
+
+    private static func openChildDirectoryNoFollow(
+        parent: VerifiedDirectoryFD,
+        childName: String,
+        childURL: URL,
+        expectedStat: POSIXFileHelpers.StatMetadata
+    ) throws -> VerifiedDirectoryFD {
+        let childFD = Darwin.openat(parent.fd, childName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if childFD < 0 {
+            let err = Darwin.errno
+            switch err {
+            case ENOENT:
+                throw FinderPlusError.itemNotFound(childURL)
+            case EACCES, EPERM:
+                throw FinderPlusError.permissionDenied(childURL)
+            case ELOOP, ENOTDIR:
+                throw FinderPlusError.ioFailure(
+                    "Refusing merge: \"\(childName)\" was replaced by a symbolic link or non-directory."
+                )
+            default:
+                throw FinderPlusError.ioFailure(
+                    "Unable to open directory \"\(childName)\": \(String(cString: strerror(err)))"
+                )
+            }
+        }
+
+        var openedStat = Darwin.stat()
+        guard Darwin.fstat(childFD, &openedStat) == 0,
+              (openedStat.st_mode & S_IFMT) == S_IFDIR,
+              openedStat.st_dev == expectedStat.device,
+              openedStat.st_ino == expectedStat.inode else {
+            Darwin.close(childFD)
+            throw FinderPlusError.ioFailure(
+                "Directory \"\(childName)\" changed identity while opening for merge."
+            )
+        }
+
+        let childNormalizedPath = parent.normalizedPath.hasSuffix("/")
+            ? (parent.normalizedPath + childName)
+            : (parent.normalizedPath + "/" + childName)
+        return VerifiedDirectoryFD(
+            fd: childFD,
+            pathURL: childURL.standardizedFileURL,
+            normalizedPath: childNormalizedPath,
+            device: openedStat.st_dev,
+            inode: openedStat.st_ino
+        )
+    }
+
+    private static func fstatatMetadata(parentFD: Int32, name: String) -> POSIXFileHelpers.StatMetadata? {
+        var st = Darwin.stat()
+        guard Darwin.fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return nil
+        }
+        let sec = Int64(st.st_mtimespec.tv_sec)
+        let nsec = Int64(st.st_mtimespec.tv_nsec)
+        let modDate = Date(timeIntervalSince1970: TimeInterval(sec) + TimeInterval(nsec) / 1_000_000_000.0)
+        return POSIXFileHelpers.StatMetadata(
+            device: st.st_dev,
+            inode: st.st_ino,
+            mode: st.st_mode,
+            size: Int64(st.st_size),
+            mtimeSec: sec,
+            mtimeNsec: nsec,
+            modificationDate: modDate
+        )
+    }
+
+    private static func listDirectoryEntryNames(dirFD: Int32, dirURL: URL) throws -> [String] {
+        let dupFD = Darwin.dup(dirFD)
+        guard dupFD >= 0 else {
+            throw FinderPlusError.ioFailure("dup failed for \(dirURL.lastPathComponent): \(String(cString: strerror(Darwin.errno)))")
+        }
+        _ = Darwin.fcntl(dupFD, F_SETFD, FD_CLOEXEC)
+        guard let dirStream = Darwin.fdopendir(dupFD) else {
+            let err = Darwin.errno
+            Darwin.close(dupFD)
+            if err == EACCES || err == EPERM {
+                throw FinderPlusError.permissionDenied(dirURL)
+            }
+            throw FinderPlusError.ioFailure("fdopendir failed for \(dirURL.lastPathComponent): \(String(cString: strerror(err)))")
+        }
+        defer { Darwin.closedir(dirStream) }
+
+        Darwin.rewinddir(dirStream)
+        var names: [String] = []
+        while true {
+            Darwin.errno = 0
+            guard let entryPtr = Darwin.readdir(dirStream) else {
+                let err = Darwin.errno
+                if err != 0 {
+                    throw FinderPlusError.ioFailure("readdir failed for \(dirURL.lastPathComponent): \(String(cString: strerror(err)))")
+                }
+                break
+            }
+            let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cStr in
+                    String(cString: cStr)
+                }
+            }
+            if name == "." || name == ".." {
+                continue
+            }
+            names.append(name)
+        }
+        return names
+    }
+
+    /// Recursively deletes a directory entry strictly relative to `parentFD` using `fstatat(AT_SYMLINK_NOFOLLOW)`,
+    /// `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, `fstat`, and `unlinkat` — never re-traversing ancestor paths
+    /// and never following symlinks!
+    private static func removeEntryRecursivelyFD(
+        parentFD: Int32,
+        entryName: String,
+        entryURL: URL,
+        expectedIdentity: FileIdentitySnapshot?
+    ) throws {
+        try Task.checkCancellation()
+
+        var entrySt = Darwin.stat()
+        if Darwin.fstatat(parentFD, entryName, &entrySt, AT_SYMLINK_NOFOLLOW) != 0 {
+            let err = Darwin.errno
+            if err == ENOENT {
+                throw FinderPlusError.itemNotFound(entryURL)
+            }
+            if err == EACCES || err == EPERM {
+                throw FinderPlusError.permissionDenied(entryURL)
+            }
+            throw FinderPlusError.ioFailure("fstatat failed for \"\(entryName)\": \(String(cString: strerror(err)))")
+        }
+
+        if let expectedIdentity {
+            guard expectedIdentity.matches(entrySt, verifyRegularFileMetadata: false) else {
+                throw FinderPlusError.ioFailure(
+                    "Refusing permanent delete: \"\(entryName)\" changed or was replaced before deletion."
+                )
+            }
+        }
+
+        // Non-directory (regular file, symlink, FIFO, socket, etc.): unlink strictly relative to `parentFD`.
+        if (entrySt.st_mode & S_IFMT) != S_IFDIR {
+            if Darwin.unlinkat(parentFD, entryName, 0) != 0 {
+                let err = Darwin.errno
+                if err == ENOENT { return }
+                if err == EACCES || err == EPERM {
+                    throw FinderPlusError.permissionDenied(entryURL)
+                }
+                throw FinderPlusError.ioFailure("unlinkat failed for \"\(entryName)\": \(String(cString: strerror(err)))")
+            }
+            return
+        }
+
+        // Real directory: open with `O_DIRECTORY | O_NOFOLLOW` so a symlink swap is impossible.
+        var dirFD = Darwin.openat(parentFD, entryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if dirFD < 0 && (Darwin.errno == EACCES || Darwin.errno == EPERM) {
+            // Restrictive directory (e.g. `0o000` owned by user): verify identity hasn't changed, relax mode, retry.
+            var verifySt = Darwin.stat()
+            if Darwin.fstatat(parentFD, entryName, &verifySt, AT_SYMLINK_NOFOLLOW) == 0,
+               verifySt.st_dev == entrySt.st_dev,
+               verifySt.st_ino == entrySt.st_ino,
+               (verifySt.st_mode & S_IFMT) == S_IFDIR {
+                _ = Darwin.fchmodat(parentFD, entryName, (verifySt.st_mode & 0o7777) | 0o700, AT_SYMLINK_NOFOLLOW)
+                dirFD = Darwin.openat(parentFD, entryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+        }
+        if dirFD < 0 {
+            let err = Darwin.errno
+            if err == ENOENT { return }
+            if err == EACCES || err == EPERM {
+                throw FinderPlusError.permissionDenied(entryURL)
+            }
+            if err == ELOOP || err == ENOTDIR {
+                throw FinderPlusError.ioFailure(
+                    "Refusing permanent delete: \"\(entryName)\" was replaced by a symbolic link or non-directory."
+                )
+            }
+            throw FinderPlusError.ioFailure("openat failed for \"\(entryName)\": \(String(cString: strerror(err)))")
+        }
+
+        defer {
+            if dirFD >= 0 {
+                Darwin.close(dirFD)
+            }
+        }
+
+        var openedSt = Darwin.stat()
+        guard Darwin.fstat(dirFD, &openedSt) == 0,
+              (openedSt.st_mode & S_IFMT) == S_IFDIR,
+              openedSt.st_dev == entrySt.st_dev,
+              openedSt.st_ino == entrySt.st_ino else {
+            throw FinderPlusError.ioFailure(
+                "Refusing permanent delete: \"\(entryName)\" changed identity while opening."
+            )
+        }
+
+        if (openedSt.st_mode & 0o700) != 0o700 {
+            _ = Darwin.fchmod(dirFD, (openedSt.st_mode & 0o7777) | 0o700)
+        }
+
+        // Collect child names and close `DIR*` BEFORE recursing to avoid `readdir` mutation issues and FD exhaustion.
+        let childNames = try listDirectoryEntryNames(dirFD: dirFD, dirURL: entryURL)
+        for childName in childNames {
+            try Task.checkCancellation()
+            var childSt = Darwin.stat()
+            if Darwin.fstatat(dirFD, childName, &childSt, AT_SYMLINK_NOFOLLOW) != 0 {
+                let err = Darwin.errno
+                if err == ENOENT { continue }
+                if err == EACCES || err == EPERM {
+                    throw FinderPlusError.permissionDenied(entryURL.appendingPathComponent(childName))
+                }
+                throw FinderPlusError.ioFailure("fstatat failed for \"\(childName)\": \(String(cString: strerror(err)))")
+            }
+            let childURL = entryURL.appendingPathComponent(childName, isDirectory: (childSt.st_mode & S_IFMT) == S_IFDIR)
+            if (childSt.st_mode & S_IFMT) == S_IFDIR {
+                try removeEntryRecursivelyFD(
+                    parentFD: dirFD,
+                    entryName: childName,
+                    entryURL: childURL,
+                    expectedIdentity: .from(childSt)
+                )
+            } else {
+                if Darwin.unlinkat(dirFD, childName, 0) != 0 {
+                    let err = Darwin.errno
+                    if err == ENOENT { continue }
+                    if err == EACCES || err == EPERM {
+                        throw FinderPlusError.permissionDenied(childURL)
+                    }
+                    throw FinderPlusError.ioFailure("unlinkat failed for \"\(childName)\": \(String(cString: strerror(err)))")
+                }
+            }
+        }
+        Darwin.close(dirFD)
+        dirFD = -1
+
+        if Darwin.unlinkat(parentFD, entryName, AT_REMOVEDIR) != 0 {
+            let err = Darwin.errno
+            if err == ENOENT { return }
+            if err == EACCES || err == EPERM {
+                throw FinderPlusError.permissionDenied(entryURL)
+            }
+            throw FinderPlusError.ioFailure("unlinkat(AT_REMOVEDIR) failed for \"\(entryName)\": \(String(cString: strerror(err)))")
+        }
+    }
+
+    private func estimateWorkload(for urls: [URL]) throws -> (fileCount: Int, byteCount: Int64) {
         var files = 0
         var bytes: Int64 = 0
         let fm = FileManager.default
 
         for url in urls {
+            try Task.checkCancellation()
             guard let st = POSIXFileHelpers.lstatInfo(at: url) else { continue }
             if st.isSymlink || !st.isDirectory {
                 files += 1
@@ -1719,6 +2637,7 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
                 ) {
                     var sawAny = false
                     while let child = enumerator.nextObject() as? URL {
+                        try Task.checkCancellation()
                         guard let cst = POSIXFileHelpers.lstatInfo(at: child) else { continue }
                         if cst.isSymlink {
                             enumerator.skipDescendants()
