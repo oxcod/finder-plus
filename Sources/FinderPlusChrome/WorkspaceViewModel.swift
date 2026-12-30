@@ -3838,10 +3838,26 @@ public final class WorkspaceViewModel {
             return
         }
 
+        let verifiedTargets: [VerifiedDeleteTarget] = targets.compactMap { url in
+            guard let expected = request.targetIdentities[url] else { return nil }
+            return VerifiedDeleteTarget(
+                url: url,
+                deviceID: expected.deviceID,
+                inode: expected.inode,
+                fileType: expected.fileType,
+                parentDeviceID: expected.parentDeviceID,
+                parentInode: expected.parentInode
+            )
+        }
+
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.services.fileOperations.deletePermanently(at: targets)
+                if verifiedTargets.count == targets.count {
+                    try await self.services.fileOperations.deletePermanently(verifiedTargets: verifiedTargets)
+                } else {
+                    try await self.services.fileOperations.deletePermanently(at: targets)
+                }
                 await self.refreshHistoryAndVisiblePanes(selecting: [], inDirectory: nil)
                 self.showTransientStatus(
                     L10n.tr(
@@ -3877,24 +3893,9 @@ public final class WorkspaceViewModel {
                 self.activeUndoTask = nil
             }
             do {
-                if let expectedRecordID {
-                    let history = await self.services.fileOperations.operationHistory()
-                    self.operationHistory = history
-                    guard let latest = history.first(where: { $0.isUndoable && !$0.wasUndone }),
-                          latest.id == expectedRecordID else {
-                        self.dismissUndoToast()
-                        self.showTransientStatus(
-                            L10n.tr(
-                                self.settings.language,
-                                zh: "已有更新的操作记录 — 请打开操作足迹 (⌘Y) 查看",
-                                en: "Newer operation recorded — open Footprints (⌘Y) to review"
-                            )
-                        )
-                        return
-                    }
-                }
-
-                if let undone = try await self.services.fileOperations.undoLastOperation() {
+                if let undone = try await self.services.fileOperations.undoLastOperation(
+                    expectedRecordID: expectedRecordID
+                ) {
                     self.dismissUndoToast()
                     await self.refreshHistoryAndVisiblePanes(
                         selecting: Set(undone.sourceURLs),
@@ -3905,6 +3906,21 @@ public final class WorkspaceViewModel {
                     )
                 } else {
                     self.dismissUndoToast()
+                    if let expectedRecordID {
+                        let history = await self.services.fileOperations.operationHistory()
+                        self.operationHistory = history
+                        if let latest = history.first(where: { $0.isUndoable && !$0.wasUndone }),
+                           latest.id != expectedRecordID {
+                            self.showTransientStatus(
+                                L10n.tr(
+                                    self.settings.language,
+                                    zh: "已有更新的操作记录 — 请打开操作足迹 (⌘Y) 查看",
+                                    en: "Newer operation recorded — open Footprints (⌘Y) to review"
+                                )
+                            )
+                            return
+                        }
+                    }
                     self.showTransientStatus(
                         L10n.tr(self.settings.language, zh: "没有可撤销的操作", en: "Nothing to undo")
                     )

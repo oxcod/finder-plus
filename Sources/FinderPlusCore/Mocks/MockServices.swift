@@ -50,7 +50,13 @@ public actor MockFolderSizeService: FolderSizeServiceProtocol {
 
     public func calculateFolderSize(at url: URL, forceRefresh: Bool) async throws -> FolderSizeInfo {
         if !forceRefresh, excludedDirectoryNames.contains(url.standardizedFileURL.lastPathComponent) {
-            return FolderSizeInfo(logicalBytes: 0, allocatedBytes: 0, fileCount: 0, directoryCount: 0)
+            return FolderSizeInfo(
+                logicalBytes: 0,
+                allocatedBytes: 0,
+                fileCount: 0,
+                directoryCount: 0,
+                isSkipped: true
+            )
         }
         if !forceRefresh, let hit = cache[url.standardizedFileURL] {
             return hit
@@ -313,7 +319,14 @@ public actor MockFileOperationsService: FileOperationsServiceProtocol {
     }
 
     public func undoLastOperation() async throws -> OperationRecord? {
+        try await undoLastOperation(expectedRecordID: nil)
+    }
+
+    public func undoLastOperation(expectedRecordID: UUID?) async throws -> OperationRecord? {
         guard let idx = history.lastIndex(where: { $0.isUndoable && !$0.wasUndone }) else {
+            return nil
+        }
+        if let expectedRecordID, history[idx].id != expectedRecordID {
             return nil
         }
         history[idx].wasUndone = true

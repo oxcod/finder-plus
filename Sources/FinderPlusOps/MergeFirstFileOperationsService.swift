@@ -374,6 +374,39 @@ public struct MergeFirstFileOperationsService: FileOperationsServiceProtocol, Se
         try await deletePermanently(targets: targets)
     }
 
+    public func deletePermanently(verifiedTargets: [VerifiedDeleteTarget]) async throws {
+        guard !verifiedTargets.isEmpty else { return }
+        let targets = verifiedTargets.map { target -> PermanentDeleteTarget in
+            let expectedIdentity = FileIdentitySnapshot(
+                device: target.deviceID,
+                inode: target.inode,
+                mode: target.fileType,
+                size: 0,
+                mtimeSec: 0,
+                mtimeNsec: 0
+            )
+            let expectedParent: FileIdentitySnapshot?
+            if let parentDev = target.parentDeviceID, let parentIno = target.parentInode {
+                expectedParent = FileIdentitySnapshot(
+                    device: parentDev,
+                    inode: parentIno,
+                    mode: UInt16(S_IFDIR),
+                    size: 0,
+                    mtimeSec: 0,
+                    mtimeNsec: 0
+                )
+            } else {
+                expectedParent = nil
+            }
+            return PermanentDeleteTarget(
+                url: target.url,
+                expectedIdentity: expectedIdentity,
+                expectedParentIdentity: expectedParent
+            )
+        }
+        try await deletePermanently(targets: targets)
+    }
+
     public func deletePermanently(
         at urls: [URL],
         expectedIdentities: [URL: FileIdentitySnapshot]

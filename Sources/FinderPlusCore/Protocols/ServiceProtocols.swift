@@ -134,6 +134,32 @@ public protocol VolumeManagerProtocol: Sendable {
 
 // MARK: - Operations Module Protocols (Implemented in `FinderPlusOps`)
 
+/// Captured filesystem identity for confirmation-time verification before permanent deletion.
+public struct VerifiedDeleteTarget: Sendable, Hashable, Equatable {
+    public let url: URL
+    public let deviceID: Int32
+    public let inode: UInt64
+    public let fileType: UInt16
+    public let parentDeviceID: Int32?
+    public let parentInode: UInt64?
+
+    public init(
+        url: URL,
+        deviceID: Int32,
+        inode: UInt64,
+        fileType: UInt16,
+        parentDeviceID: Int32? = nil,
+        parentInode: UInt64? = nil
+    ) {
+        self.url = url.standardizedFileURL
+        self.deviceID = deviceID
+        self.inode = inode
+        self.fileType = fileType
+        self.parentDeviceID = parentDeviceID
+        self.parentInode = parentInode
+    }
+}
+
 /// Safe non-destructive Merge-First file operations + Footprints undo history + checksums.
 public protocol FileOperationsServiceProtocol: Sendable {
     func createFolder(named name: String, in directory: URL) async throws -> URL
@@ -160,6 +186,7 @@ public protocol FileOperationsServiceProtocol: Sendable {
     func duplicateItems(at urls: [URL]) async throws -> [URL]
     func trashItems(at urls: [URL]) async throws -> [TrashRecord]
     func deletePermanently(at urls: [URL]) async throws
+    func deletePermanently(verifiedTargets: [VerifiedDeleteTarget]) async throws
     func createSymlink(at linkURL: URL, pointingTo destinationURL: URL) async throws
     func setFinderTags(_ tags: [FinderTag], for urls: [URL]) async throws
     func setPermissions(_ posixMode: UInt16, for url: URL) async throws
@@ -167,9 +194,25 @@ public protocol FileOperationsServiceProtocol: Sendable {
     func computeChecksum(for url: URL, algorithm: ChecksumAlgorithm) async throws -> ChecksumResult
     func operationHistory() async -> [OperationRecord]
     func undoLastOperation() async throws -> OperationRecord?
+    func undoLastOperation(expectedRecordID: UUID?) async throws -> OperationRecord?
 }
 
 extension FileOperationsServiceProtocol {
+    public func deletePermanently(verifiedTargets: [VerifiedDeleteTarget]) async throws {
+        try await deletePermanently(at: verifiedTargets.map(\.url))
+    }
+
+    public func undoLastOperation(expectedRecordID: UUID?) async throws -> OperationRecord? {
+        if let expectedRecordID {
+            let history = await operationHistory()
+            guard let latest = history.first(where: { $0.isUndoable && !$0.wasUndone }),
+                  latest.id == expectedRecordID else {
+                return nil
+            }
+        }
+        return try await undoLastOperation()
+    }
+
     public func copyItems(from sources: [URL], to destinationDirectory: URL) async throws -> [URL] {
         try await copyItems(from: sources, to: destinationDirectory, conflictHandler: nil, progressHandler: nil)
     }
