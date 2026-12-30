@@ -1804,7 +1804,7 @@ public final class WorkspaceViewModel {
             batch.requiresRootRescan = true
         } else if event.flags.contains(.mustRescanSubdirectories) {
             // Only treat coalesced subtree rescan flags as a root-listing change if they were not
-            // strictly confined to deep descendant paths (e.g. `/Users/pkq/Library/...` when viewing `/`).
+            // strictly confined to deep descendant paths (e.g. `~/Library/...` when viewing `/`).
             if standardizedAffected.isEmpty
                 || standardizedAffected.contains(where: { Self.isRootOrDirectChild($0, of: directoryURL) }) {
                 batch.requiresRootRescan = true

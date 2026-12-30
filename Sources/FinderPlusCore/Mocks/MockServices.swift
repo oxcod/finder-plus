@@ -406,7 +406,7 @@ public actor MockSystemIntegrationService: SystemIntegrationServiceProtocol {
             currentFolderHandlerBundleID: FinderReplacementStatus.finderPlusBundleIdentifier,
             isFinderQuitMenuEnabled: allowQuitFinder,
             isFinderDesktopHidden: hideFinderDesktop,
-            installedCLIPaths: installCLI ? [URL(fileURLWithPath: "/Users/pkq/.local/bin/fp")] : [],
+            installedCLIPaths: installCLI ? [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/fp")] : [],
             hasBackupSnapshot: true
         )
         return status
@@ -427,7 +427,7 @@ public actor MockSystemIntegrationService: SystemIntegrationServiceProtocol {
     }
 
     public func installCLILauncher(executableURL: URL) async throws -> [URL] {
-        [URL(fileURLWithPath: "/Users/pkq/.local/bin/fp")]
+        [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/fp")]
     }
 }
 

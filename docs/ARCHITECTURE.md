@@ -106,24 +106,24 @@ FinderPlus is partitioned into **6 SwiftPM targets** (+ 3 Swift Testing targets)
 
 ## 3.Verified Local Host Environment Catalog (Apple M2 Max)
 
-Inspected directly on `/Users/pkq` so "Open in Terminal", "Open in Editor", Archive extraction, and Search work out-of-the-box on first launch:
+Inspected directly on macOS so "Open in Terminal", "Open in Editor", Archive extraction, and Search work out-of-the-box on first launch:
 
 | Category | App / Tool | Bundle ID | Verified `.app` Path | Verified CLI Binary |
 | :--- | :--- | :--- | :--- | :--- |
 | **Terminal (Default)** | **Ghostty** | `com.mitchellh.ghostty` | `/Applications/Ghostty.app` | `/opt/homebrew/bin/ghostty` |
 | **Terminal** | **Kaku** | `fun.tw93.kaku` | `/Applications/Kaku.app` | `/Applications/Kaku.app/Contents/MacOS/kaku` |
 | **Terminal** | **Apple Terminal** | `com.apple.Terminal` | `/System/Applications/Utilities/Terminal.app` | — |
-| **Editor (Default)** | **Antigravity** | `com.google.antigravity` | `/Applications/Antigravity.app` | `/Users/pkq/.local/bin/agy` |
+| **Editor (Default)** | **Antigravity** | `com.google.antigravity` | `/Applications/Antigravity.app` | `~/.local/bin/agy` |
 | **Editor** | **Zed** | `dev.zed.Zed` | `/Applications/Zed.app` | `/Applications/Zed.app/Contents/MacOS/cli` |
 | **Editor** | **Visual Studio Code** | `com.microsoft.VSCode` | `/Applications/Visual Studio Code.app` | `/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code` |
 | **Editor** | **Trae** | `com.trae.app` | `/Applications/Trae.app` | `/Applications/Trae.app/Contents/Resources/app/bin/trae` |
 | **Editor** | **Kiro** | `dev.kiro.desktop` | `/Applications/Kiro.app` | — |
 | **Editor** | **OpenCode** | `ai.opencode.desktop` | `/Applications/OpenCode.app` | — |
-| **Editor** | **JetBrains Air** | `com.jetbrains.air` | `/Users/pkq/Applications/Air.app` | — |
+| **Editor** | **JetBrains Air** | `com.jetbrains.air` | `~/Applications/Air.app` | — |
 | **Editor** | **Typora** | `abnerworks.Typora` | `/Applications/Typora.app` | — |
 | **Editor** | **MiaoYan** | `com.tw93.miaoyan` | `/Applications/MiaoYan.app` | — |
 | **CLI Editor** | **Neovim** | — | — | `/opt/homebrew/bin/nvim` (launch inside preferred terminal) |
-| **IDE** | **IntelliJ IDEA / WebStorm / CLion / DataGrip / Android Studio** | `com.jetbrains.*` / `com.google.android.studio` | `/Users/pkq/Applications/*.app` | — |
+| **IDE** | **IntelliJ IDEA / WebStorm / CLion / DataGrip / Android Studio** | `com.jetbrains.*` / `com.google.android.studio` | `~/Applications/*.app` | — |
 | **Archiver** | **Keka** | `com.aone.keka` | `/Applications/Keka.app` | `/Applications/Keka.app/Contents/MacOS/keka7zz`, `kekaunar`, `kekaunrar`, `kekatar`, `kekazstd` |
 | **Media** | **IINA** | `com.colliderli.iina` | `/Applications/IINA.app` | — |
 | **Fast Search CLIs** | **fd** & **ripgrep** | — | — | `/opt/homebrew/bin/fd`, `/opt/homebrew/bin/rg` |

@@ -21,7 +21,7 @@ FinderPlus is a high-performance, zero-`.DS_Store`, multi-pane native file manag
   - **Keyboard Sanity**: `Return` always opens files or enters folders (**never triggers accidental rename**); `F2` / `⌘Return` initiates inline rename cycling `primary stem` → `base stem` (before `.tar.gz`) → `full name` → `extension`; `Backspace` / `⌘↑` ascends to parent and auto-selects the exited child folder.
 - **Multi-Pane Workspaces & Power Developer Tools**:
   - **`0ms` Multi-Pane Layouts**: Switch instantaneously between **Single (`⌃⌘1`)**, **Dual Horizontal (`⌃⌘2`)**, **Dual Vertical (`⌃⌘3`)**, and **Quad 2×2 (`⌃⌘4`)** with per-pane tabs (`⌘T` / `⌘W` / `⌃Tab`), `Tab` pane focus cycling, and **Sync Browsing**.
-  - **Phase-0 Shallow-First `⌘F` Everything Search & `0ms` `⌘K` Command Palette**: Dedicated toolbar **`🔍 搜索 ⌘F`** + **`⌘K`** pills. `HybridSearchEngine` executes an immediate Depth-1/Depth-2 `getattrlistbulk` pass with depth-prioritized folder/prefix scoring before streaming deep `fd --min-depth 3 --exclude ...` / `ripgrep` / Spotlight matches—ranking `~/projects/subhub` at **#1** in `<100ms` across 146 repositories while skipping `node_modules`/`.cache` (toggleable per query via the `已跳过排除目录 (24) / Skip Excluded` chip).
+  - **Phase-0 Shallow-First `⌘F` Everything Search & `0ms` `⌘K` Command Palette**: Dedicated toolbar **`🔍 搜索 ⌘F`** + **`⌘K`** pills. `HybridSearchEngine` executes an immediate Depth-1/Depth-2 `getattrlistbulk` pass with depth-prioritized folder/prefix scoring before streaming deep `fd --min-depth 3 --exclude ...` / `ripgrep` / Spotlight matches—ranking top-level project folders at **#1** in `<100ms` across 140+ repositories while skipping `node_modules`/`.cache` (toggleable per query via the `已跳过排除目录 (24) / Skip Excluded` chip).
   - **Live-Diff Batch Rename (`⇧⌘R`)**, **Stash Shelf (`⇧⌘S`)**, **New File Templates (`⌥⌘N`)**, **Archive Peek / Anti-Tarbomb Extract / Zero-`.DS_Store` Compress** (`.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar`, `.7z`, `.rar`), **Streaming Checksums** (SHA-256, SHA-512, SHA-1, MD5, CRC32), **Inline Git Status Badges** (hardened with `-c core.fsmonitor=false`), and **1-Click Terminal / Editor Launchers** (`Ghostty`, `Kaku`, `Terminal`, `Antigravity`, `Zed`, `VS Code`, `Trae`, `Neovim`).
 - **Strict Zero-`.DS_Store` Guarantee**:
   - FinderPlus never creates or mutates `.DS_Store` files anywhere on disk. All settings, saved workspaces, shelf items, undo journals, and per-folder view configs live in `~/Library/Application Support/FinderPlus/`.
@@ -44,7 +44,7 @@ FinderPlusCore       Frozen domain models, 12 Sendable service protocols, ThemeT
 | Metric | Measured Result |
 | :--- | :--- |
 | **5,000-File Directory Scan (`getattrlistbulk` + `FileItem` hydration)** | **`~10.3 ms`** median (`-c release`) |
-| **`~/projects` Search (`"sub"` across 146 repos with 24 exclusions)** | **`Result #1` (`subhub`) in Batch #1 (`~91 ms`)**, `0` `node_modules` noise |
+| **Multi-Repo Workspace Search (140+ repos, 24 exclusions)** | **Top-level match `#1` in Batch #1 (`~91 ms`)**, `0` `node_modules` noise |
 | **Idle CPU Usage** | **`0.0%`** |
 | **Physical Memory Footprint (`TASK_VM_INFO` `phys_footprint`)** | **`~26 MB`** cold launch • **`~55 MB`** active 120Hz window with thumbnails & folder sizes |
 | **Release Binary Size (`Contents/MacOS/FinderPlus`)** | **`~10.3 MB`** signed `arm64` Mach-O + `993 KB` CoreGraphics `AppIcon.icns` |
@@ -151,4 +151,10 @@ You can revert to Apple Finder atomically at any time via any of three independe
 
 - [docs/RESEARCH.md](docs/RESEARCH.md) — Competitive UX study, keyboard matrix, visual design tokens & SIP-safe Finder replacement spec.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Swift 6 module architecture, shared contracts & host tool integration catalog.
-- [docs/CODEX_REVIEW.md](docs/CODEX_REVIEW.md) — Full Codex CLI (`GPT-6.3 Astra`) systems & security audit findings and verified remediations.
+- [docs/CODEX_REVIEW.md](docs/CODEX_REVIEW.md) — Full Codex CLI systems & security audit findings and verified remediations.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) for details.

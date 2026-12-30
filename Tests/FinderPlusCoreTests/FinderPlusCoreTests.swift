@@ -60,30 +60,30 @@ struct FinderPlusCoreTests {
 
     @Test("Dual-mode address bar resolves ~, $ENV, quotes, and breadcrumbs")
     func addressBarResolutionAndBreadcrumbs() {
-        let home = URL(fileURLWithPath: "/Users/pkq", isDirectory: true)
-        let current = URL(fileURLWithPath: "/Users/pkq/projects", isDirectory: true)
-        let env = ["PROJ": "/Users/pkq/projects/finder-plus"]
+        let home = URL(fileURLWithPath: "/Users/demo", isDirectory: true)
+        let current = URL(fileURLWithPath: "/Users/demo/projects", isDirectory: true)
+        let env = ["PROJ": "/Users/demo/projects/finder-plus"]
 
         let tildeResolved = PathUtilities.resolveAddressInput("~/Downloads", relativeTo: current, homeDirectory: home, environment: env)
-        #expect(tildeResolved?.path == "/Users/pkq/Downloads")
+        #expect(tildeResolved?.path == "/Users/demo/Downloads")
 
         let envResolved = PathUtilities.resolveAddressInput("\"$PROJ/Sources\"", relativeTo: current, homeDirectory: home, environment: env)
-        #expect(envResolved?.path == "/Users/pkq/projects/finder-plus/Sources")
+        #expect(envResolved?.path == "/Users/demo/projects/finder-plus/Sources")
 
         let crumbs = PathUtilities.breadcrumbs(
-            for: URL(fileURLWithPath: "/Users/pkq/projects/finder-plus", isDirectory: true),
+            for: URL(fileURLWithPath: "/Users/demo/projects/finder-plus", isDirectory: true),
             homeDirectory: home
         )
-        #expect(crumbs.map(\.title) == ["pkq", "projects", "finder-plus"])
+        #expect(crumbs.map(\.title) == ["demo", "projects", "finder-plus"])
         #expect(crumbs.first?.isHomeRoot == true)
     }
 
     @Test("PaneTabModel navigating to parent auto-selects exited child folder")
     func parentNavigationRemembersExitedChild() {
-        var tab = PaneTabModel(directoryURL: URL(fileURLWithPath: "/Users/pkq/projects/finder-plus", isDirectory: true))
-        tab.navigate(to: URL(fileURLWithPath: "/Users/pkq/projects", isDirectory: true))
+        var tab = PaneTabModel(directoryURL: URL(fileURLWithPath: "/Users/demo/projects/finder-plus", isDirectory: true))
+        tab.navigate(to: URL(fileURLWithPath: "/Users/demo/projects", isDirectory: true))
         #expect(tab.lastExitedChildURL?.lastPathComponent == "finder-plus")
-        #expect(tab.selectedURLs.contains(URL(fileURLWithPath: "/Users/pkq/projects/finder-plus", isDirectory: true)))
+        #expect(tab.selectedURLs.contains(URL(fileURLWithPath: "/Users/demo/projects/finder-plus", isDirectory: true)))
     }
 
     @Test("BatchRenameEvaluator applies chained rules and flags duplicate collisions")
@@ -140,7 +140,7 @@ struct FinderPlusCoreTests {
 
         let services = FinderPlusServices.mock()
         let snapshot = try await services.scanner.scanDirectory(
-            at: URL(fileURLWithPath: "/Users/pkq/projects/finder-plus", isDirectory: true),
+            at: URL(fileURLWithPath: "/Users/demo/projects/finder-plus", isDirectory: true),
             includeHidden: false
         )
         #expect(snapshot.items.allSatisfy { !$0.isHidden })

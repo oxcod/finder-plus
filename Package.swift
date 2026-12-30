@@ -1,12 +1,21 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
 
-let cltTestingPluginFlags: [SwiftSetting] = [
-    .unsafeFlags([
-        "-plugin-path",
-        "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing"
-    ])
-]
+let cltTestingPluginPath = "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing"
+let cltTestingPluginFlags: [SwiftSetting] = {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: cltTestingPluginPath),
+          !fm.fileExists(atPath: "/Applications/Xcode.app") else {
+        return []
+    }
+    return [
+        .unsafeFlags([
+            "-plugin-path",
+            cltTestingPluginPath
+        ])
+    ]
+}()
 
 let package = Package(
     name: "FinderPlus",

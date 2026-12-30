@@ -534,7 +534,7 @@ public struct DirectorySnapshot: Sendable, Hashable, Codable {
 extension FileItem {
     public static let previewSamples: [FileItem] = {
         let now = Date()
-        let base = URL(fileURLWithPath: "/Users/pkq/projects/finder-plus", isDirectory: true)
+        let base = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("projects/finder-plus", isDirectory: true)
         return [
             FileItem(
                 url: base.appendingPathComponent("Sources", isDirectory: true),

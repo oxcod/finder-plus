@@ -54,21 +54,8 @@ public struct MacVolumeManager: VolumeManagerProtocol, Sendable {
     public func sidebarItems(includeTags: Bool) async -> [SidebarItem] {
         var items: [SidebarItem] = []
 
-        // 1. Favorites (Home, Desktop, Downloads, Documents, /Users/pkq/projects, Applications)
-        var favorites = SidebarItem.defaultFavorites(home: homeDirectoryURL)
-        let explicitProjectsURL = URL(fileURLWithPath: "/Users/pkq/projects", isDirectory: true)
-        if !favorites.contains(where: { $0.url?.standardizedFileURL == explicitProjectsURL.standardizedFileURL }) {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: explicitProjectsURL.path, isDirectory: &isDir), isDir.boolValue {
-                favorites.append(SidebarItem(
-                    id: "fav:pkq-projects",
-                    title: "projects",
-                    url: explicitProjectsURL,
-                    section: .favorites,
-                    sfSymbol: "hammer"
-                ))
-            }
-        }
+        // 1. Favorites (Home, Desktop, Downloads, Documents, ~/projects, Applications)
+        let favorites = SidebarItem.defaultFavorites(home: homeDirectoryURL)
         items.append(contentsOf: favorites)
 
         // 2. Mounted Volumes

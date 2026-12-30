@@ -830,7 +830,10 @@ struct FinderPlusEngineTests {
         #expect(favTitles.contains("projects"))
 
         let projectsItem = try #require(withTags.first(where: { $0.section == .favorites && $0.title == "projects" }))
-        #expect(projectsItem.url?.standardizedFileURL.path == "/Users/pkq/projects")
+        let expectedProjectsPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("projects", isDirectory: true)
+            .standardizedFileURL.path
+        #expect(projectsItem.url?.standardizedFileURL.path == expectedProjectsPath)
 
         let volumeSidebarItems = withTags.filter { $0.section == .volumes }
         #expect(volumeSidebarItems.contains(where: { $0.url?.path == "/" }))
@@ -943,40 +946,6 @@ struct FinderPlusEngineTests {
             )
             let contentHits = try await engine.searchAll(contentQuery)
             #expect(contentHits.map(\.item.url) == [subhubReadme])
-        }
-
-        // 5. Live verification against `/Users/pkq/projects` when `/Users/pkq/projects/subhub` exists on host:
-        let realProjectsURL = URL(fileURLWithPath: "/Users/pkq/projects", isDirectory: true)
-        let realSubhubURL = realProjectsURL.appendingPathComponent("subhub", isDirectory: true).standardizedFileURL
-        if FileManager.default.fileExists(atPath: realSubhubURL.path) {
-            let liveEngine = HybridSearchEngine(preferNativeFallbacks: false)
-            let liveQuery = SearchQuery(
-                text: "sub",
-                mode: .filename,
-                scope: .currentSubtree,
-                rootURL: realProjectsURL,
-                includeHidden: true,
-                maxResults: 200
-            )
-            let t0 = DispatchTime.now().uptimeNanoseconds
-            var firstBatchLatencyMs: Double?
-            var firstBatchTopURL: URL?
-            var collected: [SearchResult] = []
-            for try await batch in liveEngine.search(liveQuery) {
-                if firstBatchLatencyMs == nil, !batch.isEmpty {
-                    firstBatchLatencyMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
-                    firstBatchTopURL = batch.first?.item.url.standardizedFileURL
-                }
-                collected.append(contentsOf: batch)
-                if collected.count >= liveQuery.maxResults {
-                    break
-                }
-            }
-            let totalLatencyMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
-            print("[Live Verification ~/projects 'sub'] firstBatch=\(String(format: "%.2f", firstBatchLatencyMs ?? -1))ms, total=\(String(format: "%.2f", totalLatencyMs))ms, top=\(firstBatchTopURL?.path ?? "nil"), count=\(collected.count)")
-            #expect(firstBatchTopURL == realSubhubURL)
-            #expect(collected.first?.item.url.standardizedFileURL == realSubhubURL)
-            #expect(!collected.contains { $0.item.url.path.contains("/node_modules/") })
         }
     }
 
