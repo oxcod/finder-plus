@@ -418,6 +418,12 @@ public final class WorkspaceViewModel {
         var lastTouchedAt: ContinuousClock.Instant
     }
 
+    private struct FolderSizeStreamEntry {
+        let token: UUID
+        let isManual: Bool
+        let task: Task<Void, Never>
+    }
+
     private struct SilentFolderRefreshEntry {
         let token: UUID
         let expectedGeneration: UInt64
@@ -453,8 +459,7 @@ public final class WorkspaceViewModel {
     @ObservationIgnored private var directorySessionGenerationBySlot: [PaneSlot: UInt64] = [:]
     @ObservationIgnored private var scanTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var watcherScanTasks: [PaneSlot: Task<Void, Never>] = [:]
-    @ObservationIgnored private var folderSizeTasks: [PaneSlot: Task<Void, Never>] = [:]
-    @ObservationIgnored private var isManualFolderSizeStreamBySlot: [PaneSlot: Bool] = [:]
+    @ObservationIgnored private var folderSizeTasks: [PaneSlot: FolderSizeStreamEntry] = [:]
     @ObservationIgnored private var preCachedReadySizesBySlot: [PaneSlot: [URL: FolderSizeState]] = [:]
     @ObservationIgnored private var silentFolderSizeRefreshTasksBySlot: [PaneSlot: [URL: SilentFolderRefreshEntry]] = [:]
     @ObservationIgnored private var trailingFolderSizeRefreshTasksBySlot: [PaneSlot: [URL: TrailingFolderRefreshEntry]] = [:]
@@ -661,7 +666,8 @@ public final class WorkspaceViewModel {
     public func shutdown() {
         for task in scanTasks.values { task.cancel() }
         for task in watcherScanTasks.values { task.cancel() }
-        for task in folderSizeTasks.values { task.cancel() }
+        for entry in folderSizeTasks.values { entry.task.cancel() }
+        folderSizeTasks.removeAll()
         for slot in PaneSlot.allCases {
             cancelSilentFolderSizeRefreshes(in: slot)
         }
@@ -895,9 +901,7 @@ public final class WorkspaceViewModel {
     /// Immediately clears stale rows, sizes, git status, rename editors, and error state when a pane changes directory.
     private func clearPaneItemsForDirectoryTransition(in slot: PaneSlot) {
         directorySessionGenerationBySlot[slot] = (directorySessionGenerationBySlot[slot] ?? 0) &+ 1
-        folderSizeTasks[slot]?.cancel()
-        folderSizeTasks.removeValue(forKey: slot)
-        isManualFolderSizeStreamBySlot.removeValue(forKey: slot)
+        folderSizeTasks.removeValue(forKey: slot)?.task.cancel()
         preCachedReadySizesBySlot.removeValue(forKey: slot)
         cancelSilentFolderSizeRefreshes(in: slot)
         folderSizeFlushTasks[slot]?.cancel()
@@ -930,8 +934,7 @@ public final class WorkspaceViewModel {
 
         scanTasks.removeValue(forKey: slot)?.cancel()
         watcherScanTasks.removeValue(forKey: slot)?.cancel()
-        folderSizeTasks.removeValue(forKey: slot)?.cancel()
-        isManualFolderSizeStreamBySlot.removeValue(forKey: slot)
+        folderSizeTasks.removeValue(forKey: slot)?.task.cancel()
         preCachedReadySizesBySlot.removeValue(forKey: slot)
         cancelSilentFolderSizeRefreshes(in: slot)
         folderSizeFlushTasks.removeValue(forKey: slot)?.cancel()
@@ -1420,9 +1423,7 @@ public final class WorkspaceViewModel {
         scanTasks[targetSlot]?.cancel()
         watcherScanTasks[targetSlot]?.cancel()
         watcherScanTasks.removeValue(forKey: targetSlot)
-        folderSizeTasks[targetSlot]?.cancel()
-        folderSizeTasks.removeValue(forKey: targetSlot)
-        isManualFolderSizeStreamBySlot.removeValue(forKey: targetSlot)
+        folderSizeTasks.removeValue(forKey: targetSlot)?.task.cancel()
         preCachedReadySizesBySlot.removeValue(forKey: targetSlot)
         cancelSilentFolderSizeRefreshes(in: targetSlot)
         folderSizeFlushTasks[targetSlot]?.cancel()
@@ -1795,9 +1796,9 @@ public final class WorkspaceViewModel {
         var urlsToCancel: [URL] = []
         for slot in PaneSlot.allCases {
             cancelSilentFolderSizeRefreshes(in: slot)
-            let isManual = isManualFolderSizeStreamBySlot[slot] ?? false
+            let isManual = folderSizeTasks[slot]?.isManual ?? false
             if !isManual {
-                folderSizeTasks.removeValue(forKey: slot)?.cancel()
+                folderSizeTasks.removeValue(forKey: slot)?.task.cancel()
                 preCachedReadySizesBySlot.removeValue(forKey: slot)
                 folderSizeFlushTasks.removeValue(forKey: slot)?.cancel()
                 pendingFolderSizesBySlot.removeValue(forKey: slot)
@@ -1919,8 +1920,7 @@ public final class WorkspaceViewModel {
         guard forceRefresh || settings.calculateFolderSizesAutomatically else { return }
         guard layout.visibleSlots.contains(targetSlot) else { return }
 
-        folderSizeTasks[targetSlot]?.cancel()
-        folderSizeTasks.removeValue(forKey: targetSlot)
+        folderSizeTasks.removeValue(forKey: targetSlot)?.task.cancel()
         cancelSilentFolderSizeRefreshes(in: targetSlot)
         folderSizeFlushTasks[targetSlot]?.cancel()
         folderSizeFlushTasks.removeValue(forKey: targetSlot)
@@ -1957,15 +1957,16 @@ public final class WorkspaceViewModel {
             }
         }
 
-        isManualFolderSizeStreamBySlot[targetSlot] = forceRefresh
+        let streamToken = UUID()
         let maxHint = state.maxSiblingLogicalBytes
         let excludedDirs = settings.effectiveFolderSizeExcludedDirectories
         let folderSizesRef = services.folderSizes
 
-        folderSizeTasks[targetSlot] = Task { [weak self] in
+        let streamTask = Task { [weak self] in
             defer {
-                if let self, self.directorySessionGenerationBySlot[targetSlot] == expectedSessionGen {
-                    self.isManualFolderSizeStreamBySlot.removeValue(forKey: targetSlot)
+                if let self, self.folderSizeTasks[targetSlot]?.token == streamToken {
+                    self.folderSizeTasks.removeValue(forKey: targetSlot)
+                    self.preCachedReadySizesBySlot.removeValue(forKey: targetSlot)
                 }
             }
             await folderSizesRef.setExcludedDirectories(excludedDirs)
@@ -1986,7 +1987,8 @@ public final class WorkspaceViewModel {
                     }
                 }
                 guard let self, !Task.isCancelled else { return }
-                guard self.directorySessionGenerationBySlot[targetSlot] == expectedSessionGen,
+                guard self.folderSizeTasks[targetSlot]?.token == streamToken,
+                      self.directorySessionGenerationBySlot[targetSlot] == expectedSessionGen,
                       self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL else {
                     return
                 }
@@ -1999,7 +2001,8 @@ public final class WorkspaceViewModel {
             )
             for await (folderURL, sizeState) in stream {
                 guard let self, !Task.isCancelled else { break }
-                guard self.directorySessionGenerationBySlot[targetSlot] == expectedSessionGen,
+                guard self.folderSizeTasks[targetSlot]?.token == streamToken,
+                      self.directorySessionGenerationBySlot[targetSlot] == expectedSessionGen,
                       self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL else {
                     break
                 }
@@ -2012,12 +2015,18 @@ public final class WorkspaceViewModel {
                 )
             }
             if let self, !Task.isCancelled,
+               self.folderSizeTasks[targetSlot]?.token == streamToken,
                self.directorySessionGenerationBySlot[targetSlot] == expectedSessionGen,
                self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL {
                 self.flushPendingFolderSizeUpdates(in: targetSlot)
                 self.preCachedReadySizesBySlot.removeValue(forKey: targetSlot)
             }
         }
+        folderSizeTasks[targetSlot] = FolderSizeStreamEntry(
+            token: streamToken,
+            isManual: forceRefresh,
+            task: streamTask
+        )
     }
 
     private func enqueueFolderSizeUpdate(
@@ -2174,9 +2183,7 @@ public final class WorkspaceViewModel {
             folderSizeRefreshStates.removeAll()
             for slot in PaneSlot.allCases {
                 directorySessionGenerationBySlot[slot] = (directorySessionGenerationBySlot[slot] ?? 0) &+ 1
-                folderSizeTasks[slot]?.cancel()
-                folderSizeTasks.removeValue(forKey: slot)
-                isManualFolderSizeStreamBySlot.removeValue(forKey: slot)
+                folderSizeTasks.removeValue(forKey: slot)?.task.cancel()
                 preCachedReadySizesBySlot.removeValue(forKey: slot)
                 cancelSilentFolderSizeRefreshes(in: slot)
                 folderSizeFlushTasks[slot]?.cancel()
@@ -2605,8 +2612,7 @@ public final class WorkspaceViewModel {
         scanGenerationBySlot[slot] = nextGen
         if restartFolderSizeStream {
             directorySessionGenerationBySlot[slot] = (directorySessionGenerationBySlot[slot] ?? 0) &+ 1
-            folderSizeTasks.removeValue(forKey: slot)?.cancel()
-            isManualFolderSizeStreamBySlot.removeValue(forKey: slot)
+            folderSizeTasks.removeValue(forKey: slot)?.task.cancel()
             preCachedReadySizesBySlot.removeValue(forKey: slot)
             cancelSilentFolderSizeRefreshes(in: slot)
             folderSizeFlushTasks.removeValue(forKey: slot)?.cancel()

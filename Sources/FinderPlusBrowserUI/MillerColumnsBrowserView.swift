@@ -730,6 +730,9 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
         guard let entry = directoryScanCache[url] else { return nil }
         if entry.cachedAt.duration(to: ContinuousClock.now) > Self.cacheEntryTTL {
             removeCachedDirectoryScan(for: url)
+            if loadedChildDirectoryURL == url && childScanTask == nil {
+                loadedChildDirectoryURL = nil
+            }
             return nil
         }
         touchCachedDirectoryScan(url)
