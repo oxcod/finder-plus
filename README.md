@@ -1,8 +1,53 @@
+<div align="center">
+
 # FinderPlus (`fp`)
 
 **120Hz ProMotion Native macOS File Manager & Full Apple Finder Replacement**
 
-FinderPlus is a high-performance, zero-`.DS_Store`, multi-pane native file manager engineered in **Swift 6.4** (`AppKit` + `SwiftUI` hybrid) for Apple Silicon (`arm64`, `macOS 15+` / `macOS 27`). It combines bare-metal Darwin `getattrlistbulk` kernel throughput with Windows 11 Explorer / Directory Opus 13 keyboard & conflict ergonomics, QSpace / ForkLift multi-pane & Stash Shelf workflows, Voidtools Everything direct-disk search, and 100% SIP-safe, 1-command reversible Apple Finder replacement.
+[![macOS 15+](https://img.shields.io/badge/macOS-15%2B-000000?logo=apple&logoColor=white)](https://www.apple.com/macos/)
+[![Swift 6](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](https://swift.org/)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-6E78FF)](#verified-benchmarks)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
+
+**English** | [简体中文](README.zh-CN.md)
+
+</div>
+
+<p align="center">
+  <img src="docs/screenshots/hero-dual-pane-dark.png" alt="FinderPlus Dual-Pane Dark Mode Workspace" width="100%" />
+  <br />
+  <sub><em>Dual-Pane Workspace (Dark Mode) — Instant 0ms split panes, proportional inline folder-size bars, 0-I/O Skipped badges on excluded dirs, Git branch status, and ~57 MB RAM footprint.</em></sub>
+</p>
+
+FinderPlus is a high-performance, **zero-`.DS_Store`**, multi-pane native file manager engineered in **Swift 6** (`AppKit` + `SwiftUI` hybrid) for macOS (`arm64`, `macOS 15+`). It combines bare-metal Darwin `getattrlistbulk` kernel throughput with Windows 11 Explorer / Directory Opus 13 keyboard & conflict ergonomics, QSpace / ForkLift multi-pane & Stash Shelf workflows, Voidtools Everything direct-disk search, and 100% SIP-safe, 1-command reversible Apple Finder replacement.
+
+---
+
+## Interface & Feature Showcase
+
+### Zero-Restart Bilingual UI (`简体中文` / `English`), Light Mode & QuickLook Inspector
+
+Toggle between **Simplified Chinese**, **English**, and **System** live in `0ms` from the toolbar `中 / EN` pill—plus full macOS Light/Dark/Automatic appearance sync. The docked right-hand **QuickLook Inspector (`⌥⌘I`)** renders live previews, full metadata, Finder Tags, POSIX permissions, and streaming SHA-256 checksums.
+
+![FinderPlus Light Mode Chinese UI & QuickLook Inspector](docs/screenshots/workspace-light-zh.png)
+
+### Horizontal Miller Columns View (`⌘3`)
+
+Pure AppKit Miller Columns with smooth multi-level directory hierarchy traversal, folders pinned on top, inline size indicators, and a dedicated file preview & metadata column.
+
+![FinderPlus Miller Columns View](docs/screenshots/miller-columns-dark.png)
+
+### Direct-Disk Everything Search (`⌘F`) & `0ms` Command Palette (`⌘K`)
+
+Phase-0 shallow-first `getattrlistbulk` pass followed by streaming `fd` / `ripgrep` / Spotlight search—supporting `ext:`, `size:`, `dm:`, and `/regex/` syntax, multi-scope filtering (`Current Folder`, `Home`, `All Volumes`), and a per-query `Skip Excluded (24)` toggle chip.
+
+![FinderPlus Direct-Disk Everything Search](docs/screenshots/search-palette-dark.png)
+
+### Excluded Scan Directories & SIP-Safe Finder Replacement Settings (`⌘,`)
+
+Manage excluded scan directories independently for Search and Folder Sizing with instant chip editing, alongside 1-click SIP-safe Apple Finder replacement and rollback controls—all stored strictly inside `~/Library/Application Support/FinderPlus/` with zero `.DS_Store` files.
+
+![FinderPlus Settings & Excluded Scan Directories](docs/screenshots/settings-excluded-zh.png)
 
 ---
 
@@ -11,18 +56,18 @@ FinderPlus is a high-performance, zero-`.DS_Store`, multi-pane native file manag
 - **120Hz Virtualized Browser Views (`FinderPlusBrowserUI`)**:
   - Pure AppKit `NSTableView` (**Details** at `24pt` Compact / `28pt` Comfortable / `34pt` Relaxed row density), `NSCollectionView` (**Grid**), and horizontal **Miller Columns**.
   - Strictly bounded **16 MB byte-accounted LRU thumbnail cache** (`QLThumbnailGenerator` off-main-thread + zero-I/O UTType Layer-0 icon cache).
-  - **Inline Proportional Folder-Size Bars & Smart Excluded Scan Directories (`排除扫描目录`)**: Async recursive `getattrlistbulk` folder sizing skips 24 configurable heavy directories by default (`node_modules`, `.git`, `.cache`, `.venv`, `target`, `.build`, `DerivedData`, `Pods`, `dist`, `.next`, etc.), displaying a subtle `已跳过 / Skipped` badge with **0 disk I/O** on massive dependency trees.
+  - **Inline Proportional Folder-Size Bars & Mount-Point Isolation**: Async recursive `getattrlistbulk` folder sizing skips configurable heavy directories (`node_modules`, `.git`, `.cache`, `.venv`, `target`, `.build`, `DerivedData`, `Pods`, `dist`, `.next`, etc.) and isolates nested volume mount points via `getfsstat`.
   - **Folders Always on Top** pinned across both ascending and descending sorts + fast UTF-8 natural numeric sorting (`file2` < `file10`).
-  - **Zero-Restart Bilingual UI (`简体中文` / `English`)**: 1-click toolbar **`中 / EN`** switcher (plus `跟随系统 / System` mode) updates every table column, browser view, context menu, QuickLook Inspector, address bar, sidebar, command palette, modal sheet, and macOS menu in `0ms` without restarting.
+  - **Zero-Restart Bilingual UI (`简体中文` / `English`) & Live System Theme Sync**: 1-click toolbar **`中 / EN`** switcher and automatic macOS Light/Dark transitions update every view, context menu, sheet, and macOS menu bar item in `0ms`.
 - **Windows & Directory Opus Ergonomics (`FinderPlusChrome` & `FinderPlusOps`)**:
   - **In-Place Dual-Mode Breadcrumb & Raw Path Address Bar**: Clickable segment pills with `›` sibling-subfolder popovers; press `⌘L` (or click empty bar space) to switch in `0ms` to an editable path input supporting `~`, `$ENV`, Windows backslashes, and `Tab` autocomplete.
   - **True `⌘X` Cut & `⌘V` Paste**: Dims cut items in-place to `45%` opacity with zero disk mutation until `⌘V` (`Esc` cancels cleanly; process-local change-count authorization prevents accidental external moves).
   - **Non-Destructive Merge-First Transfers & Identity-Verified Footprints Undo (`⌘Z` / `⌘Y`)**: Folder collisions default to recursive **Merge** (never wiping non-colliding files). Every create, rename, batch rename, copy, duplicate, move, `.replace` (backed up in `UndoBackups/`), and trash action is recorded with `(dev, inode, size, mtime)` verification and race-free `rmdir()` cleanup.
   - **Keyboard Sanity**: `Return` always opens files or enters folders (**never triggers accidental rename**); `F2` / `⌘Return` initiates inline rename cycling `primary stem` → `base stem` (before `.tar.gz`) → `full name` → `extension`; `Backspace` / `⌘↑` ascends to parent and auto-selects the exited child folder.
 - **Multi-Pane Workspaces & Power Developer Tools**:
-  - **`0ms` Multi-Pane Layouts**: Switch instantaneously between **Single (`⌃⌘1`)**, **Dual Horizontal (`⌃⌘2`)**, **Dual Vertical (`⌃⌘3`)**, and **Quad 2×2 (`⌃⌘4`)** with per-pane tabs (`⌘T` / `⌘W` / `⌃Tab`), `Tab` pane focus cycling, and **Sync Browsing**.
-  - **Phase-0 Shallow-First `⌘F` Everything Search & `0ms` `⌘K` Command Palette**: Dedicated toolbar **`🔍 搜索 ⌘F`** + **`⌘K`** pills. `HybridSearchEngine` executes an immediate Depth-1/Depth-2 `getattrlistbulk` pass with depth-prioritized folder/prefix scoring before streaming deep `fd --min-depth 3 --exclude ...` / `ripgrep` / Spotlight matches—ranking top-level project folders at **#1** in `<100ms` across 140+ repositories while skipping `node_modules`/`.cache` (toggleable per query via the `已跳过排除目录 (24) / Skip Excluded` chip).
-  - **Live-Diff Batch Rename (`⇧⌘R`)**, **Stash Shelf (`⇧⌘S`)**, **New File Templates (`⌥⌘N`)**, **Archive Peek / Anti-Tarbomb Extract / Zero-`.DS_Store` Compress** (`.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar`, `.7z`, `.rar`), **Streaming Checksums** (SHA-256, SHA-512, SHA-1, MD5, CRC32), **Inline Git Status Badges** (hardened with `-c core.fsmonitor=false`), and **1-Click Terminal / Editor Launchers** (`Ghostty`, `Kaku`, `Terminal`, `Antigravity`, `Zed`, `VS Code`, `Trae`, `Neovim`).
+  - **`0ms` Multi-Pane Layouts**: Single (`⌃⌘1`), Dual Horizontal (`⌃⌘2`), Dual Vertical (`⌃⌘3`), and Quad 2×2 (`⌃⌘4`) with per-pane tabs (`⌘T` / `⌘W` / `⌃Tab`), `Tab` pane focus cycling, and **Sync Browsing**.
+  - **Phase-0 Shallow-First `⌘F` Everything Search & `0ms` `⌘K` Command Palette**: Immediate Depth-1/Depth-2 `getattrlistbulk` pass with depth-prioritized folder/prefix scoring before streaming deep `fd` / `ripgrep` / Spotlight matches.
+  - **Live-Diff Batch Rename (`⇧⌘R`)**, **Stash Shelf (`⇧⌘S`)**, **New File Templates (`⌥⌘N`)**, **Archive Peek / Anti-Tarbomb Extract / Zero-`.DS_Store` Compress** (`.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar`, `.7z`, `.rar`), **Streaming Checksums** (SHA-256, SHA-512, SHA-1, MD5, CRC32), **Inline Git Status Badges** (hardened with `-c core.fsmonitor=false`), and **1-Click Terminal / Editor Launchers** (`Ghostty`, `Kaku`, `Terminal`, `Antigravity`, `Zed`, `VS Code`, `Trae`, `Cursor`, `Neovim`, JetBrains IDEs).
 - **Strict Zero-`.DS_Store` Guarantee**:
   - FinderPlus never creates or mutates `.DS_Store` files anywhere on disk. All settings, saved workspaces, shelf items, undo journals, and per-folder view configs live in `~/Library/Application Support/FinderPlus/`.
 
@@ -39,20 +84,28 @@ FinderPlusCore       Frozen domain models, 12 Sendable service protocols, ThemeT
         └── FinderPlus   (@main FinderPlusApp) Deterministic NSWindow, 'misc'/'mvis' & 'aevt'/'odoc' AppleEvents, Carbon Hotkey, fp CLI
 ```
 
-### Verified Benchmarks (Apple M2 Max, `arm64`, Release Build)
+### Verified Benchmarks
+
+Measured on Apple M2 Max (`arm64`, Release Build):
 
 | Metric | Measured Result |
 | :--- | :--- |
 | **5,000-File Directory Scan (`getattrlistbulk` + `FileItem` hydration)** | **`~10.3 ms`** median (`-c release`) |
 | **Multi-Repo Workspace Search (140+ repos, 24 exclusions)** | **Top-level match `#1` in Batch #1 (`~91 ms`)**, `0` `node_modules` noise |
 | **Idle CPU Usage** | **`0.0%`** |
-| **Physical Memory Footprint (`TASK_VM_INFO` `phys_footprint`)** | **`~26 MB`** cold launch • **`~55 MB`** active 120Hz window with thumbnails & folder sizes |
+| **Physical Memory Footprint (`TASK_VM_INFO` `phys_footprint`)** | **`~26 MB`** cold launch • **`~55–65 MB`** active 120Hz window with thumbnails & folder sizes |
 | **Release Binary Size (`Contents/MacOS/FinderPlus`)** | **`~10.3 MB`** signed `arm64` Mach-O + `993 KB` CoreGraphics `AppIcon.icns` |
 | **`.DS_Store` Files Created** | **`0`** |
 
 ---
 
 ## Build, Install & `fp` CLI Usage
+
+### Requirements
+
+- macOS 15.0+ (Apple Silicon recommended)
+- Swift 6.0+ toolchain (Xcode or macOS Command Line Tools)
+- Optional (recommended for fastest deep search & archive support): `fd`, `ripgrep` (`rg`), `Keka`
 
 ### Build & Run Unit Tests
 
@@ -77,6 +130,8 @@ fp                                # Open current working directory ($PWD) in Fin
 fp ~/Downloads                    # Open folder in FinderPlus
 fp Package.swift                  # Open parent folder and select/reveal Package.swift
 fp -d . ./Sources                 # Open two directories side-by-side in Dual Horizontal layout
+fp --search "FolderSize" .        # Launch directly into Everything Search (⌘F)
+fp --settings-excluded            # Open Settings directly on Excluded Scan Directories
 fp --window-size 1440x900 .       # Launch with custom initial window dimensions (default: 1280x800)
 fp --activate-default             # Activate FinderPlus as default macOS file manager (NSFileViewer + public.folder)
 fp --restore-finder               # Atomically restore Apple Finder (com.apple.finder) as default
@@ -149,6 +204,7 @@ You can revert to Apple Finder atomically at any time via any of three independe
 
 ## Documentation
 
+- [README.zh-CN.md](README.zh-CN.md) — 简体中文说明文档。
 - [docs/RESEARCH.md](docs/RESEARCH.md) — Competitive UX study, keyboard matrix, visual design tokens & SIP-safe Finder replacement spec.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Swift 6 module architecture, shared contracts & host tool integration catalog.
 - [docs/CODEX_REVIEW.md](docs/CODEX_REVIEW.md) — Full Codex CLI systems & security audit findings and verified remediations.
