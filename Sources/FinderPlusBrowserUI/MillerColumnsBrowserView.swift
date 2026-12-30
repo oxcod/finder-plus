@@ -606,6 +606,14 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
     private static let columnWidth: CGFloat = 232.0
     private static let previewColumnWidth: CGFloat = 256.0
     private static let maxVisibleAncestorColumns: Int = 2
+    private static let maxCachedDirectories: Int = 24
+    private static let maxCachedTotalItems: Int = 25_000
+    private static let cacheEntryTTL: Duration = .seconds(10)
+
+    private struct CachedDirectoryScan {
+        let items: [FileItem]
+        let cachedAt: ContinuousClock.Instant
+    }
 
     @MainActor
     private final class HostedColumnPane {
@@ -637,9 +645,12 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
     private var callbacks: BrowserPaneCallbacks = .noop
     private var onActivateFilter: (@MainActor (String) -> Void)?
 
-    private var directoryScanCache: [URL: [FileItem]] = [:]
-    private var ancestorScanTasks: [URL: Task<Void, Never>] = [:]
-    private var childScanTask: Task<Void, Never>?
+    private var directoryScanCache: [URL: CachedDirectoryScan] = [:]
+    private var directoryScanCacheOrder: [URL] = []
+    private var directoryScanCacheTotalItems: Int = 0
+    private var scanConfigGeneration: UInt64 = 0
+    private var ancestorScanTasks: [URL: (id: UUID, task: Task<Void, Never>)] = [:]
+    private var childScanTask: (id: UUID, task: Task<Void, Never>)?
     private var loadedChildDirectoryURL: URL?
 
     private var currentActiveDirectoryURL: URL?
@@ -697,12 +708,113 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
     }
 
     func cancelAllScanTasks() {
-        for task in ancestorScanTasks.values {
-            task.cancel()
+        for entry in ancestorScanTasks.values {
+            entry.task.cancel()
         }
         ancestorScanTasks.removeAll()
-        childScanTask?.cancel()
+        childScanTask?.task.cancel()
         childScanTask = nil
+    }
+
+    private func clearDirectoryScanCache() {
+        scanConfigGeneration &+= 1
+        cancelAllScanTasks()
+        directoryScanCache.removeAll()
+        directoryScanCacheOrder.removeAll()
+        directoryScanCacheTotalItems = 0
+        loadedChildDirectoryURL = nil
+    }
+
+    private func cachedItems(for rawURL: URL) -> [FileItem]? {
+        let url = rawURL.standardizedFileURL
+        guard let entry = directoryScanCache[url] else { return nil }
+        if entry.cachedAt.duration(to: ContinuousClock.now) > Self.cacheEntryTTL {
+            removeCachedDirectoryScan(for: url)
+            return nil
+        }
+        touchCachedDirectoryScan(url)
+        return entry.items
+    }
+
+    private func touchCachedDirectoryScan(_ url: URL) {
+        if directoryScanCacheOrder.last == url { return }
+        if let idx = directoryScanCacheOrder.firstIndex(of: url) {
+            directoryScanCacheOrder.remove(at: idx)
+        }
+        directoryScanCacheOrder.append(url)
+    }
+
+    private func removeCachedDirectoryScan(for rawURL: URL) {
+        let url = rawURL.standardizedFileURL
+        if let removed = directoryScanCache.removeValue(forKey: url) {
+            directoryScanCacheTotalItems = max(0, directoryScanCacheTotalItems - removed.items.count)
+        }
+        directoryScanCacheOrder.removeAll { $0 == url }
+    }
+
+    private func storeCachedDirectoryScan(_ items: [FileItem], for rawURL: URL) {
+        let url = rawURL.standardizedFileURL
+        if let existing = directoryScanCache.removeValue(forKey: url) {
+            directoryScanCacheTotalItems = max(0, directoryScanCacheTotalItems - existing.items.count)
+            directoryScanCacheOrder.removeAll { $0 == url }
+        }
+        // Avoid pinning a single gigantic directory in the bounded preview cache.
+        guard items.count <= Self.maxCachedTotalItems else { return }
+
+        directoryScanCache[url] = CachedDirectoryScan(items: items, cachedAt: ContinuousClock.now)
+        directoryScanCacheOrder.append(url)
+        directoryScanCacheTotalItems += items.count
+        evictDirectoryScanCacheIfNeeded(keeping: url)
+    }
+
+    private func evictDirectoryScanCacheIfNeeded(keeping justInsertedURL: URL) {
+        guard directoryScanCache.count > Self.maxCachedDirectories
+            || directoryScanCacheTotalItems > Self.maxCachedTotalItems else {
+            return
+        }
+
+        var protected: Set<URL> = [justInsertedURL]
+        if let current = currentActiveDirectoryURL?.standardizedFileURL {
+            protected.insert(current)
+        }
+        if let child = loadedChildDirectoryURL?.standardizedFileURL {
+            protected.insert(child)
+        }
+        for pane in ancestorPanes {
+            protected.insert(pane.directoryURL.standardizedFileURL)
+        }
+
+        // First evict oldest non-protected entries.
+        var idx = 0
+        while (directoryScanCache.count > Self.maxCachedDirectories
+            || directoryScanCacheTotalItems > Self.maxCachedTotalItems),
+              idx < directoryScanCacheOrder.count {
+            let candidate = directoryScanCacheOrder[idx]
+            if protected.contains(candidate) {
+                idx += 1
+                continue
+            }
+            directoryScanCacheOrder.remove(at: idx)
+            if let removed = directoryScanCache.removeValue(forKey: candidate) {
+                directoryScanCacheTotalItems = max(0, directoryScanCacheTotalItems - removed.items.count)
+            }
+        }
+
+        // If protected entries alone exceed the item cap, evict oldest remaining except `justInsertedURL`.
+        idx = 0
+        while (directoryScanCache.count > Self.maxCachedDirectories
+            || directoryScanCacheTotalItems > Self.maxCachedTotalItems),
+              idx < directoryScanCacheOrder.count {
+            let candidate = directoryScanCacheOrder[idx]
+            if candidate == justInsertedURL {
+                idx += 1
+                continue
+            }
+            directoryScanCacheOrder.remove(at: idx)
+            if let removed = directoryScanCache.removeValue(forKey: candidate) {
+                directoryScanCacheTotalItems = max(0, directoryScanCacheTotalItems - removed.items.count)
+            }
+        }
     }
 
     deinit {
@@ -734,7 +846,7 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
             || cachedSortDescriptor != nextConfig.sortDescriptor {
             cachedShowHidden = nextConfig.settings.showHiddenFiles
             cachedSortDescriptor = nextConfig.sortDescriptor
-            directoryScanCache.removeAll()
+            clearDirectoryScanCache()
         }
 
         var maxBytes = nextConfig.maxSiblingLogicalBytes
@@ -757,6 +869,10 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
 
         let directoryChanged = (currentActiveDirectoryURL != nextConfig.directoryURL)
         currentActiveDirectoryURL = nextConfig.directoryURL
+        if directoryChanged {
+            removeCachedDirectoryScan(for: nextConfig.directoryURL)
+            loadedChildDirectoryURL = nil
+        }
 
         // 1. Rebuild / refresh ancestor columns on the left
         syncAncestorColumns(for: nextConfig.directoryURL)
@@ -829,7 +945,7 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
             pane.tableView.rowHeight = configuration.rowDensity.rowHeight
             styleColumnPane(pane)
 
-            if let cached = directoryScanCache[pane.directoryURL.standardizedFileURL] {
+            if let cached = cachedItems(for: pane.directoryURL) {
                 if pane.items != cached {
                     pane.items = cached
                     pane.tableView.reloadData()
@@ -848,14 +964,26 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
         let scanner = services.scanner
         let includeHidden = configuration.settings.showHiddenFiles
         let sortDesc = configuration.sortDescriptor
+        let expectedGen = scanConfigGeneration
+        let taskID = UUID()
 
-        ancestorScanTasks[url] = Task { @MainActor [weak self] in
-            defer { self?.ancestorScanTasks.removeValue(forKey: url) }
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.ancestorScanTasks[url]?.id == taskID {
+                    self.ancestorScanTasks.removeValue(forKey: url)
+                }
+            }
             do {
                 let snapshot = try await scanner.scanDirectory(at: url, includeHidden: includeHidden)
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled,
+                      let self,
+                      self.scanConfigGeneration == expectedGen,
+                      self.cachedShowHidden == includeHidden,
+                      self.cachedSortDescriptor == sortDesc else {
+                    return
+                }
                 let sorted = sortDesc.sorted(snapshot.items)
-                self.directoryScanCache[url] = sorted
+                self.storeCachedDirectoryScan(sorted, for: url)
                 if let pane = self.ancestorPanes.first(where: { $0.directoryURL.standardizedFileURL == url }) {
                     pane.items = sorted
                     pane.tableView.reloadData()
@@ -865,6 +993,7 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
                 // Keep column empty on permission errors.
             }
         }
+        ancestorScanTasks[url] = (id: taskID, task: task)
     }
 
     private func highlightLineageRow(in pane: HostedColumnPane, targetChildURL: URL) {
@@ -909,7 +1038,7 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
             pane.tableView.rowHeight = configuration.rowDensity.rowHeight
             styleColumnPane(pane)
 
-            if let cached = directoryScanCache[targetURL] {
+            if let cached = cachedItems(for: targetURL) {
                 loadedChildDirectoryURL = targetURL
                 pane.isScanComplete = true
                 if pane.items != cached {
@@ -925,18 +1054,33 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
                 pane.items = []
                 pane.tableView.reloadData()
                 updateColumnEmptyState(pane)
-                childScanTask?.cancel()
+                childScanTask?.task.cancel()
 
                 let scanner = services.scanner
                 let includeHidden = configuration.settings.showHiddenFiles
                 let sortDesc = configuration.sortDescriptor
+                let expectedGen = scanConfigGeneration
+                let taskID = UUID()
 
-                childScanTask = Task { @MainActor [weak self] in
+                let task = Task { @MainActor [weak self] in
+                    defer {
+                        if let self, self.childScanTask?.id == taskID {
+                            self.childScanTask = nil
+                        }
+                    }
                     do {
                         let snapshot = try await scanner.scanDirectory(at: targetURL, includeHidden: includeHidden)
-                        guard !Task.isCancelled, let self, self.loadedChildDirectoryURL == targetURL else { return }
+                        guard !Task.isCancelled,
+                              let self,
+                              self.childScanTask?.id == taskID,
+                              self.scanConfigGeneration == expectedGen,
+                              self.cachedShowHidden == includeHidden,
+                              self.cachedSortDescriptor == sortDesc,
+                              self.loadedChildDirectoryURL == targetURL else {
+                            return
+                        }
                         let sorted = sortDesc.sorted(snapshot.items)
-                        self.directoryScanCache[targetURL] = sorted
+                        self.storeCachedDirectoryScan(sorted, for: targetURL)
                         if let childPane = self.childDirectoryPane, childPane.directoryURL.standardizedFileURL == targetURL {
                             childPane.isScanComplete = true
                             childPane.items = sorted
@@ -944,9 +1088,19 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
                             self.updateColumnEmptyState(childPane)
                         }
                     } catch {
-                        // Permission denied or unmounted folder
+                        guard let self,
+                              !Task.isCancelled,
+                              self.childScanTask?.id == taskID,
+                              self.loadedChildDirectoryURL == targetURL else {
+                            return
+                        }
+                        if let childPane = self.childDirectoryPane, childPane.directoryURL.standardizedFileURL == targetURL {
+                            childPane.isScanComplete = true
+                            self.updateColumnEmptyState(childPane)
+                        }
                     }
                 }
+                childScanTask = (id: taskID, task: task)
             } else {
                 updateColumnEmptyState(pane)
             }
@@ -968,7 +1122,7 @@ final class MillerColumnsBrowserViewController: NSViewController, NSTableViewDat
     }
 
     private func removeChildPane() {
-        childScanTask?.cancel()
+        childScanTask?.task.cancel()
         childScanTask = nil
         childDirectoryPane?.containerView.removeFromSuperview()
         childDirectoryPane = nil

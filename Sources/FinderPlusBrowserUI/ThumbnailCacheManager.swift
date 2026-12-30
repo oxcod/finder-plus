@@ -214,7 +214,7 @@ public final class ThumbnailCacheManager {
         if let bundleURL = item.iconDescriptor.customBundleURL {
             let pixelDim = Int(ceil(clampedPoints * resolvedScale))
             let bundlePath = bundleURL.path
-            let task = Task.detached(priority: .utility) {
+            let task = Task.detached(priority: .utility) { [weak self] in
                 guard !Task.isCancelled else { return }
                 let cgImage: CGImage? = autoreleasepool {
                     let workspaceIcon = NSWorkspace.shared.icon(forFile: bundlePath)
@@ -223,7 +223,7 @@ public final class ThumbnailCacheManager {
                 }
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    ThumbnailCacheManager.shared.completeRequest(
+                    self?.completeRequest(
                         cacheKey: cacheKey,
                         generationID: generationID,
                         cgImage: cgImage,
@@ -261,12 +261,12 @@ public final class ThumbnailCacheManager {
             callbacks: [token.id: completion]
         )
 
-        QLThumbnailGenerator.shared.generateBestRepresentation(for: qlRequest) { representation, _ in
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: qlRequest) { [weak self] representation, _ in
             let cgImage = representation?.cgImage
             let pxW = cgImage?.width ?? Int(ceil(clampedPoints * resolvedScale))
             let pxH = cgImage?.height ?? Int(ceil(clampedPoints * resolvedScale))
-            Task { @MainActor in
-                ThumbnailCacheManager.shared.completeRequest(
+            Task { @MainActor [weak self] in
+                self?.completeRequest(
                     cacheKey: cacheKey,
                     generationID: generationID,
                     cgImage: cgImage,

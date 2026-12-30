@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 @preconcurrency import QuickLookUI
 import SwiftUI
@@ -180,9 +181,52 @@ struct EmbeddedQuickLookPreviewView: NSViewRepresentable {
 
 // MARK: - Docked Right-Hand QuickLook & High-Density Metadata Inspector
 
+private struct ChecksumTargetSignature: Equatable, Sendable {
+    let url: URL
+    let logicalSize: Int64
+    let modificationDate: Date
+    let inode: UInt64
+
+    init(item: FileItem) {
+        self.url = item.url.standardizedFileURL
+        self.logicalSize = item.logicalSize
+        self.modificationDate = item.modificationDate
+        self.inode = item.inode
+    }
+}
+
+private struct DiskFileVersionSnapshot: Equatable, Sendable {
+    let deviceID: Int32
+    let inode: UInt64
+    let size: Int64
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let fileType: UInt16
+
+    var isRegularFile: Bool {
+        fileType == UInt16(S_IFREG)
+    }
+
+    static func capture(at url: URL) -> DiskFileVersionSnapshot? {
+        var st = stat()
+        guard Darwin.fstatat(AT_FDCWD, url.standardizedFileURL.path, &st, 0) == 0 else {
+            return nil
+        }
+        return DiskFileVersionSnapshot(
+            deviceID: st.st_dev,
+            inode: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            fileType: UInt16(st.st_mode) & UInt16(S_IFMT)
+        )
+    }
+}
+
 @MainActor
 private final class QuickLookInspectorLocalState: ObservableObject {
     @Published var computedChecksum: ChecksumResult?
+    @Published var computedChecksumSignature: ChecksumTargetSignature?
     @Published var isComputingChecksum: Bool = false
     @Published var checksumCopiedToast: Bool = false
     @Published var checksumError: String?
@@ -190,17 +234,18 @@ private final class QuickLookInspectorLocalState: ObservableObject {
     @Published var fallbackFolderInfo: (url: URL, info: FolderSizeInfo)?
 
     var activeChecksumTask: Task<Void, Never>?
-    var activeChecksumTargetURL: URL?
+    var activeChecksumTarget: ChecksumTargetSignature?
     var checksumGeneration: UInt64 = 0
 
     func cancelActiveChecksum(clearResults: Bool) {
         checksumGeneration &+= 1
         activeChecksumTask?.cancel()
         activeChecksumTask = nil
-        activeChecksumTargetURL = nil
+        activeChecksumTarget = nil
         isComputingChecksum = false
         if clearResults {
             computedChecksum = nil
+            computedChecksumSignature = nil
             checksumError = nil
             checksumCopiedToast = false
         }
@@ -260,12 +305,16 @@ public struct QuickLookInspectorView: View {
             alignment: .topLeading
         )
         .background(theme.surfacePaneInactive.swiftUIColor)
-        .onChange(of: selectedItems.map(\.url)) { _, newURLs in
-            let currentFirst = newURLs.count == 1 ? newURLs.first : nil
-            if inspectorState.activeChecksumTargetURL != currentFirst || inspectorState.computedChecksum?.url != currentFirst {
-                inspectorState.cancelActiveChecksum(clearResults: inspectorState.computedChecksum?.url != currentFirst)
+        .onChange(of: selectedItems.map(ChecksumTargetSignature.init)) { _, newSignatures in
+            let currentFirst = newSignatures.count == 1 ? newSignatures.first : nil
+            if inspectorState.activeChecksumTarget != currentFirst
+                || inspectorState.computedChecksumSignature != currentFirst {
+                inspectorState.cancelActiveChecksum(
+                    clearResults: inspectorState.computedChecksumSignature != currentFirst
+                )
             }
-            if inspectorState.optimisticTagsByURL?.selectedURLs != newURLs {
+            let newURLs = newSignatures.map(\.url)
+            if inspectorState.optimisticTagsByURL?.selectedURLs.map(\.standardizedFileURL) != newURLs {
                 inspectorState.optimisticTagsByURL = nil
             }
         }
@@ -722,7 +771,9 @@ public struct QuickLookInspectorView: View {
                 }
             }
 
-            if let result = inspectorState.computedChecksum, result.url == item.url {
+            let currentSignature = ChecksumTargetSignature(item: item)
+            if let result = inspectorState.computedChecksum,
+               inspectorState.computedChecksumSignature == currentSignature {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(result.hexDigest)
                         .font(.system(size: 10.5, weight: .regular, design: .monospaced))
@@ -755,7 +806,7 @@ public struct QuickLookInspectorView: View {
                 }
             } else {
                 Button {
-                    computeAndCopySHA256(for: item.url)
+                    computeAndCopySHA256(for: item)
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: inspectorState.isComputingChecksum ? "hourglass" : "checkmark.shield")
@@ -791,37 +842,70 @@ public struct QuickLookInspectorView: View {
         }
     }
 
-    private func computeAndCopySHA256(for url: URL) {
+    private func computeAndCopySHA256(for item: FileItem) {
         guard !inspectorState.isComputingChecksum else { return }
+        let targetSignature = ChecksumTargetSignature(item: item)
+        let url = targetSignature.url
+
+        let preDiskSnapshot = DiskFileVersionSnapshot.capture(at: url)
+        if let preDiskSnapshot, !preDiskSnapshot.isRegularFile {
+            inspectorState.checksumError = L10n.tr(
+                lang,
+                zh: "只能对普通文件计算校验和",
+                en: "Checksums can only be computed for regular files"
+            )
+            return
+        }
+
         inspectorState.cancelActiveChecksum(clearResults: false)
         inspectorState.isComputingChecksum = true
         inspectorState.checksumError = nil
-        inspectorState.activeChecksumTargetURL = url
+        inspectorState.activeChecksumTarget = targetSignature
         let expectedGeneration = inspectorState.checksumGeneration
+        let activeLang = lang
 
         inspectorState.activeChecksumTask = Task { @MainActor in
             do {
                 let result = try await services.fileOperations.computeChecksum(for: url, algorithm: .sha256)
                 guard !Task.isCancelled,
                       inspectorState.checksumGeneration == expectedGeneration,
-                      inspectorState.activeChecksumTargetURL == url,
+                      inspectorState.activeChecksumTarget == targetSignature,
                       selectedItems.count == 1,
-                      selectedItems.first?.url == url else {
+                      let currentSelected = selectedItems.first,
+                      ChecksumTargetSignature(item: currentSelected) == targetSignature else {
                     return
+                }
+                if let preDiskSnapshot {
+                    let postDiskSnapshot = DiskFileVersionSnapshot.capture(at: url)
+                    guard postDiskSnapshot == preDiskSnapshot else {
+                        inspectorState.activeChecksumTask = nil
+                        inspectorState.isComputingChecksum = false
+                        inspectorState.computedChecksum = nil
+                        inspectorState.computedChecksumSignature = nil
+                        inspectorState.checksumError = L10n.tr(
+                            activeLang,
+                            zh: "文件在计算期间已被修改，请重新计算校验和",
+                            en: "File changed during checksum calculation. Please compute again."
+                        )
+                        return
+                    }
                 }
                 inspectorState.activeChecksumTask = nil
                 inspectorState.isComputingChecksum = false
                 inspectorState.computedChecksum = result
+                inspectorState.computedChecksumSignature = targetSignature
                 copyHexToPasteboard(result.hexDigest)
             } catch {
                 guard !Task.isCancelled,
                       inspectorState.checksumGeneration == expectedGeneration,
-                      inspectorState.activeChecksumTargetURL == url else {
+                      inspectorState.activeChecksumTarget == targetSignature else {
                     return
                 }
                 inspectorState.activeChecksumTask = nil
                 inspectorState.isComputingChecksum = false
-                inspectorState.checksumError = error.localizedDescription
+                if !(error is CancellationError), (error as? FinderPlusError) != .operationCancelled {
+                    inspectorState.checksumError = error.localizedDescription
+                }
             }
         }
     }

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import ObjectiveC
 import UniformTypeIdentifiers
@@ -1204,7 +1205,7 @@ enum BrowserContextMenuBuilder {
         }
 
         if !isBackgroundMenu {
-            // Checksums > (SHA-256, SHA-512, MD5, CRC32) for single non-directory file
+            // Checksums > (SHA-256, SHA-512, MD5, CRC32) for single non-directory regular file
             if let singleItem, !singleItem.isDirectory {
                 let checksumMenuTitle = L10n.tr(lang, zh: "计算校验和", en: "Checksums")
                 let checksumSub = NSMenu(title: checksumMenuTitle)
@@ -1214,42 +1215,33 @@ enum BrowserContextMenuBuilder {
                     let csTitle = L10n.tr(lang, zh: "复制 \(alg)", en: "Copy \(alg)")
                     let csItem = NSMenuItem(title: csTitle, action: nil, keyEquivalent: "")
                     csItem.image = NSImage(systemSymbolName: "number.square", accessibilityDescription: alg)
-                    let fileURL = singleItem.url
+                    let fileURL = singleItem.url.standardizedFileURL
                     targetBag.bind(csItem) {
-                        callbacks.onStatusMessage(
-                            L10n.tr(
-                                lang,
-                                zh: "正在计算 \(fileURL.lastPathComponent) 的 \(alg)…",
-                                en: "Calculating \(alg) for \(fileURL.lastPathComponent)…"
-                            )
+                        BrowserContextMenuChecksumManager.shared.startChecksum(
+                            for: fileURL,
+                            algorithm: algorithm,
+                            services: services,
+                            language: lang,
+                            onStatusMessage: callbacks.onStatusMessage
                         )
-                        Task { @MainActor in
-                            do {
-                                let result = try await services.fileOperations.computeChecksum(
-                                    for: fileURL,
-                                    algorithm: algorithm
-                                )
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(result.hexDigest, forType: .string)
-                                callbacks.onStatusMessage(
-                                    L10n.tr(
-                                        lang,
-                                        zh: "已复制 \(alg) 校验和: \(result.hexDigest.prefix(16))…",
-                                        en: "Copied \(alg): \(result.hexDigest.prefix(16))…"
-                                    )
-                                )
-                            } catch {
-                                callbacks.onStatusMessage(
-                                    L10n.tr(
-                                        lang,
-                                        zh: "校验和计算失败: \(error.localizedDescription)",
-                                        en: "Checksum failed: \(error.localizedDescription)"
-                                    )
-                                )
-                            }
-                        }
                     }
                     checksumSub.addItem(csItem)
+                }
+                if BrowserContextMenuChecksumManager.shared.isRunning {
+                    checksumSub.addItem(.separator())
+                    let cancelItem = NSMenuItem(
+                        title: L10n.tr(lang, zh: "取消正在进行的校验和计算", en: "Cancel Active Checksum"),
+                        action: nil,
+                        keyEquivalent: ""
+                    )
+                    cancelItem.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: "Cancel")
+                    targetBag.bind(cancelItem) {
+                        BrowserContextMenuChecksumManager.shared.cancelActiveChecksum()
+                        callbacks.onStatusMessage(
+                            L10n.tr(lang, zh: "已取消校验和计算", en: "Cancelled checksum calculation")
+                        )
+                    }
+                    checksumSub.addItem(cancelItem)
                 }
                 let checksumHolder = NSMenuItem(title: checksumMenuTitle, action: nil, keyEquivalent: "")
                 checksumHolder.image = NSImage(systemSymbolName: "checkmark.shield", accessibilityDescription: checksumMenuTitle)
@@ -1369,6 +1361,129 @@ enum BrowserContextMenuBuilder {
             circle.lineWidth = 0.5
             circle.stroke()
             return true
+        }
+    }
+}
+
+// MARK: - Cancellable Context-Menu Checksum Coordinator
+
+/// Tracks and cancels context-menu checksum computations and rejects non-regular files
+/// (such as FIFOs, character/block devices, and sockets) before starting I/O.
+@MainActor
+public final class BrowserContextMenuChecksumManager {
+    public static let shared = BrowserContextMenuChecksumManager()
+
+    private var activeTask: Task<Void, Never>?
+    private var activeGeneration: UInt64 = 0
+
+    public var isRunning: Bool {
+        activeTask != nil
+    }
+
+    private init() {}
+
+    public func cancelActiveChecksum() {
+        activeGeneration &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+    }
+
+    /// Checks via non-blocking `lstat`/`stat` that the target (if present on disk) is a regular file (`S_IFREG`).
+    private static func isRegularFileOrMockTarget(at url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        var lst = stat()
+        if Darwin.lstat(path, &lst) != 0 {
+            // Non-existent path (e.g. mock test URL or vanished file); let the underlying service report itemNotFound.
+            return Darwin.errno == ENOENT
+        }
+        let ltype = UInt16(lst.st_mode) & UInt16(S_IFMT)
+        if ltype == UInt16(S_IFREG) {
+            return true
+        }
+        if ltype == UInt16(S_IFLNK) {
+            // Resolve symlink target metadata without opening (never blocks on FIFO).
+            var st = stat()
+            guard Darwin.fstatat(AT_FDCWD, path, &st, 0) == 0 else {
+                return false
+            }
+            return (UInt16(st.st_mode) & UInt16(S_IFMT)) == UInt16(S_IFREG)
+        }
+        return false
+    }
+
+    public func startChecksum(
+        for fileURL: URL,
+        algorithm: ChecksumAlgorithm,
+        services: FinderPlusServices,
+        language: AppLanguage,
+        onStatusMessage: @escaping @MainActor (String) -> Void
+    ) {
+        let standardized = fileURL.standardizedFileURL
+        guard Self.isRegularFileOrMockTarget(at: standardized) else {
+            onStatusMessage(
+                L10n.tr(
+                    language,
+                    zh: "无法计算校验和：「\(standardized.lastPathComponent)」不是普通文件",
+                    en: "Cannot compute checksum: “\(standardized.lastPathComponent)” is not a regular file"
+                )
+            )
+            return
+        }
+
+        // Cancel any previous context-menu checksum task so tasks never pile up uncancellably.
+        cancelActiveChecksum()
+        let generation = activeGeneration
+        let alg = algorithm.rawValue
+
+        onStatusMessage(
+            L10n.tr(
+                language,
+                zh: "正在计算 \(standardized.lastPathComponent) 的 \(alg)…",
+                en: "Calculating \(alg) for \(standardized.lastPathComponent)…"
+            )
+        )
+
+        activeTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.activeGeneration == generation {
+                    self.activeTask = nil
+                }
+            }
+            do {
+                let result = try await services.fileOperations.computeChecksum(
+                    for: standardized,
+                    algorithm: algorithm
+                )
+                guard let self,
+                      !Task.isCancelled,
+                      self.activeGeneration == generation else {
+                    return
+                }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(result.hexDigest, forType: .string)
+                onStatusMessage(
+                    L10n.tr(
+                        language,
+                        zh: "已复制 \(alg) 校验和: \(result.hexDigest.prefix(16))…",
+                        en: "Copied \(alg): \(result.hexDigest.prefix(16))…"
+                    )
+                )
+            } catch {
+                guard let self,
+                      !Task.isCancelled,
+                      self.activeGeneration == generation,
+                      !(error is CancellationError),
+                      (error as? FinderPlusError) != .operationCancelled else {
+                    return
+                }
+                onStatusMessage(
+                    L10n.tr(
+                        language,
+                        zh: "校验和计算失败: \(error.localizedDescription)",
+                        en: "Checksum failed: \(error.localizedDescription)"
+                    )
+                )
+            }
         }
     }
 }

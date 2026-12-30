@@ -6,9 +6,18 @@ import FinderPlusCore
 // MARK: - Vibrant Left Sidebar (`200pt` NSVisualEffectView `.sidebar`)
 
 public struct FinderPlusSidebarView: View {
+    private struct DiscoveredCloudFolder: Identifiable, Equatable, Sendable {
+        let id: String
+        let url: URL
+        let folderName: String
+        let isICloud: Bool
+    }
+
     @Bindable var viewModel: WorkspaceViewModel
     @ViewState private var isPinDropTargeted: Bool = false
     @ViewState private var dropTargetItemID: String?
+    @ViewState private var discoveredCloudFolders: [DiscoveredCloudFolder] = []
+    @ViewState private var cloudDiscoveryTask: Task<Void, Never>?
 
     public init(viewModel: WorkspaceViewModel) {
         self.viewModel = viewModel
@@ -40,6 +49,16 @@ public struct FinderPlusSidebarView: View {
             Rectangle()
                 .fill(theme.borderSubtle.swiftUIColor)
                 .frame(width: 1)
+        }
+        .task {
+            refreshCloudFoldersInBackground()
+        }
+        .onChange(of: viewModel.volumes) { _, _ in
+            refreshCloudFoldersInBackground()
+        }
+        .onDisappear {
+            cloudDiscoveryTask?.cancel()
+            cloudDiscoveryTask = nil
         }
     }
 
@@ -286,7 +305,17 @@ public struct FinderPlusSidebarView: View {
 
     @ViewBuilder
     private func cloudSection(theme: ThemePalette, lang: AppLanguage) -> some View {
-        let cloudItems = discoverCloudFolders(lang: lang)
+        let cloudItems = discoveredCloudFolders.map { folder in
+            SidebarItem(
+                id: folder.id,
+                title: folder.isICloud
+                    ? L10n.tr(lang, zh: "iCloud 云盘", en: "iCloud Drive")
+                    : folder.folderName,
+                url: folder.url,
+                section: .iCloud,
+                sfSymbol: folder.isICloud ? "icloud.fill" : "cloud.fill"
+            )
+        }
         if !cloudItems.isEmpty {
             VStack(alignment: .leading, spacing: 2) {
                 sectionHeader(L10n.tr(lang, zh: "云盘", en: "CLOUD"), theme: theme)
@@ -341,19 +370,31 @@ public struct FinderPlusSidebarView: View {
         }
     }
 
-    private func discoverCloudFolders(lang: AppLanguage) -> [SidebarItem] {
+    private func refreshCloudFoldersInBackground() {
+        cloudDiscoveryTask?.cancel()
+        cloudDiscoveryTask = Task.detached(priority: .utility) {
+            let found = Self.discoverCloudFoldersOffMainThread()
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if self.discoveredCloudFolders != found {
+                    self.discoveredCloudFolders = found
+                }
+            }
+        }
+    }
+
+    private nonisolated static func discoverCloudFoldersOffMainThread() -> [DiscoveredCloudFolder] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
-        var items: [SidebarItem] = []
+        var items: [DiscoveredCloudFolder] = []
 
         let iCloudURL = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
         if fm.fileExists(atPath: iCloudURL.path) {
-            items.append(SidebarItem(
+            items.append(DiscoveredCloudFolder(
                 id: "cloud:icloud",
-                title: L10n.tr(lang, zh: "iCloud 云盘", en: "iCloud Drive"),
-                url: iCloudURL,
-                section: .iCloud,
-                sfSymbol: "icloud.fill"
+                url: iCloudURL.standardizedFileURL,
+                folderName: "iCloud Drive",
+                isICloud: true
             ))
         }
 
@@ -363,13 +404,16 @@ public struct FinderPlusSidebarView: View {
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) {
-            for entry in entries {
-                items.append(SidebarItem(
-                    id: "cloud:\(entry.path)",
-                    title: entry.lastPathComponent,
-                    url: entry,
-                    section: .iCloud,
-                    sfSymbol: "cloud.fill"
+            let sorted = entries.sorted {
+                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+            }
+            for entry in sorted {
+                let standardized = entry.standardizedFileURL
+                items.append(DiscoveredCloudFolder(
+                    id: "cloud:\(standardized.path)",
+                    url: standardized,
+                    folderName: standardized.lastPathComponent,
+                    isICloud: false
                 ))
             }
         }
@@ -535,10 +579,13 @@ public struct FinderPlusSidebarView: View {
                 }
             }
             if !urls.isEmpty {
+                // SwiftUI `.onDrop` does not expose `NSDraggingInfo.draggingSourceOperationMask`,
+                // so default to Copy unless the user explicitly holds Command.
                 let copyInsteadOfMove = WorkspaceViewModel.shouldCopyForDrop(
                     urls: urls,
                     into: destination,
-                    modifierFlags: modifiers
+                    modifierFlags: modifiers,
+                    sourceAllowsMove: nil
                 )
                 await MainActor.run {
                     viewModel.handleDrop(urls: urls, into: destination, copyInsteadOfMove: copyInsteadOfMove)
@@ -552,16 +599,20 @@ public struct FinderPlusSidebarView: View {
         guard let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) else {
             return nil
         }
+        let candidate: URL?
         if let data = item as? Data {
-            return URL(dataRepresentation: data, relativeTo: nil)
+            candidate = URL(dataRepresentation: data, relativeTo: nil)
+        } else if let url = item as? URL {
+            candidate = url
+        } else if let str = item as? String {
+            candidate = URL(string: str)
+        } else {
+            candidate = nil
         }
-        if let url = item as? URL {
-            return url
+        guard let candidate, candidate.isFileURL else {
+            return nil
         }
-        if let str = item as? String {
-            return URL(string: str)
-        }
-        return nil
+        return candidate.standardizedFileURL
     }
 }
 

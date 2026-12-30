@@ -92,7 +92,12 @@ public struct CommandAndSearchPaletteView: View {
             focusGeneration &+= 1
             if newTab == .search {
                 viewModel.triggerLiveSearch()
+            } else {
+                viewModel.cancelLiveSearch()
             }
+        }
+        .onDisappear {
+            viewModel.cancelLiveSearch()
         }
         .onChange(of: viewModel.searchResults) { _, newResults in
             guard viewModel.commandPaletteTab == .search,

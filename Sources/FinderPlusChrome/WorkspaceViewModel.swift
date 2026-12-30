@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import SwiftUI
 import Observation
+import Darwin
 import Darwin.Mach
 import FinderPlusCore
 import FinderPlusBrowserUI
@@ -102,14 +103,95 @@ public struct NewItemSheetRequest: Identifiable, Sendable, Equatable {
     }
 }
 
+public struct PermanentDeleteTargetIdentity: Sendable, Hashable, Equatable {
+    public let url: URL
+    public let deviceID: Int32
+    public let inode: UInt64
+    public let fileType: UInt16
+    public let parentDeviceID: Int32?
+    public let parentInode: UInt64?
+    public let resolvedParentPath: String?
+
+    public init(
+        url: URL,
+        deviceID: Int32,
+        inode: UInt64,
+        fileType: UInt16,
+        parentDeviceID: Int32? = nil,
+        parentInode: UInt64? = nil,
+        resolvedParentPath: String? = nil
+    ) {
+        self.url = url
+        self.deviceID = deviceID
+        self.inode = inode
+        self.fileType = fileType
+        self.parentDeviceID = parentDeviceID
+        self.parentInode = parentInode
+        self.resolvedParentPath = resolvedParentPath
+    }
+
+    public static func capture(at url: URL) -> PermanentDeleteTargetIdentity? {
+        let standardized = url.standardizedFileURL
+        var st = stat()
+        guard Darwin.lstat(standardized.path, &st) == 0 else {
+            return nil
+        }
+
+        let parentURL = standardized.deletingLastPathComponent().standardizedFileURL
+        var parentStat = stat()
+        let parentDev: Int32?
+        let parentIno: UInt64?
+        if Darwin.lstat(parentURL.path, &parentStat) == 0 {
+            parentDev = parentStat.st_dev
+            parentIno = parentStat.st_ino
+        } else {
+            parentDev = nil
+            parentIno = nil
+        }
+
+        let resolvedParent: String? = parentURL.path.withCString { cPath in
+            guard let resolved = Darwin.realpath(cPath, nil) else { return nil }
+            defer { Darwin.free(resolved) }
+            return String(cString: resolved)
+        }
+
+        return PermanentDeleteTargetIdentity(
+            url: standardized,
+            deviceID: st.st_dev,
+            inode: st.st_ino,
+            fileType: UInt16(st.st_mode) & UInt16(S_IFMT),
+            parentDeviceID: parentDev,
+            parentInode: parentIno,
+            resolvedParentPath: resolvedParent
+        )
+    }
+}
+
 public struct PermanentDeleteRequest: Identifiable, Sendable, Equatable {
     public let id = UUID()
     public let urls: [URL]
     public let totalBytes: Int64
+    public let targetIdentities: [URL: PermanentDeleteTargetIdentity]
 
-    public init(urls: [URL], totalBytes: Int64) {
-        self.urls = urls
+    public init(
+        urls: [URL],
+        totalBytes: Int64,
+        targetIdentities: [URL: PermanentDeleteTargetIdentity]? = nil
+    ) {
+        let standardized = urls.map(\.standardizedFileURL)
+        self.urls = standardized
         self.totalBytes = totalBytes
+        if let targetIdentities {
+            self.targetIdentities = targetIdentities
+        } else {
+            var captured: [URL: PermanentDeleteTargetIdentity] = [:]
+            for url in standardized {
+                if let identity = PermanentDeleteTargetIdentity.capture(at: url) {
+                    captured[url] = identity
+                }
+            }
+            self.targetIdentities = captured
+        }
     }
 }
 
@@ -192,6 +274,20 @@ public final class WorkspaceViewModel {
             } else if settings.calculateFolderSizesAutomatically && !oldValue.calculateFolderSizesAutomatically {
                 for slot in layout.visibleSlots {
                     startFolderSizeStream(for: slot, forceRefresh: false)
+                }
+            } else if !settings.calculateFolderSizesAutomatically && oldValue.calculateFolderSizesAutomatically {
+                cancelAllAutomaticFolderSizeWork()
+            }
+
+            if settings.showGitStatusBadges != oldValue.showGitStatusBadges {
+                if settings.showGitStatusBadges {
+                    for slot in layout.visibleSlots {
+                        let dirURL = activeTab(for: slot).directoryURL.standardizedFileURL
+                        let expectedGen = scanGenerationBySlot[slot] ?? 0
+                        startGitStatusEnrichment(for: dirURL, in: slot, expectedGeneration: expectedGen)
+                    }
+                } else {
+                    cancelAllGitStatusWorkAndClearBadges()
                 }
             }
 
@@ -305,8 +401,41 @@ public final class WorkspaceViewModel {
     }
 
     private struct PendingWatchBatch: Sendable {
-        var affectedURLs: Set<URL> = []
+        var firstEventAt: ContinuousClock.Instant
+        var affectedDirectChildPaths: Set<String> = []
         var requiresRootRescan: Bool = false
+        var requiresSubtreeSizeInvalidation: Bool = false
+        var collapsedToFullInvalidation: Bool = false
+    }
+
+    private struct FolderSizeRefreshState: Sendable {
+        var lastScanCompletedAt: ContinuousClock.Instant?
+        var retryAfter: ContinuousClock.Instant?
+        var consecutiveFailures: Int = 0
+        var isDirty: Bool = false
+        var lastKnownFileCount: Int = 0
+        var lastKnownDirectoryCount: Int = 0
+        var lastTouchedAt: ContinuousClock.Instant
+    }
+
+    private struct SilentFolderRefreshEntry {
+        let token: UUID
+        let expectedGeneration: UInt64
+        let directoryURL: URL
+        let task: Task<Void, Never>
+    }
+
+    private struct TrailingFolderRefreshEntry {
+        let token: UUID
+        let fireAt: ContinuousClock.Instant
+        let expectedGeneration: UInt64
+        let directoryURL: URL
+        let task: Task<Void, Never>
+    }
+
+    private struct GitStatusPathIndexCache {
+        let status: GitRepositoryStatus
+        let byNormalizedPath: [String: GitFileStatus]
     }
 
     private struct TransferStickyResolutions: Sendable {
@@ -314,24 +443,38 @@ public final class WorkspaceViewModel {
         var fileResolution: ConflictResolution?
     }
 
+    private static let maxFolderSizeRefreshStateEntries = 2_048
+    private static let watchQuietWindowMs = 120
+    private static let watchMaxWaitMs = 1_000
+    private static let maxTrackedWatchChildPaths = 128
+
     @ObservationIgnored private var directoryViewStore: [String: DirectoryViewSettings] = [:]
     @ObservationIgnored private var scanGenerationBySlot: [PaneSlot: UInt64] = [:]
+    @ObservationIgnored private var directorySessionGenerationBySlot: [PaneSlot: UInt64] = [:]
     @ObservationIgnored private var scanTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var watcherScanTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var folderSizeTasks: [PaneSlot: Task<Void, Never>] = [:]
-    @ObservationIgnored private var silentFolderSizeRefreshTasksBySlot: [PaneSlot: [URL: Task<Void, Never>]] = [:]
-    @ObservationIgnored private var folderSizeCompletedAtByURL: [URL: Date] = [:]
+    @ObservationIgnored private var isManualFolderSizeStreamBySlot: [PaneSlot: Bool] = [:]
+    @ObservationIgnored private var preCachedReadySizesBySlot: [PaneSlot: [URL: FolderSizeState]] = [:]
+    @ObservationIgnored private var silentFolderSizeRefreshTasksBySlot: [PaneSlot: [URL: SilentFolderRefreshEntry]] = [:]
+    @ObservationIgnored private var trailingFolderSizeRefreshTasksBySlot: [PaneSlot: [URL: TrailingFolderRefreshEntry]] = [:]
+    @ObservationIgnored private var folderSizeRefreshStates: [URL: FolderSizeRefreshState] = [:]
     @ObservationIgnored private var pendingFolderSizesBySlot: [PaneSlot: [URL: FolderSizeState]] = [:]
     @ObservationIgnored private var folderSizeFlushTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var excludedDirectoriesSyncTask: Task<Void, Never>?
     @ObservationIgnored private var gitTasks: [PaneSlot: Task<Void, Never>] = [:]
+    @ObservationIgnored private var gitPathIndexBySlot: [PaneSlot: GitStatusPathIndexCache] = [:]
     @ObservationIgnored private var watchTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var watchedDirectoryBySlot: [PaneSlot: URL] = [:]
     @ObservationIgnored private var pendingWatchBatchBySlot: [PaneSlot: PendingWatchBatch] = [:]
     @ObservationIgnored private var watchDebounceTasks: [PaneSlot: Task<Void, Never>] = [:]
+    @ObservationIgnored private var watchMaxWaitTasks: [PaneSlot: Task<Void, Never>] = [:]
+    @ObservationIgnored private var suspendedSlots: Set<PaneSlot> = []
     @ObservationIgnored private var pendingRevealTable: [PendingRevealKey: Set<URL>] = [:]
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var activeSearchGeneration: UInt64 = 0
+    @ObservationIgnored private var activeUndoTask: Task<Void, Never>?
+    @ObservationIgnored private var isUndoingOperation: Bool = false
     @ObservationIgnored private var volumeStreamTask: Task<Void, Never>?
     @ObservationIgnored private var shelfStreamTask: Task<Void, Never>?
     @ObservationIgnored private var memorySamplerTask: Task<Void, Never>?
@@ -342,6 +485,7 @@ public final class WorkspaceViewModel {
     @ObservationIgnored private var hasStartedLifecycle: Bool = false
     @ObservationIgnored private var effectiveAppearanceObservation: NSKeyValueObservation?
     @ObservationIgnored private var systemThemeObserver: NSObjectProtocol?
+    @ObservationIgnored private var appDidBecomeActiveObserver: NSObjectProtocol?
 
     // Per-Transfer Isolated Merge-First Conflict Continuation Queue
     @ObservationIgnored private var activeConflictTransferID: UUID?
@@ -457,6 +601,7 @@ public final class WorkspaceViewModel {
         hasStartedLifecycle = true
 
         installAppearanceObservers()
+        installAppActivationObserver()
         applyAppearanceToApplication()
         BrowserUILanguageStore.shared.sync(settings.language)
 
@@ -517,16 +662,22 @@ public final class WorkspaceViewModel {
         for task in scanTasks.values { task.cancel() }
         for task in watcherScanTasks.values { task.cancel() }
         for task in folderSizeTasks.values { task.cancel() }
-        for slotTasks in silentFolderSizeRefreshTasksBySlot.values {
-            for task in slotTasks.values { task.cancel() }
+        for slot in PaneSlot.allCases {
+            cancelSilentFolderSizeRefreshes(in: slot)
         }
-        silentFolderSizeRefreshTasksBySlot.removeAll()
         for task in folderSizeFlushTasks.values { task.cancel() }
         excludedDirectoriesSyncTask?.cancel()
         for task in gitTasks.values { task.cancel() }
         for task in watchTasks.values { task.cancel() }
         for task in watchDebounceTasks.values { task.cancel() }
+        for task in watchMaxWaitTasks.values { task.cancel() }
+        watchMaxWaitTasks.removeAll()
+        pendingWatchBatchBySlot.removeAll()
         searchTask?.cancel()
+        activeUndoTask?.cancel()
+        activeUndoTask = nil
+        isUndoingOperation = false
+        BrowserContextMenuChecksumManager.shared.cancelActiveChecksum()
         volumeStreamTask?.cancel()
         shelfStreamTask?.cancel()
         memorySamplerTask?.cancel()
@@ -538,6 +689,10 @@ public final class WorkspaceViewModel {
         if let systemThemeObserver {
             DistributedNotificationCenter.default().removeObserver(systemThemeObserver)
             self.systemThemeObserver = nil
+        }
+        if let appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(appDidBecomeActiveObserver)
+            self.appDidBecomeActiveObserver = nil
         }
 
         // Resume any pending conflict continuations with `.skip` so tasks never leak on teardown
@@ -585,6 +740,41 @@ public final class WorkspaceViewModel {
                 Task { @MainActor [weak self] in
                     self?.refreshSystemAppearanceFlag()
                 }
+            }
+        }
+    }
+
+    private func installAppActivationObserver() {
+        guard appDidBecomeActiveObserver == nil else { return }
+        appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleApplicationDidBecomeActive()
+            }
+        }
+    }
+
+    private func handleApplicationDidBecomeActive() {
+        guard settings.calculateFolderSizesAutomatically else { return }
+        for slot in layout.visibleSlots {
+            let dirURL = activeTab(for: slot).directoryURL.standardizedFileURL
+            guard let displayed = paneStates[slot]?.displayedItems, !displayed.isEmpty else { continue }
+            var dirtyURLs: Set<URL> = []
+            for item in displayed where item.isDirectory && !item.isPackage && !item.isSymlink {
+                let stdURL = item.url.standardizedFileURL
+                if folderSizeRefreshStates[stdURL]?.isDirty == true {
+                    dirtyURLs.insert(stdURL)
+                }
+            }
+            if !dirtyURLs.isEmpty {
+                scheduleSilentWatcherFolderSizeRefreshes(
+                    for: dirtyURLs,
+                    in: slot,
+                    directoryURL: dirURL
+                )
             }
         }
     }
@@ -704,10 +894,18 @@ public final class WorkspaceViewModel {
 
     /// Immediately clears stale rows, sizes, git status, rename editors, and error state when a pane changes directory.
     private func clearPaneItemsForDirectoryTransition(in slot: PaneSlot) {
+        directorySessionGenerationBySlot[slot] = (directorySessionGenerationBySlot[slot] ?? 0) &+ 1
         folderSizeTasks[slot]?.cancel()
+        folderSizeTasks.removeValue(forKey: slot)
+        isManualFolderSizeStreamBySlot.removeValue(forKey: slot)
+        preCachedReadySizesBySlot.removeValue(forKey: slot)
+        cancelSilentFolderSizeRefreshes(in: slot)
         folderSizeFlushTasks[slot]?.cancel()
+        folderSizeFlushTasks.removeValue(forKey: slot)
         pendingFolderSizesBySlot.removeValue(forKey: slot)
         gitTasks[slot]?.cancel()
+        gitTasks.removeValue(forKey: slot)
+        gitPathIndexBySlot.removeValue(forKey: slot)
 
         var state = paneStates[slot] ?? PaneRuntimeState()
         state.rawItems = []
@@ -723,23 +921,78 @@ public final class WorkspaceViewModel {
         paneStates[slot] = state
     }
 
+    /// Suspends a hidden pane slot, cancelling its watcher, folder-size stream/refreshes,
+    /// Git status task, and pending scan/debounce tasks so hidden panes consume zero background I/O.
+    public func suspendPane(slot: PaneSlot) {
+        suspendedSlots.insert(slot)
+        scanGenerationBySlot[slot] = (scanGenerationBySlot[slot] ?? 0) &+ 1
+        directorySessionGenerationBySlot[slot] = (directorySessionGenerationBySlot[slot] ?? 0) &+ 1
+
+        scanTasks.removeValue(forKey: slot)?.cancel()
+        watcherScanTasks.removeValue(forKey: slot)?.cancel()
+        folderSizeTasks.removeValue(forKey: slot)?.cancel()
+        isManualFolderSizeStreamBySlot.removeValue(forKey: slot)
+        preCachedReadySizesBySlot.removeValue(forKey: slot)
+        cancelSilentFolderSizeRefreshes(in: slot)
+        folderSizeFlushTasks.removeValue(forKey: slot)?.cancel()
+        pendingFolderSizesBySlot.removeValue(forKey: slot)
+        gitTasks.removeValue(forKey: slot)?.cancel()
+        watchDebounceTasks.removeValue(forKey: slot)?.cancel()
+        watchMaxWaitTasks.removeValue(forKey: slot)?.cancel()
+        pendingWatchBatchBySlot.removeValue(forKey: slot)
+        watchTasks.removeValue(forKey: slot)?.cancel()
+
+        if let previous = watchedDirectoryBySlot.removeValue(forKey: slot) {
+            let stillWatchedElsewhere = watchedDirectoryBySlot.contains { otherSlot, otherDir in
+                otherSlot != slot && otherDir == previous && watchTasks[otherSlot] != nil
+            }
+            if !stillWatchedElsewhere {
+                let watcherRef = services.watcher
+                Task {
+                    await watcherRef.stopWatching(directory: previous)
+                }
+            }
+        }
+
+        if var state = paneStates[slot] {
+            state.isLoading = false
+            // Clear any transient `.calculating` spinners from cancelled streams.
+            state.folderSizes = state.folderSizes.filter { !$0.value.isCalculating }
+            paneStates[slot] = state
+        }
+    }
+
+    /// Resumes a pane slot that became visible again, re-establishing its watcher and refreshing
+    /// its snapshot so stale contents from while it was hidden are never displayed.
+    public func resumePane(slot: PaneSlot) {
+        guard layout.visibleSlots.contains(slot) else { return }
+        suspendedSlots.remove(slot)
+        reloadDirectory(in: slot, preserveSelection: true)
+    }
+
     // MARK: - Multi-Pane Layout & Focus (`0ms` Transitions)
 
     public func setLayout(_ newLayout: PaneLayout) {
         guard layout != newLayout else { return }
+        let previousSlots = Set(layout.visibleSlots)
+        let nextSlots = Set(newLayout.visibleSlots)
+        let hiddenSlots = previousSlots.subtracting(nextSlots)
+        let revealedSlots = nextSlots.subtracting(previousSlots)
+
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            let previousSlots = Set(layout.visibleSlots)
             layout = newLayout
             if !newLayout.visibleSlots.contains(activeSlot) {
                 activeSlot = newLayout.visibleSlots.first ?? .primary
             }
-            for slot in newLayout.visibleSlots where !previousSlots.contains(slot) {
-                if (paneStates[slot]?.rawItems.isEmpty ?? true) {
-                    reloadDirectory(in: slot, preserveSelection: true)
-                }
-            }
+        }
+
+        for slot in hiddenSlots {
+            suspendPane(slot: slot)
+        }
+        for slot in revealedSlots {
+            resumePane(slot: slot)
         }
     }
 
@@ -1168,19 +1421,26 @@ public final class WorkspaceViewModel {
         watcherScanTasks[targetSlot]?.cancel()
         watcherScanTasks.removeValue(forKey: targetSlot)
         folderSizeTasks[targetSlot]?.cancel()
+        folderSizeTasks.removeValue(forKey: targetSlot)
+        isManualFolderSizeStreamBySlot.removeValue(forKey: targetSlot)
+        preCachedReadySizesBySlot.removeValue(forKey: targetSlot)
         cancelSilentFolderSizeRefreshes(in: targetSlot)
         folderSizeFlushTasks[targetSlot]?.cancel()
         folderSizeFlushTasks.removeValue(forKey: targetSlot)
         pendingFolderSizesBySlot.removeValue(forKey: targetSlot)
         gitTasks[targetSlot]?.cancel()
+        gitTasks.removeValue(forKey: targetSlot)
 
         let nextGeneration = (scanGenerationBySlot[targetSlot] ?? 0) &+ 1
         scanGenerationBySlot[targetSlot] = nextGeneration
+        directorySessionGenerationBySlot[targetSlot] = (directorySessionGenerationBySlot[targetSlot] ?? 0) &+ 1
 
         paneStates[targetSlot, default: PaneRuntimeState()].isLoading = true
         paneStates[targetSlot]?.errorMessage = nil
 
-        ensureDirectoryWatcher(for: directoryURL, in: targetSlot)
+        if layout.visibleSlots.contains(targetSlot) {
+            ensureDirectoryWatcher(for: directoryURL, in: targetSlot)
+        }
 
         let scannerRef = services.scanner
         let exclusionsSync = excludedDirectoriesSyncTask
@@ -1305,7 +1565,20 @@ public final class WorkspaceViewModel {
         guard var state = paneStates[slot] else { return }
         let tab = activeTab(for: slot)
         let cutSet = activeCutURLSet()
-        let gitMap = state.gitStatus?.fileStatuses ?? [:]
+
+        // Single-pass prebuilt normalized Git path index (O(1) lookup per item, eliminating O(D * G) loops).
+        let normalizedGitByPath: [String: GitFileStatus]
+        if settings.showGitStatusBadges, let gitStatus = state.gitStatus, !gitStatus.fileStatuses.isEmpty {
+            if let cached = gitPathIndexBySlot[slot], cached.status == gitStatus {
+                normalizedGitByPath = cached.byNormalizedPath
+            } else {
+                let built = Self.buildNormalizedGitStatusIndex(from: gitStatus)
+                gitPathIndexBySlot[slot] = GitStatusPathIndexCache(status: gitStatus, byNormalizedPath: built)
+                normalizedGitByPath = built
+            }
+        } else {
+            normalizedGitByPath = [:]
+        }
 
         var hiddenCounter = 0
         var nonHiddenCounter = 0
@@ -1344,23 +1617,13 @@ public final class WorkspaceViewModel {
 
             item.cutState = cutSet.contains(item.url.standardizedFileURL) ? .cutPending : .normal
 
-            if settings.showGitStatusBadges, !gitMap.isEmpty {
-                if let direct = gitMap[item.url.standardizedFileURL] {
-                    item.gitStatus = direct
-                } else if item.isDirectory {
-                    let prefix = item.url.standardizedFileURL.path + "/"
-                    var bestStatus: GitFileStatus?
-                    for (changedURL, status) in gitMap where changedURL.path.hasPrefix(prefix) {
-                        if let currentBest = bestStatus {
-                            if status < currentBest { bestStatus = status }
-                        } else {
-                            bestStatus = status
-                        }
-                    }
-                    if let bestStatus {
-                        item.gitStatus = bestStatus
-                    }
+            if settings.showGitStatusBadges, !normalizedGitByPath.isEmpty {
+                let itemPath = Self.normalizedPathKey(for: item.url)
+                if let resolvedStatus = normalizedGitByPath[itemPath] {
+                    item.gitStatus = resolvedStatus
                 }
+            } else {
+                item.gitStatus = .unmodified
             }
 
             if item.isDirectory, !item.isSymlink, let sizeBytes = state.folderSizes[item.url]?.logicalBytes {
@@ -1432,53 +1695,279 @@ public final class WorkspaceViewModel {
         return false
     }
 
+    nonisolated private static func normalizedPathKey(for url: URL) -> String {
+        let p = url.standardizedFileURL.path
+        if p.count > 1 && p.hasSuffix("/") {
+            return String(p.dropLast())
+        }
+        return p
+    }
+
+    /// Builds a normalized `[String: GitFileStatus]` map with ancestor directory aggregation in a single pass
+    /// (`O(G * depth)`), eliminating `O(D * G)` prefix scans on the main thread.
+    nonisolated private static func buildNormalizedGitStatusIndex(
+        from gitStatus: GitRepositoryStatus
+    ) -> [String: GitFileStatus] {
+        let repoRootPath = normalizedPathKey(for: gitStatus.rootURL)
+        var byPath: [String: GitFileStatus] = [:]
+        byPath.reserveCapacity(gitStatus.fileStatuses.count * 2)
+
+        for (rawURL, status) in gitStatus.fileStatuses {
+            var currentPath = normalizedPathKey(for: rawURL)
+            if let existing = byPath[currentPath] {
+                if status < existing {
+                    byPath[currentPath] = status
+                }
+            } else {
+                byPath[currentPath] = status
+            }
+
+            // Propagate highest-priority status up ancestor directories within the repo root.
+            while currentPath.count > repoRootPath.count, currentPath != "/" {
+                guard let slashIdx = currentPath.lastIndex(of: "/") else { break }
+                let parentPath = slashIdx == currentPath.startIndex ? "/" : String(currentPath[..<slashIdx])
+                if let existingParent = byPath[parentPath] {
+                    if status < existingParent {
+                        byPath[parentPath] = status
+                    } else {
+                        // Ancestor already carries an equal or higher-priority status; stop climbing.
+                        break
+                    }
+                } else {
+                    byPath[parentPath] = status
+                }
+                if parentPath == repoRootPath {
+                    break
+                }
+                currentPath = parentPath
+            }
+        }
+        return byPath
+    }
+
     private func startGitStatusEnrichment(
         for directoryURL: URL,
         in slot: PaneSlot,
         expectedGeneration: UInt64
     ) {
         gitTasks[slot]?.cancel()
+        guard settings.showGitStatusBadges, layout.visibleSlots.contains(slot) else {
+            gitTasks.removeValue(forKey: slot)
+            return
+        }
         let gitRef = services.gitStatus
         gitTasks[slot] = Task { [weak self] in
             let status = await gitRef.statusSummary(for: directoryURL)
+            let prebuiltIndex: [String: GitFileStatus]? = await Task.detached(priority: .utility) {
+                guard let status, !status.fileStatuses.isEmpty else { return nil }
+                return WorkspaceViewModel.buildNormalizedGitStatusIndex(from: status)
+            }.value
             guard let self, !Task.isCancelled else { return }
+            guard self.settings.showGitStatusBadges else { return }
             guard self.scanGenerationBySlot[slot] == expectedGeneration else { return }
             guard self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else { return }
             self.paneStates[slot]?.gitStatus = status
+            if let status, let prebuiltIndex {
+                self.gitPathIndexBySlot[slot] = GitStatusPathIndexCache(
+                    status: status,
+                    byNormalizedPath: prebuiltIndex
+                )
+            } else {
+                self.gitPathIndexBySlot.removeValue(forKey: slot)
+            }
             self.recomputeDisplayedItems(in: slot)
         }
     }
 
-    // MARK: - 120Hz Coalesced Folder-Size Streaming (`~32ms` Flush, Symlinks Excluded)
+    private func cancelAllGitStatusWorkAndClearBadges() {
+        for task in gitTasks.values {
+            task.cancel()
+        }
+        gitTasks.removeAll()
+        gitPathIndexBySlot.removeAll()
+        for slot in PaneSlot.allCases {
+            paneStates[slot]?.gitStatus = nil
+        }
+        recomputeAllVisiblePanes()
+    }
+
+    private func cancelAllAutomaticFolderSizeWork() {
+        var urlsToCancel: [URL] = []
+        for slot in PaneSlot.allCases {
+            cancelSilentFolderSizeRefreshes(in: slot)
+            let isManual = isManualFolderSizeStreamBySlot[slot] ?? false
+            if !isManual {
+                folderSizeTasks.removeValue(forKey: slot)?.cancel()
+                preCachedReadySizesBySlot.removeValue(forKey: slot)
+                folderSizeFlushTasks.removeValue(forKey: slot)?.cancel()
+                pendingFolderSizesBySlot.removeValue(forKey: slot)
+                if var state = paneStates[slot] {
+                    for (url, sz) in state.folderSizes where sz.isCalculating {
+                        urlsToCancel.append(url)
+                    }
+                    state.folderSizes = state.folderSizes.filter { !$0.value.isCalculating }
+                    paneStates[slot] = state
+                }
+            }
+        }
+        if !urlsToCancel.isEmpty {
+            let folderSizesRef = services.folderSizes
+            Task {
+                await folderSizesRef.cancelCalculations(for: urlsToCancel)
+            }
+        }
+        recomputeAllVisiblePanes()
+    }
+
+    // MARK: - 120Hz Coalesced Folder-Size Streaming (`~32ms` Flush, Symlinks & CloudStorage Auto-Excluded)
+
+    private static func isAutomaticSizingExcluded(folderURL: URL) -> Bool {
+        let stdPath = normalizedPathKey(for: folderURL)
+        let cloudStoragePath = normalizedPathKey(
+            for: FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/CloudStorage", isDirectory: true)
+        )
+        return stdPath == cloudStoragePath
+    }
+
+    private func updateFolderRefreshState(
+        for rawURL: URL,
+        _ mutate: (inout FolderSizeRefreshState) -> Void
+    ) {
+        let url = rawURL.standardizedFileURL
+        let now = ContinuousClock.now
+        var state = folderSizeRefreshStates[url] ?? FolderSizeRefreshState(lastTouchedAt: now)
+        state.lastTouchedAt = now
+        mutate(&state)
+        folderSizeRefreshStates[url] = state
+        pruneFolderRefreshStatesIfNeeded()
+    }
+
+    private func pruneFolderRefreshStatesIfNeeded() {
+        guard folderSizeRefreshStates.count > Self.maxFolderSizeRefreshStateEntries else { return }
+        var protected: Set<URL> = []
+        for slot in layout.visibleSlots {
+            if let items = paneStates[slot]?.displayedItems {
+                for item in items where item.isDirectory {
+                    protected.insert(item.url.standardizedFileURL)
+                }
+            }
+        }
+        let targetCount = Self.maxFolderSizeRefreshStateEntries - 256
+        let removable = folderSizeRefreshStates
+            .filter { !protected.contains($0.key) }
+            .sorted { $0.value.lastTouchedAt < $1.value.lastTouchedAt }
+        var toDrop = folderSizeRefreshStates.count - targetCount
+        for (url, _) in removable where toDrop > 0 {
+            folderSizeRefreshStates.removeValue(forKey: url)
+            toDrop -= 1
+        }
+        if toDrop > 0 {
+            let remaining = folderSizeRefreshStates
+                .sorted { $0.value.lastTouchedAt < $1.value.lastTouchedAt }
+            for (url, _) in remaining.prefix(toDrop) {
+                folderSizeRefreshStates.removeValue(forKey: url)
+            }
+        }
+    }
+
+    private func recordFolderSizeSuccess(
+        for rawURL: URL,
+        fileCount: Int,
+        directoryCount: Int
+    ) {
+        let now = ContinuousClock.now
+        updateFolderRefreshState(for: rawURL) { state in
+            state.lastScanCompletedAt = now
+            state.retryAfter = nil
+            state.consecutiveFailures = 0
+            state.lastKnownFileCount = fileCount
+            state.lastKnownDirectoryCount = directoryCount
+        }
+    }
+
+    private func recordFolderSizeFailure(for rawURL: URL) {
+        let now = ContinuousClock.now
+        updateFolderRefreshState(for: rawURL) { state in
+            state.consecutiveFailures += 1
+            let exponent = min(max(0, state.consecutiveFailures - 1), 3)
+            let backoffSeconds = min(300.0 * pow(2.0, Double(exponent)), 2_400.0)
+            state.lastScanCompletedAt = now
+            state.retryAfter = now.advanced(by: .seconds(backoffSeconds))
+        }
+    }
+
+    private func clearFolderRefreshBackoff(for rawURL: URL) {
+        let url = rawURL.standardizedFileURL
+        guard var state = folderSizeRefreshStates[url] else { return }
+        state.retryAfter = nil
+        state.consecutiveFailures = 0
+        state.isDirty = false
+        state.lastScanCompletedAt = nil
+        state.lastTouchedAt = ContinuousClock.now
+        folderSizeRefreshStates[url] = state
+    }
+
+    private func isInFailureBackoff(for rawURL: URL, now: ContinuousClock.Instant = .now) -> Bool {
+        let url = rawURL.standardizedFileURL
+        guard let retryAfter = folderSizeRefreshStates[url]?.retryAfter else { return false }
+        return now < retryAfter
+    }
 
     public func startFolderSizeStream(for slot: PaneSlot? = nil, forceRefresh: Bool = false) {
         let targetSlot = slot ?? activeSlot
+        guard forceRefresh || settings.calculateFolderSizesAutomatically else { return }
+        guard layout.visibleSlots.contains(targetSlot) else { return }
+
         folderSizeTasks[targetSlot]?.cancel()
+        folderSizeTasks.removeValue(forKey: targetSlot)
         cancelSilentFolderSizeRefreshes(in: targetSlot)
         folderSizeFlushTasks[targetSlot]?.cancel()
         folderSizeFlushTasks.removeValue(forKey: targetSlot)
         pendingFolderSizesBySlot.removeValue(forKey: targetSlot)
+        preCachedReadySizesBySlot.removeValue(forKey: targetSlot)
 
         guard let state = paneStates[targetSlot] else { return }
         let directoryURL = activeTab(for: targetSlot).directoryURL.standardizedFileURL
-        let expectedGen = scanGenerationBySlot[targetSlot] ?? 0
-        // Exclude symlinks (`!isSymlink`) from automatic recursive folder sizing
+        let expectedSessionGen = directorySessionGenerationBySlot[targetSlot] ?? 0
+        let now = ContinuousClock.now
+
+        // Exclude symlinks (`!isSymlink`) from recursive sizing; in automatic mode also skip
+        // `~/Library/CloudStorage` root and folders currently under failure backoff.
         let folderURLs = state.displayedItems
-            .filter { $0.isDirectory && !$0.isPackage && !$0.isSymlink }
-            .map(\.url)
+            .filter { item in
+                guard item.isDirectory && !item.isPackage && !item.isSymlink else { return false }
+                let stdURL = item.url.standardizedFileURL
+                if !forceRefresh {
+                    if Self.isAutomaticSizingExcluded(folderURL: stdURL) {
+                        return false
+                    }
+                    if isInFailureBackoff(for: stdURL, now: now) {
+                        return false
+                    }
+                }
+                return true
+            }
+            .map { $0.url.standardizedFileURL }
         guard !folderURLs.isEmpty else { return }
 
         if forceRefresh {
             for url in folderURLs {
-                folderSizeCompletedAtByURL.removeValue(forKey: url.standardizedFileURL)
+                clearFolderRefreshBackoff(for: url)
             }
         }
 
+        isManualFolderSizeStreamBySlot[targetSlot] = forceRefresh
         let maxHint = state.maxSiblingLogicalBytes
         let excludedDirs = settings.effectiveFolderSizeExcludedDirectories
         let folderSizesRef = services.folderSizes
 
         folderSizeTasks[targetSlot] = Task { [weak self] in
+            defer {
+                if let self, self.directorySessionGenerationBySlot[targetSlot] == expectedSessionGen {
+                    self.isManualFolderSizeStreamBySlot.removeValue(forKey: targetSlot)
+                }
+            }
             await folderSizesRef.setExcludedDirectories(excludedDirs)
             guard !Task.isCancelled else { return }
             if forceRefresh {
@@ -1486,29 +1975,47 @@ public final class WorkspaceViewModel {
                     guard !Task.isCancelled else { return }
                     await folderSizesRef.invalidate(at: url)
                 }
+            } else {
+                // Snapshot already-cached `.ready` entries so cache hits do not reset watcher cooldowns.
+                var preCached: [URL: FolderSizeState] = [:]
+                for url in folderURLs {
+                    guard !Task.isCancelled else { return }
+                    let cached = await folderSizesRef.cachedSize(for: url)
+                    if cached.isReady {
+                        preCached[url] = cached
+                    }
+                }
+                guard let self, !Task.isCancelled else { return }
+                guard self.directorySessionGenerationBySlot[targetSlot] == expectedSessionGen,
+                      self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL else {
+                    return
+                }
+                self.preCachedReadySizesBySlot[targetSlot] = preCached
             }
+
             let stream = folderSizesRef.streamFolderSizes(
                 for: folderURLs,
                 maxSiblingHint: maxHint
             )
             for await (folderURL, sizeState) in stream {
                 guard let self, !Task.isCancelled else { break }
-                guard self.scanGenerationBySlot[targetSlot] == expectedGen,
+                guard self.directorySessionGenerationBySlot[targetSlot] == expectedSessionGen,
                       self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL else {
                     break
                 }
                 self.enqueueFolderSizeUpdate(
-                    url: folderURL,
+                    url: folderURL.standardizedFileURL,
                     sizeState: sizeState,
                     in: targetSlot,
                     directoryURL: directoryURL,
-                    expectedGeneration: expectedGen
+                    expectedSessionGeneration: expectedSessionGen
                 )
             }
             if let self, !Task.isCancelled,
-               self.scanGenerationBySlot[targetSlot] == expectedGen,
+               self.directorySessionGenerationBySlot[targetSlot] == expectedSessionGen,
                self.activeTab(for: targetSlot).directoryURL.standardizedFileURL == directoryURL {
                 self.flushPendingFolderSizeUpdates(in: targetSlot)
+                self.preCachedReadySizesBySlot.removeValue(forKey: targetSlot)
             }
         }
     }
@@ -1518,22 +2025,30 @@ public final class WorkspaceViewModel {
         sizeState: FolderSizeState,
         in slot: PaneSlot,
         directoryURL: URL,
-        expectedGeneration: UInt64
+        expectedSessionGeneration: UInt64
     ) {
-        pendingFolderSizesBySlot[slot, default: [:]][url] = sizeState
+        pendingFolderSizesBySlot[slot, default: [:]][url.standardizedFileURL] = sizeState
         guard folderSizeFlushTasks[slot] == nil else { return }
 
         folderSizeFlushTasks[slot] = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(32))
             guard let self, !Task.isCancelled else { return }
             self.folderSizeFlushTasks[slot] = nil
-            guard self.scanGenerationBySlot[slot] == expectedGeneration,
+            guard self.directorySessionGenerationBySlot[slot] == expectedSessionGeneration,
                   self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
                 self.pendingFolderSizesBySlot.removeValue(forKey: slot)
                 return
             }
             self.flushPendingFolderSizeUpdates(in: slot)
         }
+    }
+
+    private static func sameReadyPayload(_ lhs: FolderSizeState?, _ rhs: FolderSizeState) -> Bool {
+        guard case .ready(let l1, let a1, let f1, let d1, _) = lhs,
+              case .ready(let l2, let a2, let f2, let d2, _) = rhs else {
+            return false
+        }
+        return l1 == l2 && a1 == a2 && f1 == f2 && d1 == d2
     }
 
     private func flushPendingFolderSizeUpdates(in slot: PaneSlot) {
@@ -1545,9 +2060,15 @@ public final class WorkspaceViewModel {
             return
         }
 
-        for (url, sz) in buffered {
+        let directoryURL = activeTab(for: slot).directoryURL.standardizedFileURL
+        var dirtyCompletedURLs: Set<URL> = []
+
+        for (rawURL, sz) in buffered {
+            let url = rawURL.standardizedFileURL
+            let previousState = state.folderSizes[url]
+
             if case .calculating(let incomingBytes, let incomingFiles) = sz,
-               case .calculating(let existingBytes, let existingFiles) = state.folderSizes[url],
+               case .calculating(let existingBytes, let existingFiles) = previousState,
                incomingBytes < existingBytes {
                 state.folderSizes[url] = .calculating(
                     partialBytes: existingBytes,
@@ -1556,8 +2077,35 @@ public final class WorkspaceViewModel {
             } else {
                 state.folderSizes[url] = sz
             }
-            if sz.isReady {
-                folderSizeCompletedAtByURL[url.standardizedFileURL] = Date()
+
+            if case .ready(_, _, let fileCount, let dirCount, _) = sz {
+                // Do NOT reset cooldown on sibling proportion updates or pre-existing LRU cache hits.
+                let isProportionOnlyUpdate = Self.sameReadyPayload(previousState, sz)
+                let preCachedState = preCachedReadySizesBySlot[slot]?.removeValue(forKey: url)
+                let isPreCachedHit = Self.sameReadyPayload(preCachedState, sz)
+
+                if !isProportionOnlyUpdate && !isPreCachedHit {
+                    recordFolderSizeSuccess(for: url, fileCount: fileCount, directoryCount: dirCount)
+                    if folderSizeRefreshStates[url]?.isDirty == true {
+                        dirtyCompletedURLs.insert(url)
+                    }
+                } else if isPreCachedHit {
+                    // Record item counts for accurate cooldown tiering without fabricating a fresh completion timestamp.
+                    updateFolderRefreshState(for: url) { refresh in
+                        refresh.lastKnownFileCount = fileCount
+                        refresh.lastKnownDirectoryCount = dirCount
+                    }
+                    // If a watcher event marked this folder dirty before reload, ensure its trailing refresh stays armed!
+                    if folderSizeRefreshStates[url]?.isDirty == true {
+                        dirtyCompletedURLs.insert(url)
+                    }
+                }
+            } else if case .failed = sz {
+                if case .failed = previousState {
+                    // Already recorded failure for this state.
+                } else {
+                    recordFolderSizeFailure(for: url)
+                }
             }
         }
 
@@ -1566,7 +2114,7 @@ public final class WorkspaceViewModel {
         var maxBytes: Int64 = 0
         for idx in state.displayedItems.indices {
             if state.displayedItems[idx].isDirectory && !state.displayedItems[idx].isSymlink,
-               let known = state.folderSizes[state.displayedItems[idx].url]?.logicalBytes {
+               let known = state.folderSizes[state.displayedItems[idx].url.standardizedFileURL]?.logicalBytes {
                 state.displayedItems[idx].size = known
             }
             if state.displayedItems[idx].size > maxBytes {
@@ -1598,6 +2146,14 @@ public final class WorkspaceViewModel {
         }
 
         paneStates[slot] = state
+
+        if settings.calculateFolderSizesAutomatically && !dirtyCompletedURLs.isEmpty {
+            scheduleSilentWatcherFolderSizeRefreshes(
+                for: dirtyCompletedURLs,
+                in: slot,
+                directoryURL: directoryURL
+            )
+        }
     }
 
     public func calculateAllFolderSizesNow() {
@@ -1615,10 +2171,13 @@ public final class WorkspaceViewModel {
         let folderSizesRef = services.folderSizes
 
         if recalculateVisiblePanes {
-            folderSizeCompletedAtByURL.removeAll()
+            folderSizeRefreshStates.removeAll()
             for slot in PaneSlot.allCases {
+                directorySessionGenerationBySlot[slot] = (directorySessionGenerationBySlot[slot] ?? 0) &+ 1
                 folderSizeTasks[slot]?.cancel()
                 folderSizeTasks.removeValue(forKey: slot)
+                isManualFolderSizeStreamBySlot.removeValue(forKey: slot)
+                preCachedReadySizesBySlot.removeValue(forKey: slot)
                 cancelSilentFolderSizeRefreshes(in: slot)
                 folderSizeFlushTasks[slot]?.cancel()
                 folderSizeFlushTasks.removeValue(forKey: slot)
@@ -1758,20 +2317,22 @@ public final class WorkspaceViewModel {
         triggerLiveSearch()
     }
 
-    // MARK: - FSEvents Live Watcher with Unioned 90ms Debounce Window
+    // MARK: - FSEvents Live Watcher with Quiet Window (120ms) + Max-Wait Ceiling (1s)
 
     private func ensureDirectoryWatcher(for directoryURL: URL, in slot: PaneSlot) {
+        guard layout.visibleSlots.contains(slot) else { return }
         let standardized = directoryURL.standardizedFileURL
         if watchedDirectoryBySlot[slot] == standardized, watchTasks[slot] != nil {
             return
         }
-        watchTasks[slot]?.cancel()
-        watchDebounceTasks[slot]?.cancel()
+        watchTasks.removeValue(forKey: slot)?.cancel()
+        watchDebounceTasks.removeValue(forKey: slot)?.cancel()
+        watchMaxWaitTasks.removeValue(forKey: slot)?.cancel()
         pendingWatchBatchBySlot.removeValue(forKey: slot)
 
         if let previous = watchedDirectoryBySlot[slot], previous != standardized {
-            let stillWatchedElsewhere = layout.visibleSlots.contains { other in
-                other != slot && watchedDirectoryBySlot[other] == previous
+            let stillWatchedElsewhere = watchedDirectoryBySlot.contains { otherSlot, otherDir in
+                otherSlot != slot && otherDir == previous && watchTasks[otherSlot] != nil
             }
             if !stillWatchedElsewhere {
                 let watcherRef = services.watcher
@@ -1797,95 +2358,260 @@ public final class WorkspaceViewModel {
         directoryURL: URL,
         event: DirectoryChangeEvent
     ) {
-        var batch = pendingWatchBatchBySlot[slot] ?? PendingWatchBatch()
+        guard layout.visibleSlots.contains(slot),
+              activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
+            return
+        }
+
+        let now = ContinuousClock.now
+        var batch = pendingWatchBatchBySlot[slot] ?? PendingWatchBatch(firstEventAt: now)
         let standardizedAffected = event.affectedURLs.map(\.standardizedFileURL)
-        batch.affectedURLs.formUnion(standardizedAffected)
+
         if event.flags.contains(.rootChanged) {
             batch.requiresRootRescan = true
+            batch.requiresSubtreeSizeInvalidation = true
+            batch.collapsedToFullInvalidation = true
+            batch.affectedDirectChildPaths.removeAll()
         } else if event.flags.contains(.mustRescanSubdirectories) {
-            // Only treat coalesced subtree rescan flags as a root-listing change if they were not
-            // strictly confined to deep descendant paths (e.g. `~/Library/...` when viewing `/`).
-            if standardizedAffected.isEmpty
-                || standardizedAffected.contains(where: { Self.isRootOrDirectChild($0, of: directoryURL) }) {
+            batch.requiresSubtreeSizeInvalidation = true
+            if standardizedAffected.isEmpty {
                 batch.requiresRootRescan = true
-            }
-        }
-        pendingWatchBatchBySlot[slot] = batch
-
-        watchDebounceTasks[slot]?.cancel()
-        watchDebounceTasks[slot] = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
-            guard let self, !Task.isCancelled else { return }
-            let consumed = self.pendingWatchBatchBySlot.removeValue(forKey: slot) ?? PendingWatchBatch()
-            guard self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else { return }
-
-            let hasDirectListingChange = consumed.requiresRootRescan
-                || consumed.affectedURLs.isEmpty
-                || consumed.affectedURLs.contains { Self.isRootOrDirectChild($0, of: directoryURL) }
-
-            let currentState = self.paneStates[slot]
-            let displayedDirsByPath: [String: FileItem] = Dictionary(
-                uniqueKeysWithValues: (currentState?.displayedItems ?? [])
-                    .filter { $0.isDirectory && !$0.isPackage && !$0.isSymlink }
-                    .map { ($0.url.standardizedFileURL.path, $0) }
-            )
-            let excludedDirs = self.settings.effectiveFolderSizeExcludedDirectories
-
-            var affectedVisibleChildDirs: Set<URL> = []
-            for affected in consumed.affectedURLs {
-                if let childPath = Self.immediateChildPath(of: directoryURL, containing: affected),
-                   let item = displayedDirsByPath[childPath],
-                   !AppSettings.isExcludedDirectoryName(item.name, in: excludedDirs) {
-                    affectedVisibleChildDirs.insert(item.url)
+                batch.collapsedToFullInvalidation = true
+                batch.affectedDirectChildPaths.removeAll()
+            } else {
+                for affected in standardizedAffected {
+                    if Self.isRootOrDirectChild(affected, of: directoryURL) {
+                        batch.requiresRootRescan = true
+                        if Self.normalizedPathKey(for: affected) == Self.normalizedPathKey(for: directoryURL) {
+                            batch.collapsedToFullInvalidation = true
+                            batch.affectedDirectChildPaths.removeAll()
+                        }
+                    }
+                    if !batch.collapsedToFullInvalidation,
+                       let childPath = Self.immediateChildPath(of: directoryURL, containing: affected) {
+                        batch.affectedDirectChildPaths.insert(childPath)
+                    }
                 }
             }
+        } else if standardizedAffected.isEmpty {
+            batch.requiresRootRescan = true
+        } else {
+            for affected in standardizedAffected {
+                if Self.isRootOrDirectChild(affected, of: directoryURL) {
+                    batch.requiresRootRescan = true
+                }
+                if !batch.collapsedToFullInvalidation,
+                   let childPath = Self.immediateChildPath(of: directoryURL, containing: affected) {
+                    batch.affectedDirectChildPaths.insert(childPath)
+                }
+            }
+        }
 
-            let shouldRefreshGit = self.settings.showGitStatusBadges
-                && (hasDirectListingChange || currentState?.gitStatus != nil)
+        if batch.affectedDirectChildPaths.count > Self.maxTrackedWatchChildPaths {
+            batch.collapsedToFullInvalidation = true
+            batch.requiresRootRescan = true
+            batch.requiresSubtreeSizeInvalidation = true
+            batch.affectedDirectChildPaths.removeAll()
+        }
 
-            // Ignore pure deep-descendant background noise inside hidden or excluded subtrees
-            // (for example `/private/var/log/...` while viewing `/`).
-            if !hasDirectListingChange && affectedVisibleChildDirs.isEmpty && !shouldRefreshGit {
+        pendingWatchBatchBySlot[slot] = batch
+
+        // Quiet-window debounce timer (~120ms, resets on each incoming event).
+        watchDebounceTasks[slot]?.cancel()
+        watchDebounceTasks[slot] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(Self.watchQuietWindowMs))
+            guard let self, !Task.isCancelled else { return }
+            await self.flushPendingWatchBatch(
+                for: slot,
+                directoryURL: directoryURL,
+                triggeredByMaxWait: false
+            )
+        }
+
+        // Max-wait ceiling timer (~1s, started once per batch and NEVER reset so continuous events cannot starve flushes).
+        if watchMaxWaitTasks[slot] == nil {
+            watchMaxWaitTasks[slot] = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(Self.watchMaxWaitMs))
+                guard let self, !Task.isCancelled else { return }
+                await self.flushPendingWatchBatch(
+                    for: slot,
+                    directoryURL: directoryURL,
+                    triggeredByMaxWait: true
+                )
+            }
+        }
+    }
+
+    private func flushPendingWatchBatch(
+        for slot: PaneSlot,
+        directoryURL: URL,
+        triggeredByMaxWait: Bool
+    ) async {
+        // Never cancel the currently executing timer task; only cancel the peer timer.
+        if triggeredByMaxWait {
+            watchMaxWaitTasks.removeValue(forKey: slot)
+            watchDebounceTasks.removeValue(forKey: slot)?.cancel()
+        } else {
+            watchDebounceTasks.removeValue(forKey: slot)
+            watchMaxWaitTasks.removeValue(forKey: slot)?.cancel()
+        }
+        guard let consumed = pendingWatchBatchBySlot.removeValue(forKey: slot) else { return }
+        guard layout.visibleSlots.contains(slot),
+              activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
+            return
+        }
+
+        let hasDirectListingChange = consumed.requiresRootRescan || consumed.collapsedToFullInvalidation
+        let currentState = paneStates[slot]
+        let displayedDirsByPath: [String: FileItem] = Dictionary(
+            uniqueKeysWithValues: (currentState?.displayedItems ?? [])
+                .filter { $0.isDirectory && !$0.isPackage && !$0.isSymlink }
+                .map { (Self.normalizedPathKey(for: $0.url), $0) }
+        )
+        let excludedDirs = settings.effectiveFolderSizeExcludedDirectories
+
+        var affectedVisibleChildDirs: Set<URL> = []
+        if consumed.collapsedToFullInvalidation {
+            for item in displayedDirsByPath.values where !AppSettings.isExcludedDirectoryName(item.name, in: excludedDirs) {
+                affectedVisibleChildDirs.insert(item.url.standardizedFileURL)
+            }
+        } else {
+            for childPath in consumed.affectedDirectChildPaths {
+                if let item = displayedDirsByPath[childPath],
+                   !AppSettings.isExcludedDirectoryName(item.name, in: excludedDirs) {
+                    affectedVisibleChildDirs.insert(item.url.standardizedFileURL)
+                }
+            }
+        }
+
+        let isFullSubtreeInvalidation = consumed.requiresSubtreeSizeInvalidation
+            && (consumed.collapsedToFullInvalidation || consumed.affectedDirectChildPaths.isEmpty)
+        let hasScopedSubtreeInvalidation = consumed.requiresSubtreeSizeInvalidation
+            && !isFullSubtreeInvalidation
+            && !affectedVisibleChildDirs.isEmpty
+
+        let shouldRefreshGit = settings.showGitStatusBadges
+            && (hasDirectListingChange || currentState?.gitStatus != nil)
+
+        // Ignore pure deep-descendant background noise inside hidden or excluded subtrees
+        // (for example `/private/var/log/...` while viewing `/`).
+        if !hasDirectListingChange
+            && !isFullSubtreeInvalidation
+            && !hasScopedSubtreeInvalidation
+            && affectedVisibleChildDirs.isEmpty
+            && !shouldRefreshGit {
+            return
+        }
+
+        // P1-11: On `mustRescanSubdirectories` / dropped events / collapsed bursts, invalidate
+        // affected subtree folder sizes in Engine and clear stale cached sizes in pane state.
+        var invalidatedAllSubtreeSizes = false
+        if isFullSubtreeInvalidation {
+            let folderSizesRef = services.folderSizes
+            await folderSizesRef.invalidate(at: directoryURL)
+            for item in displayedDirsByPath.values {
+                let childURL = item.url.standardizedFileURL
+                await folderSizesRef.invalidate(at: childURL)
+            }
+            guard layout.visibleSlots.contains(slot),
+                  activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
                 return
             }
-
-            if shouldRefreshGit {
-                await self.services.gitStatus.invalidate(for: directoryURL)
+            if var state = paneStates[slot] {
+                state.folderSizes.removeAll()
+                state.maxSiblingLogicalBytes = 0
+                for idx in state.rawItems.indices where state.rawItems[idx].isDirectory && !state.rawItems[idx].isSymlink {
+                    state.rawItems[idx].size = 0
+                }
+                paneStates[slot] = state
+                recomputeDisplayedItems(in: slot)
             }
+            invalidatedAllSubtreeSizes = true
+        } else if hasScopedSubtreeInvalidation {
+            let folderSizesRef = services.folderSizes
+            for childURL in affectedVisibleChildDirs {
+                await folderSizesRef.invalidate(at: childURL)
+            }
+            guard layout.visibleSlots.contains(slot),
+                  activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
+                return
+            }
+            if var state = paneStates[slot] {
+                for childURL in affectedVisibleChildDirs {
+                    state.folderSizes.removeValue(forKey: childURL)
+                }
+                for idx in state.rawItems.indices
+                where state.rawItems[idx].isDirectory
+                    && !state.rawItems[idx].isSymlink
+                    && affectedVisibleChildDirs.contains(state.rawItems[idx].url.standardizedFileURL) {
+                    state.rawItems[idx].size = 0
+                }
+                paneStates[slot] = state
+                recomputeDisplayedItems(in: slot)
+            }
+        }
 
-            if hasDirectListingChange {
-                self.refreshDirectoryListingFromWatcher(
-                    in: slot,
-                    expectedDirectoryURL: directoryURL,
-                    refreshGit: shouldRefreshGit
-                )
-            } else if shouldRefreshGit {
-                let expectedGen = self.scanGenerationBySlot[slot] ?? 0
-                self.startGitStatusEnrichment(
+        if shouldRefreshGit {
+            await services.gitStatus.invalidate(for: directoryURL)
+            guard layout.visibleSlots.contains(slot),
+                  activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
+                return
+            }
+        }
+
+        if hasDirectListingChange {
+            refreshDirectoryListingFromWatcher(
+                in: slot,
+                expectedDirectoryURL: directoryURL,
+                refreshGit: shouldRefreshGit,
+                restartFolderSizeStream: invalidatedAllSubtreeSizes
+            )
+        } else {
+            if shouldRefreshGit {
+                let expectedGen = scanGenerationBySlot[slot] ?? 0
+                startGitStatusEnrichment(
                     for: directoryURL,
                     in: slot,
                     expectedGeneration: expectedGen
                 )
             }
-
-            if self.settings.calculateFolderSizesAutomatically && !affectedVisibleChildDirs.isEmpty {
-                self.scheduleSilentWatcherFolderSizeRefreshes(
-                    for: affectedVisibleChildDirs,
-                    in: slot,
-                    directoryURL: directoryURL
-                )
+            if invalidatedAllSubtreeSizes && settings.calculateFolderSizesAutomatically {
+                startFolderSizeStream(for: slot, forceRefresh: false)
             }
+        }
+
+        if settings.calculateFolderSizesAutomatically && !invalidatedAllSubtreeSizes && !affectedVisibleChildDirs.isEmpty {
+            scheduleSilentWatcherFolderSizeRefreshes(
+                for: affectedVisibleChildDirs,
+                in: slot,
+                directoryURL: directoryURL
+            )
         }
     }
 
     private func refreshDirectoryListingFromWatcher(
         in slot: PaneSlot,
         expectedDirectoryURL directoryURL: URL,
-        refreshGit: Bool
+        refreshGit: Bool,
+        restartFolderSizeStream: Bool = false
     ) {
-        watcherScanTasks[slot]?.cancel()
+        // P1-12: Unify scan generation counter between normal scans and watcher scans so an
+        // older normal scan can never overwrite a newer watcher snapshot.
+        scanTasks.removeValue(forKey: slot)?.cancel()
+        watcherScanTasks.removeValue(forKey: slot)?.cancel()
+
         let expectedTabID = activeTab(for: slot).id
-        let expectedGen = scanGenerationBySlot[slot] ?? 0
+        let nextGen = (scanGenerationBySlot[slot] ?? 0) &+ 1
+        scanGenerationBySlot[slot] = nextGen
+        if restartFolderSizeStream {
+            directorySessionGenerationBySlot[slot] = (directorySessionGenerationBySlot[slot] ?? 0) &+ 1
+            folderSizeTasks.removeValue(forKey: slot)?.cancel()
+            isManualFolderSizeStreamBySlot.removeValue(forKey: slot)
+            preCachedReadySizesBySlot.removeValue(forKey: slot)
+            cancelSilentFolderSizeRefreshes(in: slot)
+            folderSizeFlushTasks.removeValue(forKey: slot)?.cancel()
+            pendingFolderSizesBySlot.removeValue(forKey: slot)
+        }
         let scannerRef = services.scanner
 
         watcherScanTasks[slot] = Task { [weak self] in
@@ -1895,7 +2621,7 @@ public final class WorkspaceViewModel {
                     includeHidden: true
                 )
                 guard let self, !Task.isCancelled else { return }
-                guard self.scanGenerationBySlot[slot] == expectedGen else { return }
+                guard self.scanGenerationBySlot[slot] == nextGen else { return }
                 let activeNow = self.activeTab(for: slot)
                 guard activeNow.id == expectedTabID,
                       activeNow.directoryURL.standardizedFileURL == directoryURL else { return }
@@ -1908,7 +2634,12 @@ public final class WorkspaceViewModel {
                 state.errorMessage = nil
 
                 let currentURLs = Set(snapshot.items.map(\.url))
-                state.folderSizes = state.folderSizes.filter { currentURLs.contains($0.key) }
+                if restartFolderSizeStream {
+                    state.folderSizes = [:]
+                    state.maxSiblingLogicalBytes = 0
+                } else {
+                    state.folderSizes = state.folderSizes.filter { currentURLs.contains($0.key) }
+                }
                 if let renameURL = state.inlineRenameTargetURL, !currentURLs.contains(renameURL) {
                     state.inlineRenameTargetURL = nil
                 }
@@ -1916,33 +2647,61 @@ public final class WorkspaceViewModel {
                 self.paneStates[slot] = state
                 self.recomputeDisplayedItems(in: slot)
 
+                // Preserve pending reveal targets if this watcher scan superseded an in-flight initial scan.
+                let revealKey = PendingRevealKey(
+                    slot: slot,
+                    tabID: expectedTabID,
+                    directoryURL: directoryURL
+                )
+                if let pending = self.pendingRevealTable[revealKey], !pending.isEmpty {
+                    let visibleURLs = Set(self.paneStates[slot]?.displayedItems.map(\.url) ?? [])
+                    let valid = pending.intersection(visibleURLs)
+                    if !valid.isEmpty {
+                        self.pendingRevealTable.removeValue(forKey: revealKey)
+                        let target = valid.first
+                        self.mutateActiveTab(in: slot) { t in
+                            t.selectedURLs = valid
+                            t.focusedURL = target
+                        }
+                        self.paneStates[slot]?.scrollToURL = target
+                        if slot == self.activeSlot {
+                            QuickLookPanelBridge.shared.updateSelection(Array(valid))
+                        }
+                    }
+                }
+
                 if refreshGit {
                     self.startGitStatusEnrichment(
                         for: directoryURL,
                         in: slot,
-                        expectedGeneration: expectedGen
+                        expectedGeneration: nextGen
                     )
                 }
 
                 if self.settings.calculateFolderSizesAutomatically {
-                    let excludedDirs = self.settings.effectiveFolderSizeExcludedDirectories
-                    let newlyAddedFolderURLs = Set(
-                        (self.paneStates[slot]?.displayedItems ?? [])
-                            .filter { item in
-                                item.isDirectory
-                                    && !item.isPackage
-                                    && !item.isSymlink
-                                    && !AppSettings.isExcludedDirectoryName(item.name, in: excludedDirs)
-                                    && (!previousURLs.contains(item.url) || self.paneStates[slot]?.folderSizes[item.url] == nil)
-                            }
-                            .map { $0.url.standardizedFileURL }
-                    )
-                    if !newlyAddedFolderURLs.isEmpty {
-                        self.scheduleSilentWatcherFolderSizeRefreshes(
-                            for: newlyAddedFolderURLs,
-                            in: slot,
-                            directoryURL: directoryURL
+                    if restartFolderSizeStream {
+                        self.startFolderSizeStream(for: slot, forceRefresh: false)
+                    } else {
+                        let excludedDirs = self.settings.effectiveFolderSizeExcludedDirectories
+                        let newlyAddedFolderURLs = Set(
+                            (self.paneStates[slot]?.displayedItems ?? [])
+                                .filter { item in
+                                    item.isDirectory
+                                        && !item.isPackage
+                                        && !item.isSymlink
+                                        && !Self.isAutomaticSizingExcluded(folderURL: item.url)
+                                        && !AppSettings.isExcludedDirectoryName(item.name, in: excludedDirs)
+                                        && (!previousURLs.contains(item.url) || self.paneStates[slot]?.folderSizes[item.url.standardizedFileURL] == nil)
+                                }
+                                .map { $0.url.standardizedFileURL }
                         )
+                        if !newlyAddedFolderURLs.isEmpty {
+                            self.scheduleSilentWatcherFolderSizeRefreshes(
+                                for: newlyAddedFolderURLs,
+                                in: slot,
+                                directoryURL: directoryURL
+                            )
+                        }
                     }
                 }
             } catch {
@@ -1956,49 +2715,137 @@ public final class WorkspaceViewModel {
         in slot: PaneSlot,
         directoryURL: URL
     ) {
-        let expectedGen = scanGenerationBySlot[slot] ?? 0
+        guard settings.calculateFolderSizesAutomatically,
+              layout.visibleSlots.contains(slot),
+              activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
+            return
+        }
+
+        let expectedSessionGen = directorySessionGenerationBySlot[slot] ?? 0
         let folderSizesRef = services.folderSizes
-        let now = Date()
+        let now = ContinuousClock.now
+        let isAppInBackground = (NSApp != nil && NSApp?.isActive == false)
 
         for rawURL in folderURLs {
             let folderURL = rawURL.standardizedFileURL
+
+            // P2-01: Skip `~/Library/CloudStorage` root from automatic background sizing.
+            if Self.isAutomaticSizingExcluded(folderURL: folderURL) {
+                continue
+            }
+
             let currentSizeState = paneStates[slot]?.folderSizes[folderURL]
 
-            // Never cancel or restart an already in-flight folder walk due to background FSEvents churn!
-            if let currentSizeState, currentSizeState.isCalculating {
-                continue
-            }
-            if silentFolderSizeRefreshTasksBySlot[slot]?[folderURL] != nil {
+            // Never cancel or restart an already in-flight walk; mark `isDirty = true` so the
+            // final change is guaranteed to be recalculated after the in-flight scan finishes!
+            if (currentSizeState?.isCalculating == true)
+                || silentFolderSizeRefreshTasksBySlot[slot]?[folderURL] != nil {
+                updateFolderRefreshState(for: folderURL) { $0.isDirty = true }
                 continue
             }
 
-            if case .ready(_, _, let fileCount, let directoryCount, _) = currentSizeState {
-                let cooldown = Self.watcherFolderSizeCooldownSeconds(
-                    fileCount: fileCount,
-                    directoryCount: directoryCount
+            var refreshState = folderSizeRefreshStates[folderURL]
+            if case .failed = currentSizeState, refreshState?.retryAfter == nil {
+                recordFolderSizeFailure(for: folderURL)
+                refreshState = folderSizeRefreshStates[folderURL]
+            }
+
+            // P1-03: Check exponential/long failure backoff first across all automatic refreshes.
+            if let retryAfter = refreshState?.retryAfter, now < retryAfter {
+                updateFolderRefreshState(for: folderURL) { $0.isDirty = true }
+                scheduleTrailingFolderSizeRefresh(
+                    for: folderURL,
+                    at: retryAfter,
+                    in: slot,
+                    directoryURL: directoryURL,
+                    expectedSessionGeneration: expectedSessionGen
                 )
-                if let completedAt = folderSizeCompletedAtByURL[folderURL],
-                   now.timeIntervalSince(completedAt) < cooldown {
+                continue
+            }
+
+            // P1-02: Compute tier cooldown (5s/30s/120s/300s) + background throttling; if still inside
+            // cooldown, record `isDirty = true` and schedule a single trailing timer for expiry!
+            let fileCount: Int
+            let dirCount: Int
+            if case .ready(_, _, let fc, let dc, _) = currentSizeState {
+                fileCount = fc
+                dirCount = dc
+            } else if let refreshState {
+                fileCount = refreshState.lastKnownFileCount
+                dirCount = refreshState.lastKnownDirectoryCount
+            } else {
+                fileCount = 0
+                dirCount = 0
+            }
+
+            if let completedAt = refreshState?.lastScanCompletedAt {
+                let baseCooldown = Self.watcherFolderSizeCooldownSeconds(
+                    fileCount: fileCount,
+                    directoryCount: dirCount
+                )
+                let effectiveCooldown = isAppInBackground ? max(baseCooldown * 4.0, 60.0) : baseCooldown
+                let cooldownDeadline = completedAt.advanced(by: .seconds(effectiveCooldown))
+                if now < cooldownDeadline {
+                    updateFolderRefreshState(for: folderURL) { $0.isDirty = true }
+                    scheduleTrailingFolderSizeRefresh(
+                        for: folderURL,
+                        at: cooldownDeadline,
+                        in: slot,
+                        directoryURL: directoryURL,
+                        expectedSessionGeneration: expectedSessionGen
+                    )
                     continue
                 }
             }
 
+            // Ready to launch silent refresh: clear `isDirty` BEFORE starting so any event arriving
+            // mid-scan sets `isDirty = true` again and triggers a trailing refresh upon completion.
+            trailingFolderSizeRefreshTasksBySlot[slot]?.removeValue(forKey: folderURL)?.task.cancel()
+            updateFolderRefreshState(for: folderURL) { $0.isDirty = false }
+
             let shouldForceRefresh = (currentSizeState?.isReady == true)
+                || (refreshState?.lastScanCompletedAt != nil)
+            let token = UUID()
+
             let task = Task { [weak self] in
                 defer {
-                    self?.silentFolderSizeRefreshTasksBySlot[slot]?.removeValue(forKey: folderURL)
+                    if let self,
+                       self.silentFolderSizeRefreshTasksBySlot[slot]?[folderURL]?.token == token {
+                        self.silentFolderSizeRefreshTasksBySlot[slot]?.removeValue(forKey: folderURL)
+                    }
                 }
-                guard let info = try? await folderSizesRef.calculateFolderSize(
-                    at: folderURL,
-                    forceRefresh: shouldForceRefresh
-                ) else {
+                let info: FolderSizeInfo
+                do {
+                    info = try await folderSizesRef.calculateFolderSize(
+                        at: folderURL,
+                        forceRefresh: shouldForceRefresh
+                    )
+                } catch {
+                    guard let self,
+                          !Task.isCancelled,
+                          !(error is CancellationError),
+                          (error as? FinderPlusError) != .operationCancelled,
+                          self.silentFolderSizeRefreshTasksBySlot[slot]?[folderURL]?.token == token,
+                          self.directorySessionGenerationBySlot[slot] == expectedSessionGen,
+                          self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
+                        return
+                    }
+                    self.recordFolderSizeFailure(for: folderURL)
                     return
                 }
-                guard let self, !Task.isCancelled else { return }
-                guard self.scanGenerationBySlot[slot] == expectedGen,
+                guard let self,
+                      !Task.isCancelled,
+                      self.silentFolderSizeRefreshTasksBySlot[slot]?[folderURL]?.token == token,
+                      self.directorySessionGenerationBySlot[slot] == expectedSessionGen,
                       self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
                     return
                 }
+                guard !info.isSkipped else { return }
+                self.recordFolderSizeSuccess(
+                    for: folderURL,
+                    fileCount: info.fileCount,
+                    directoryCount: info.directoryCount
+                )
                 let maxHint = self.paneStates[slot]?.maxSiblingLogicalBytes ?? 0
                 let readyState = FolderSizeState.ready(
                     from: info,
@@ -2009,17 +2856,94 @@ public final class WorkspaceViewModel {
                     sizeState: readyState,
                     in: slot,
                     directoryURL: directoryURL,
-                    expectedGeneration: expectedGen
+                    expectedSessionGeneration: expectedSessionGen
                 )
+
+                // If another watcher event arrived while this scan was in-flight, schedule a trailing refresh!
+                if self.folderSizeRefreshStates[folderURL]?.isDirty == true,
+                   self.settings.calculateFolderSizesAutomatically {
+                    let nextBase = Self.watcherFolderSizeCooldownSeconds(
+                        fileCount: info.fileCount,
+                        directoryCount: info.directoryCount
+                    )
+                    let bg = (NSApp != nil && NSApp?.isActive == false)
+                    let nextCooldown = bg ? max(nextBase * 4.0, 60.0) : nextBase
+                    let nextDeadline = ContinuousClock.now.advanced(by: .seconds(nextCooldown))
+                    self.scheduleTrailingFolderSizeRefresh(
+                        for: folderURL,
+                        at: nextDeadline,
+                        in: slot,
+                        directoryURL: directoryURL,
+                        expectedSessionGeneration: expectedSessionGen
+                    )
+                }
             }
-            silentFolderSizeRefreshTasksBySlot[slot, default: [:]][folderURL] = task
+            silentFolderSizeRefreshTasksBySlot[slot, default: [:]][folderURL] = SilentFolderRefreshEntry(
+                token: token,
+                expectedGeneration: expectedSessionGen,
+                directoryURL: directoryURL,
+                task: task
+            )
         }
     }
 
+    private func scheduleTrailingFolderSizeRefresh(
+        for folderURL: URL,
+        at fireAt: ContinuousClock.Instant,
+        in slot: PaneSlot,
+        directoryURL: URL,
+        expectedSessionGeneration: UInt64
+    ) {
+        // Keep a single trailing timer per `(slot, folderURL)`; replace only if deadline moved earlier
+        // (e.g., app returned to foreground) or generation/directory changed.
+        if let existing = trailingFolderSizeRefreshTasksBySlot[slot]?[folderURL],
+           existing.expectedGeneration == expectedSessionGeneration,
+           existing.directoryURL == directoryURL,
+           existing.fireAt <= fireAt {
+            return
+        }
+        trailingFolderSizeRefreshTasksBySlot[slot]?.removeValue(forKey: folderURL)?.task.cancel()
+
+        let token = UUID()
+        let task = Task { [weak self] in
+            let remaining = ContinuousClock.now.duration(to: fireAt)
+            if remaining > .zero {
+                try? await Task.sleep(for: remaining)
+            }
+            guard let self, !Task.isCancelled else { return }
+            guard self.trailingFolderSizeRefreshTasksBySlot[slot]?[folderURL]?.token == token else { return }
+            self.trailingFolderSizeRefreshTasksBySlot[slot]?.removeValue(forKey: folderURL)
+            guard self.settings.calculateFolderSizesAutomatically,
+                  self.layout.visibleSlots.contains(slot),
+                  self.directorySessionGenerationBySlot[slot] == expectedSessionGeneration,
+                  self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL,
+                  self.folderSizeRefreshStates[folderURL]?.isDirty == true else {
+                return
+            }
+            self.scheduleSilentWatcherFolderSizeRefreshes(
+                for: [folderURL],
+                in: slot,
+                directoryURL: directoryURL
+            )
+        }
+        trailingFolderSizeRefreshTasksBySlot[slot, default: [:]][folderURL] = TrailingFolderRefreshEntry(
+            token: token,
+            fireAt: fireAt,
+            expectedGeneration: expectedSessionGeneration,
+            directoryURL: directoryURL,
+            task: task
+        )
+    }
+
     private func cancelSilentFolderSizeRefreshes(in slot: PaneSlot) {
-        if let tasks = silentFolderSizeRefreshTasksBySlot.removeValue(forKey: slot) {
-            for task in tasks.values {
-                task.cancel()
+        if let entries = silentFolderSizeRefreshTasksBySlot.removeValue(forKey: slot) {
+            for entry in entries.values {
+                entry.task.cancel()
+            }
+        }
+        if let trailing = trailingFolderSizeRefreshTasksBySlot.removeValue(forKey: slot) {
+            for entry in trailing.values {
+                entry.task.cancel()
             }
         }
     }
@@ -2050,11 +2974,11 @@ public final class WorkspaceViewModel {
 
     private static func watcherFolderSizeCooldownSeconds(fileCount: Int, directoryCount: Int) -> TimeInterval {
         if fileCount < 1_000 && directoryCount < 200 {
-            return 2.0
+            return 5.0
         } else if fileCount < 10_000 {
-            return 15.0
+            return 30.0
         } else if fileCount < 50_000 {
-            return 60.0
+            return 120.0
         } else {
             return 300.0
         }
@@ -2190,6 +3114,10 @@ public final class WorkspaceViewModel {
     }
 
     public func activateSavedWorkspace(_ workspace: SavedWorkspace) {
+        let previousSlots = Set(layout.visibleSlots)
+        let nextSlots = Set(workspace.layout.visibleSlots)
+        let hiddenSlots = previousSlots.subtracting(nextSlots)
+
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -2204,7 +3132,11 @@ public final class WorkspaceViewModel {
                 ? workspace.activeSlot
                 : (workspace.layout.visibleSlots.first ?? .primary)
         }
+        for slot in hiddenSlots {
+            suspendPane(slot: slot)
+        }
         for slot in layout.visibleSlots {
+            suspendedSlots.remove(slot)
             applyStoredColumns(for: activeTab(for: slot).directoryURL, in: slot)
             reloadDirectory(in: slot, preserveSelection: true)
         }
@@ -2219,6 +3151,7 @@ public final class WorkspaceViewModel {
     }
 
     public func pinFavoriteFolder(_ url: URL) {
+        guard url.isFileURL else { return }
         let standardized = url.standardizedFileURL
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: standardized.path, isDirectory: &isDir),
@@ -2563,13 +3496,30 @@ public final class WorkspaceViewModel {
     }
 
     /// Computes whether a Sidebar/Breadcrumb file drop should Copy instead of Move.
-    /// Defaults cross-volume or unknown-volume drops to Copy unless Command is held; Option always forces Copy.
+    ///
+    /// When `sourceAllowsMove` is `nil` (SwiftUI `.onDrop`, which does not expose
+    /// `NSDraggingInfo.draggingSourceOperationMask`), safely defaults to Copy unless the user
+    /// explicitly holds Command (and not Option). When `sourceAllowsMove` is `false`, always copies.
+    /// When `sourceAllowsMove` is `true`, uses standard same-volume Move / cross-volume Copy rules.
     nonisolated public static func shouldCopyForDrop(
         urls: [URL],
         into destination: URL,
-        modifierFlags: NSEvent.ModifierFlags
+        modifierFlags: NSEvent.ModifierFlags,
+        sourceAllowsMove: Bool? = nil
     ) -> Bool {
+        guard destination.isFileURL,
+              !urls.isEmpty,
+              urls.allSatisfy(\.isFileURL) else {
+            return true
+        }
         if modifierFlags.contains(.option) {
+            return true
+        }
+        guard let sourceAllowsMove else {
+            // Unverified drag source operation mask: default to Copy unless user explicitly holds Command.
+            return !modifierFlags.contains(.command)
+        }
+        guard sourceAllowsMove else {
             return true
         }
         if modifierFlags.contains(.command) {
@@ -2588,8 +3538,9 @@ public final class WorkspaceViewModel {
     }
 
     public func handleDrop(urls: [URL], into targetDirectory: URL, copyInsteadOfMove: Bool) {
+        guard targetDirectory.isFileURL else { return }
         let targetStandardized = targetDirectory.standardizedFileURL
-        let cleaned = urls.map(\.standardizedFileURL).filter { src in
+        let cleaned = urls.filter(\.isFileURL).map(\.standardizedFileURL).filter { src in
             // Block dropping a folder onto itself or into its own descendant
             if src == targetStandardized || targetStandardized.path.hasPrefix(src.path + "/") {
                 return false
@@ -2653,8 +3604,18 @@ public final class WorkspaceViewModel {
     public func requestNewFile(in directoryURL: URL? = nil, template: NewFileTemplate? = nil) {
         let dir = (directoryURL ?? currentDirectoryURL).standardizedFileURL
         if let template {
+            guard let uniqueName = disambiguatedName(base: template.defaultFilename, in: dir) else {
+                showTransientStatus(
+                    L10n.tr(
+                        settings.language,
+                        zh: "无法为新建文件分配唯一文件名",
+                        en: "Could not allocate a unique filename for new file"
+                    )
+                )
+                return
+            }
             createItemNow(
-                named: disambiguatedName(base: template.defaultFilename, in: dir),
+                named: uniqueName,
                 isFolder: false,
                 template: template,
                 in: dir,
@@ -2716,24 +3677,42 @@ public final class WorkspaceViewModel {
         }
     }
 
-    private func disambiguatedName(base: String, in directory: URL) -> String {
-        let fm = FileManager.default
+    private static func pathEntryExists(at url: URL) -> Bool {
+        var st = stat()
+        if Darwin.lstat(url.standardizedFileURL.path, &st) == 0 {
+            return true
+        }
+        return FileManager.default.fileExists(atPath: url.standardizedFileURL.path)
+    }
+
+    /// Generates a non-colliding filename inside `directory`.
+    /// Never silently returns an already-existing `base` name after exhausting `2...999`;
+    /// falls back to timestamp+UUID suffixes and returns `nil` if every candidate still collides.
+    private func disambiguatedName(base: String, in directory: URL) -> String? {
         var candidate = base
-        if !fm.fileExists(atPath: directory.appendingPathComponent(candidate).path) {
+        if !Self.pathEntryExists(at: directory.appendingPathComponent(candidate)) {
             return candidate
         }
         let split = FileItem.splitFilename(base)
-        var counter = 2
-        while counter < 1000 {
+        for counter in 2...999 {
             candidate = split.ext.isEmpty
                 ? "\(split.stem) \(counter)"
                 : "\(split.stem) \(counter).\(split.ext)"
-            if !fm.fileExists(atPath: directory.appendingPathComponent(candidate).path) {
+            if !Self.pathEntryExists(at: directory.appendingPathComponent(candidate)) {
                 return candidate
             }
-            counter += 1
         }
-        return base
+        let timestamp = Int(Date().timeIntervalSince1970)
+        for _ in 0..<16 {
+            let token = UUID().uuidString.prefix(8).lowercased()
+            candidate = split.ext.isEmpty
+                ? "\(split.stem) \(timestamp)-\(token)"
+                : "\(split.stem) \(timestamp)-\(token).\(split.ext)"
+            if !Self.pathEntryExists(at: directory.appendingPathComponent(candidate)) {
+                return candidate
+            }
+        }
+        return nil
     }
 
     public func duplicateItems(_ urls: [URL]? = nil) {
@@ -2793,30 +3772,76 @@ public final class WorkspaceViewModel {
     }
 
     public func requestPermanentDelete(_ urls: [URL]? = nil) {
-        let targets = urls ?? selectedItemsInActivePane.map(\.url)
+        let targets = (urls ?? selectedItemsInActivePane.map(\.url))
+            .filter(\.isFileURL)
+            .map(\.standardizedFileURL)
         guard !targets.isEmpty else { return }
+        let itemMap = Dictionary(
+            uniqueKeysWithValues: currentPaneState.displayedItems.map { ($0.url.standardizedFileURL, $0.size) }
+        )
+        let bytes = targets.reduce(Int64(0)) { $0 + (itemMap[$1] ?? 0) }
+        let request = PermanentDeleteRequest(urls: targets, totalBytes: bytes)
         if !settings.confirmPermanentDelete {
-            confirmPermanentDelete(targets)
+            confirmPermanentDelete(request)
             return
         }
-        let itemMap = Dictionary(uniqueKeysWithValues: currentPaneState.displayedItems.map { ($0.url, $0.size) })
-        let bytes = targets.reduce(Int64(0)) { $0 + (itemMap[$1] ?? 0) }
-        permanentDeleteRequest = PermanentDeleteRequest(urls: targets, totalBytes: bytes)
+        permanentDeleteRequest = request
     }
 
     public func confirmPermanentDelete(_ urls: [URL]) {
+        let standardized = urls.map(\.standardizedFileURL)
+        if let active = permanentDeleteRequest, active.urls == standardized {
+            confirmPermanentDelete(active)
+            return
+        }
+        confirmPermanentDelete(PermanentDeleteRequest(urls: standardized, totalBytes: 0))
+    }
+
+    public func confirmPermanentDelete(_ request: PermanentDeleteRequest) {
         permanentDeleteRequest = nil
-        guard !urls.isEmpty else { return }
+        let targets = request.urls.filter(\.isFileURL).map(\.standardizedFileURL)
+        guard !targets.isEmpty else { return }
+
+        // P0-01: Re-verify `(st_dev, st_ino, fileType)` and parent directory identity before deleting.
+        var mismatchedNames: [String] = []
+        for url in targets {
+            let currentIdentity = PermanentDeleteTargetIdentity.capture(at: url)
+            if let expectedIdentity = request.targetIdentities[url] {
+                if currentIdentity != expectedIdentity {
+                    mismatchedNames.append(url.lastPathComponent)
+                }
+            } else if currentIdentity != nil {
+                // Path did not exist when confirmation was created, but now an entry exists there!
+                mismatchedNames.append(url.lastPathComponent)
+            }
+        }
+
+        if !mismatchedNames.isEmpty {
+            let summary = mismatchedNames.prefix(3).joined(separator: ", ")
+            let suffix = mismatchedNames.count > 3 ? "…" : ""
+            for slot in layout.visibleSlots {
+                reloadDirectory(in: slot, preserveSelection: true)
+            }
+            showTransientStatus(
+                L10n.tr(
+                    settings.language,
+                    zh: "已中止永久删除：「\(summary)\(suffix)」在确认期间已发生变化或被替换，请重新确认",
+                    en: "Permanent delete aborted: “\(summary)\(suffix)” changed or was replaced during confirmation"
+                )
+            )
+            return
+        }
+
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.services.fileOperations.deletePermanently(at: urls)
+                try await self.services.fileOperations.deletePermanently(at: targets)
                 await self.refreshHistoryAndVisiblePanes(selecting: [], inDirectory: nil)
                 self.showTransientStatus(
                     L10n.tr(
                         self.settings.language,
-                        zh: "已永久删除 \(urls.count) 项",
-                        en: "Permanently deleted \(urls.count) item\(urls.count == 1 ? "" : "s")"
+                        zh: "已永久删除 \(targets.count) 项",
+                        en: "Permanently deleted \(targets.count) item\(targets.count == 1 ? "" : "s")"
                     )
                 )
             } catch {
@@ -2826,11 +3851,45 @@ public final class WorkspaceViewModel {
     }
 
     public func undoLastOperation() {
-        Task { [weak self] in
+        executeUndo(expectedRecordID: nil)
+    }
+
+    /// Verifies `expectedRecordID` is still the latest undoable record right before executing
+    /// and prevents overlapping concurrent undo tasks.
+    public func undoOperationFromToast(expectedRecordID: UUID) {
+        executeUndo(expectedRecordID: expectedRecordID)
+    }
+
+    private func executeUndo(expectedRecordID: UUID?) {
+        guard !isUndoingOperation else { return }
+        isUndoingOperation = true
+
+        activeUndoTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                self.isUndoingOperation = false
+                self.activeUndoTask = nil
+            }
             do {
+                if let expectedRecordID {
+                    let history = await self.services.fileOperations.operationHistory()
+                    self.operationHistory = history
+                    guard let latest = history.first(where: { $0.isUndoable && !$0.wasUndone }),
+                          latest.id == expectedRecordID else {
+                        self.dismissUndoToast()
+                        self.showTransientStatus(
+                            L10n.tr(
+                                self.settings.language,
+                                zh: "已有更新的操作记录 — 请打开操作足迹 (⌘Y) 查看",
+                                en: "Newer operation recorded — open Footprints (⌘Y) to review"
+                            )
+                        )
+                        return
+                    }
+                }
+
                 if let undone = try await self.services.fileOperations.undoLastOperation() {
-                    self.undoToastRecord = nil
+                    self.dismissUndoToast()
                     await self.refreshHistoryAndVisiblePanes(
                         selecting: Set(undone.sourceURLs),
                         inDirectory: undone.sourceURLs.first?.deletingLastPathComponent()
@@ -2839,6 +3898,7 @@ public final class WorkspaceViewModel {
                         L10n.tr(self.settings.language, zh: "已撤销: \(undone.summary)", en: "Undid: \(undone.summary)")
                     )
                 } else {
+                    self.dismissUndoToast()
                     self.showTransientStatus(
                         L10n.tr(self.settings.language, zh: "没有可撤销的操作", en: "Nothing to undo")
                     )
@@ -2846,28 +3906,6 @@ public final class WorkspaceViewModel {
             } catch {
                 self.showTransientStatus(error.localizedDescription)
             }
-        }
-    }
-
-    /// Verifies `expectedRecordID` is still the latest undoable record before executing toast Undo!
-    public func undoOperationFromToast(expectedRecordID: UUID) {
-        Task { [weak self] in
-            guard let self else { return }
-            let history = await self.services.fileOperations.operationHistory()
-            self.operationHistory = history
-            guard let latest = history.first(where: { $0.isUndoable && !$0.wasUndone }),
-                  latest.id == expectedRecordID else {
-                self.dismissUndoToast()
-                self.showTransientStatus(
-                    L10n.tr(
-                        self.settings.language,
-                        zh: "已有更新的操作记录 — 请打开操作足迹 (⌘Y) 查看",
-                        en: "Newer operation recorded — open Footprints (⌘Y) to review"
-                    )
-                )
-                return
-            }
-            self.undoLastOperation()
         }
     }
 
@@ -2920,19 +3958,30 @@ public final class WorkspaceViewModel {
     }
 
     public func createArchive(from urls: [URL], format: ArchiveFormat, in destinationDirectory: URL? = nil) {
-        guard !urls.isEmpty else { return }
-        let dir = (destinationDirectory ?? urls[0].deletingLastPathComponent()).standardizedFileURL
-        let stem = urls.count == 1
-            ? FileItem.splitFilename(urls[0].lastPathComponent).stem
+        let validURLs = urls.filter(\.isFileURL).map(\.standardizedFileURL)
+        guard !validURLs.isEmpty else { return }
+        let dir = (destinationDirectory ?? validURLs[0].deletingLastPathComponent()).standardizedFileURL
+        guard dir.isFileURL else { return }
+        let stem = validURLs.count == 1
+            ? FileItem.splitFilename(validURLs[0].lastPathComponent).stem
             : "Archive"
-        let archiveName = disambiguatedName(base: "\(stem).\(format.fileExtension)", in: dir)
+        guard let archiveName = disambiguatedName(base: "\(stem).\(format.fileExtension)", in: dir) else {
+            showTransientStatus(
+                L10n.tr(
+                    settings.language,
+                    zh: "无法为压缩包分配唯一文件名，已取消压缩以避免覆盖现有文件",
+                    en: "Could not allocate a unique archive filename; cancelled to avoid overwriting existing files"
+                )
+            )
+            return
+        }
         let destArchiveURL = dir.appendingPathComponent(archiveName)
 
         Task { [weak self] in
             guard let self else { return }
             do {
                 let created = try await self.services.archive.createArchive(
-                    from: urls,
+                    from: validURLs,
                     destinationArchiveURL: destArchiveURL,
                     format: format,
                     stripDSStore: self.settings.stripDSStoreWhenArchiving,
@@ -3086,7 +4135,9 @@ public final class WorkspaceViewModel {
     // MARK: - Stash Shelf Operations (`Shift+Cmd+S`, `Shift+Cmd+B`)
 
     public func stageToShelf(_ urls: [URL]? = nil) {
-        let targets = urls ?? selectedItemsInActivePane.map(\.url)
+        let targets = (urls ?? selectedItemsInActivePane.map(\.url))
+            .filter(\.isFileURL)
+            .map(\.standardizedFileURL)
         guard !targets.isEmpty else { return }
         if !settings.showStashShelf {
             var transaction = Transaction()
@@ -3207,18 +4258,22 @@ public final class WorkspaceViewModel {
         }
     }
 
-    public func dismissCommandPalette() {
+    public func cancelLiveSearch(clearResults: Bool = false) {
         activeSearchGeneration &+= 1
         searchTask?.cancel()
+        searchTask = nil
         isSearching = false
+        if clearResults {
+            searchResults = []
+        }
+    }
+
+    public func dismissCommandPalette() {
+        cancelLiveSearch(clearResults: false)
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             isCommandPalettePresented = false
-        }
-        let searchRef = services.search
-        Task {
-            await searchRef.cancelActiveSearches()
         }
     }
 
@@ -3226,8 +4281,9 @@ public final class WorkspaceViewModel {
         activeSearchGeneration &+= 1
         let generation = activeSearchGeneration
         searchTask?.cancel()
+        searchTask = nil
         let raw = commandPaletteQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard commandPaletteTab == .search, !raw.isEmpty else {
+        guard isCommandPalettePresented, commandPaletteTab == .search, !raw.isEmpty else {
             searchResults = []
             isSearching = false
             return
@@ -3265,9 +4321,22 @@ public final class WorkspaceViewModel {
         let searchRef = services.search
 
         searchTask = Task.detached(priority: .userInitiated) { [weak self] in
-            await searchRef.cancelActiveSearches()
-            try? await Task.sleep(for: .milliseconds(15))
+            // P1-19: Never call global `cancelActiveSearches()` from cancelled/older tasks;
+            // each search relies on its own Task cancellation + `AsyncThrowingStream.onTermination`.
+            try? await Task.sleep(for: .milliseconds(20))
             guard !Task.isCancelled else { return }
+
+            let stillCurrent = await MainActor.run { [weak self] () -> Bool in
+                guard let self,
+                      !Task.isCancelled,
+                      self.activeSearchGeneration == generation,
+                      self.isCommandPalettePresented,
+                      self.commandPaletteTab == .search else {
+                    return false
+                }
+                return true
+            }
+            guard stillCurrent else { return }
 
             var ranker = IncrementalSearchRanker(rootURL: root, maxResults: parsed.maxResults)
             var publishedBatchCount = 0

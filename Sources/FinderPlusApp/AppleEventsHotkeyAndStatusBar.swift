@@ -191,61 +191,103 @@ final class FinderPlusAppDelegate: NSObject, NSApplicationDelegate {
 final class GlobalHotKeyManager {
     static let shared = GlobalHotKeyManager()
 
+    // Signature 'FPLS' = 0x46504C53, ID = 1
+    fileprivate static let hotKeySignature: OSType = OSType(0x4650_4C53)
+    fileprivate static let hotKeyIDValue: UInt32 = 1
+
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+    private(set) var lastRegistrationStatus: OSStatus = noErr
     fileprivate var onTrigger: (@Sendable () -> Void)?
+
+    var isRegistered: Bool {
+        hotKeyRef != nil
+    }
 
     private init() {}
 
-    func registerOptionCommandSpace(action: @escaping @Sendable () -> Void) {
+    @discardableResult
+    func registerOptionCommandSpace(action: @escaping @Sendable () -> Void) -> OSStatus {
         onTrigger = action
-        guard hotKeyRef == nil else { return }
-
-        var eventSpec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-
-        let callback: EventHandlerUPP = { _, event, _ -> OSStatus in
-            guard let event else { return OSStatus(eventNotHandledErr) }
-            var incomingID = EventHotKeyID()
-            let status = GetEventParameter(
-                event,
-                EventParamName(kEventParamDirectObject),
-                EventParamType(typeEventHotKeyID),
-                nil,
-                MemoryLayout<EventHotKeyID>.size,
-                nil,
-                &incomingID
-            )
-            if status == noErr && incomingID.id == 1 {
-                Task { @MainActor in
-                    GlobalHotKeyManager.shared.onTrigger?()
-                }
-                return noErr
-            }
-            return OSStatus(eventNotHandledErr)
+        guard hotKeyRef == nil else {
+            lastRegistrationStatus = noErr
+            return noErr
         }
 
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            callback,
-            1,
-            &eventSpec,
-            nil,
-            &eventHandlerRef
-        )
+        var installedNewHandler = false
+        if eventHandlerRef == nil {
+            var eventSpec = EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyPressed)
+            )
 
-        // Signature 'FPLS' = 0x46504C53, ID = 1, Key = Space (kVK_Space = 49), Modifiers = Option + Command
-        let hotKeyID = EventHotKeyID(signature: OSType(0x4650_4C53), id: 1)
-        RegisterEventHotKey(
+            let callback: EventHandlerUPP = { _, event, _ -> OSStatus in
+                guard let event else { return OSStatus(eventNotHandledErr) }
+                var incomingID = EventHotKeyID()
+                let status = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &incomingID
+                )
+                if status == noErr
+                    && incomingID.signature == OSType(0x4650_4C53)
+                    && incomingID.id == 1 {
+                    Task { @MainActor in
+                        GlobalHotKeyManager.shared.onTrigger?()
+                    }
+                    return noErr
+                }
+                return OSStatus(eventNotHandledErr)
+            }
+
+            var newHandlerRef: EventHandlerRef?
+            let installStatus = InstallEventHandler(
+                GetApplicationEventTarget(),
+                callback,
+                1,
+                &eventSpec,
+                nil,
+                &newHandlerRef
+            )
+            guard installStatus == noErr, let newHandlerRef else {
+                lastRegistrationStatus = installStatus == noErr ? OSStatus(eventInternalErr) : installStatus
+                NSLog("[FinderPlus] Failed to install global hotkey Carbon event handler (OSStatus=%d)", Int32(lastRegistrationStatus))
+                return lastRegistrationStatus
+            }
+            eventHandlerRef = newHandlerRef
+            installedNewHandler = true
+        }
+
+        // Key = Space (kVK_Space = 49), Modifiers = Option + Command
+        let hotKeyID = EventHotKeyID(signature: Self.hotKeySignature, id: Self.hotKeyIDValue)
+        var newHotKeyRef: EventHotKeyRef?
+        let registerStatus = RegisterEventHotKey(
             UInt32(kVK_Space),
             UInt32(cmdKey | optionKey),
             hotKeyID,
             GetApplicationEventTarget(),
             0,
-            &hotKeyRef
+            &newHotKeyRef
         )
+
+        guard registerStatus == noErr, let newHotKeyRef else {
+            hotKeyRef = nil
+            if installedNewHandler, let handler = eventHandlerRef {
+                RemoveEventHandler(handler)
+                eventHandlerRef = nil
+            }
+            lastRegistrationStatus = registerStatus == noErr ? OSStatus(eventInternalErr) : registerStatus
+            NSLog("[FinderPlus] Failed to register Option+Cmd+Space global hotkey (OSStatus=%d)", Int32(lastRegistrationStatus))
+            return lastRegistrationStatus
+        }
+
+        hotKeyRef = newHotKeyRef
+        lastRegistrationStatus = noErr
+        return noErr
     }
 
     func unregister() {
@@ -257,6 +299,7 @@ final class GlobalHotKeyManager {
             RemoveEventHandler(eventHandlerRef)
             self.eventHandlerRef = nil
         }
+        lastRegistrationStatus = noErr
     }
 }
 

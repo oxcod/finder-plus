@@ -259,19 +259,18 @@ public struct AddressBarView: View {
         Task {
             var dropped: [URL] = []
             for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                if let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier),
-                   let data = item as? Data,
-                   let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    dropped.append(url)
-                } else if let url = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) as? URL {
+                if let url = await FinderPlusSidebarView.extractFileURL(from: provider) {
                     dropped.append(url)
                 }
             }
             if !dropped.isEmpty {
+                // SwiftUI `.onDrop` cannot inspect `draggingSourceOperationMask`,
+                // so default to Copy unless the user explicitly holds Command.
                 let copyInsteadOfMove = WorkspaceViewModel.shouldCopyForDrop(
                     urls: dropped,
                     into: targetDirectory,
-                    modifierFlags: modifiers
+                    modifierFlags: modifiers,
+                    sourceAllowsMove: nil
                 )
                 await MainActor.run {
                     viewModel.handleDrop(urls: dropped, into: targetDirectory, copyInsteadOfMove: copyInsteadOfMove)

@@ -1427,7 +1427,7 @@ public struct PermanentDeleteSheetView: View {
                 }
 
                 Button(L10n.tr(lang, zh: "永久删除", en: "Delete Permanently"), role: .destructive) {
-                    viewModel.confirmPermanentDelete(request.urls)
+                    viewModel.confirmPermanentDelete(request)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
