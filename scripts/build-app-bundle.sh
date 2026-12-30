@@ -10,11 +10,34 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+APP_NAME="FinderPlus"
+BUNDLE_ID="com.finderplus.app"
+
 INSTALL_APP=0
-for arg in "$@"; do
-  case "$arg" in
+INSTALL_BUNDLE_ONLY=0
+CUSTOM_SRC_BUNDLE=""
+CUSTOM_DEST_APP=""
+CUSTOM_CLI_DIR=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --install)
       INSTALL_APP=1
+      shift
+      ;;
+    --install-bundle)
+      if [[ $# -lt 3 ]]; then
+        echo "Usage: $(basename "$0") --install-bundle <src_bundle> <dest_app> [cli_dir]" >&2
+        exit 1
+      fi
+      INSTALL_BUNDLE_ONLY=1
+      CUSTOM_SRC_BUNDLE="$2"
+      CUSTOM_DEST_APP="$3"
+      shift 3
+      if [[ $# -gt 0 && "$1" != -* ]]; then
+        CUSTOM_CLI_DIR="$1"
+        shift
+      fi
       ;;
     -h|--help)
       echo "Usage: $(basename "$0") [--install]"
@@ -24,16 +47,405 @@ for arg in "$@"; do
       exit 0
       ;;
     *)
-      echo "Unknown option: $arg" >&2
+      echo "Unknown option: $1" >&2
       exit 1
       ;;
   esac
 done
 
+is_managed_fp_launcher() {
+  local candidate="$1"
+  if [[ -L "$candidate" ]]; then
+    local link_target
+    link_target="$(readlink "$candidate" 2>/dev/null || true)"
+    case "$link_target" in
+      *FinderPlus.app*|*/FinderPlus)
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  elif [[ -f "$candidate" ]]; then
+    if head -c 512 "$candidate" 2>/dev/null | grep -q "# FinderPlus CLI Launcher"; then
+      return 0
+    fi
+    return 1
+  fi
+  return 1
+}
+
+write_fp_launcher() {
+  local dest_path="$1"
+  local installed_bin="$2"
+  local single_quoted_bin="'${installed_bin//\'/\'\\\'\'}'"
+  local dest_dir
+  dest_dir="$(dirname "$dest_path")"
+  mkdir -p "$dest_dir"
+
+  local existed_managed=0
+  if [[ -e "$dest_path" || -L "$dest_path" ]]; then
+    if ! is_managed_fp_launcher "$dest_path"; then
+      echo "    Warning: Skipping ${dest_path} (unrelated third-party binary detected)" >&2
+      return 0
+    fi
+    existed_managed=1
+  fi
+
+  # Create an exclusive temp file via mktemp (never predictable PID-based temp names) and NEVER remove the existing
+  # launcher before the new launcher is completely written, chmod'd, and syntax-verified.
+  local tmp_path
+  tmp_path="$(/usr/bin/mktemp "${dest_dir}/.fp-launcher.XXXXXX")"
+
+  if ! cat > "$tmp_path" <<EOF
+#!/bin/bash
+# FinderPlus CLI Launcher (managed by com.finderplus.app)
+set -euo pipefail
+
+TARGET_EXEC=${single_quoted_bin}
+
+SCAN_ARGS=("\$@")
+SCAN_IDX=0
+while [[ \$SCAN_IDX -lt \${#SCAN_ARGS[@]} ]]; do
+  arg="\${SCAN_ARGS[\$SCAN_IDX]}"
+  if [[ "\$arg" == "--" ]]; then
+    break
+  fi
+  case "\$arg" in
+    --window-size|--search)
+      SCAN_IDX=\$((SCAN_IDX + 2))
+      continue
+      ;;
+    -h|--help|-v|--version|--activate-default|--restore-finder)
+      exec "\$TARGET_EXEC" "\$@"
+      ;;
+  esac
+  SCAN_IDX=\$((SCAN_IDX + 1))
+done
+
+APP_BUNDLE=""
+case "\$TARGET_EXEC" in
+  *.app/Contents/MacOS/*)
+    APP_BUNDLE="\${TARGET_EXEC%%/Contents/MacOS/*}"
+    ;;
+esac
+
+if [[ -z "\$APP_BUNDLE" || ! -d "\$APP_BUNDLE" ]]; then
+  exec "\$TARGET_EXEC" "\$@"
+fi
+
+resolve_abs_path() {
+  local p="\$1"
+  if [[ "\$p" != /* ]]; then
+    p="\${PWD}/\${p}"
+  fi
+  if [[ -d "\$p" ]]; then
+    (cd "\$p" 2>/dev/null && pwd) || printf '%s\n' "\$p"
+  elif [[ -e "\$p" || -L "\$p" ]]; then
+    local dir base
+    dir="\$(cd "\$(dirname "\$p")" 2>/dev/null && pwd)" || dir="\$(dirname "\$p")"
+    base="\$(basename "\$p")"
+    if [[ "\$dir" == "/" ]]; then
+      printf '/%s\n' "\$base"
+    else
+      printf '%s/%s\n' "\$dir" "\$base"
+    fi
+  else
+    printf '%s\n' "\$p"
+  fi
+}
+
+RESOLVED_PATHS=()
+EXTRA_ARGS=()
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -d|--dual)
+      shift
+      ;;
+    --window-size|--search)
+      EXTRA_ARGS+=("\$1")
+      if [[ \$# -gt 1 ]]; then
+        EXTRA_ARGS+=("\$2")
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --window-size=*|--search=*)
+      EXTRA_ARGS+=("\$1")
+      shift
+      ;;
+    --)
+      shift
+      while [[ \$# -gt 0 ]]; do
+        RESOLVED_PATHS+=("\$(resolve_abs_path "\$1")")
+        shift
+      done
+      ;;
+    -*)
+      EXTRA_ARGS+=("\$1")
+      shift
+      ;;
+    *)
+      RESOLVED_PATHS+=("\$(resolve_abs_path "\$1")")
+      shift
+      ;;
+  esac
+done
+
+if [[ \${#RESOLVED_PATHS[@]} -eq 0 ]]; then
+  RESOLVED_PATHS+=("\$PWD")
+fi
+
+if [[ \${#EXTRA_ARGS[@]} -gt 0 ]]; then
+  exec /usr/bin/open -a "\$APP_BUNDLE" "\${RESOLVED_PATHS[@]}" --args "\${EXTRA_ARGS[@]}"
+else
+  exec /usr/bin/open -a "\$APP_BUNDLE" "\${RESOLVED_PATHS[@]}"
+fi
+EOF
+  then
+    rm -f "$tmp_path"
+    return 1
+  fi
+
+  if ! chmod 755 "$tmp_path" || ! /bin/bash -n "$tmp_path"; then
+    rm -f "$tmp_path"
+    echo "    Error: Failed to verify generated CLI launcher at ${tmp_path}" >&2
+    return 1
+  fi
+
+  if [[ "$existed_managed" -eq 1 ]]; then
+    if ! mv -f "$tmp_path" "$dest_path"; then
+      rm -f "$tmp_path"
+      return 1
+    fi
+  else
+    # Publish exclusively via RENAME_EXCL so a third-party binary racing into place is never overwritten.
+    if ! /usr/bin/python3 - "$tmp_path" "$dest_path" <<'PY'
+import ctypes
+import errno
+import os
+import sys
+
+src_path = os.fsencode(sys.argv[1])
+dst_path = os.fsencode(sys.argv[2])
+
+libc = ctypes.CDLL("libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+
+AT_FDCWD = -2
+RENAME_EXCL = 0x00000004
+
+rc = libc.renameatx_np(AT_FDCWD, src_path, AT_FDCWD, dst_path, RENAME_EXCL)
+if rc != 0:
+    err = ctypes.get_errno()
+    if err == errno.ENOTSUP:
+        try:
+            os.link(src_path, dst_path)
+            os.unlink(src_path)
+        except OSError as exc:
+            sys.exit(exc.errno or 1)
+    else:
+        sys.exit(err or 1)
+PY
+    then
+      # Re-check whether a managed launcher appeared concurrently; otherwise protect foreign binary!
+      if is_managed_fp_launcher "$dest_path"; then
+        mv -f "$tmp_path" "$dest_path"
+      else
+        rm -f "$tmp_path"
+        echo "    Warning: Skipping ${dest_path} (concurrent third-party binary detected)" >&2
+        return 0
+      fi
+    fi
+  fi
+
+  echo "    Installed CLI launcher: ${dest_path} -> $(dirname "$(dirname "$(dirname "$installed_bin")")")"
+}
+
+verify_app_bundle() {
+  local bundle_path="$1"
+  local expected_bundle_id="$2"
+  local expected_exec_name="$3"
+
+  if [[ ! -d "$bundle_path" ]]; then
+    echo "Error: Bundle directory missing at ${bundle_path}" >&2
+    return 1
+  fi
+  if [[ ! -x "${bundle_path}/Contents/MacOS/${expected_exec_name}" ]]; then
+    echo "Error: Bundle executable missing or not executable at ${bundle_path}/Contents/MacOS/${expected_exec_name}" >&2
+    return 1
+  fi
+  if [[ ! -f "${bundle_path}/Contents/Info.plist" ]]; then
+    echo "Error: Info.plist missing in ${bundle_path}" >&2
+    return 1
+  fi
+
+  /usr/bin/python3 - "${bundle_path}/Contents/Info.plist" "$expected_bundle_id" "$expected_exec_name" <<'PY'
+import plistlib
+import sys
+
+plist_path, expected_id, expected_exec = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(plist_path, "rb") as f:
+    data = plistlib.load(f)
+if not isinstance(data, dict):
+    raise SystemExit("Info.plist root is not a dictionary")
+actual_id = data.get("CFBundleIdentifier")
+actual_exec = data.get("CFBundleExecutable")
+if actual_id != expected_id:
+    raise SystemExit(f"CFBundleIdentifier mismatch: expected {expected_id!r}, got {actual_id!r}")
+if actual_exec != expected_exec:
+    raise SystemExit(f"CFBundleExecutable mismatch: expected {expected_exec!r}, got {actual_exec!r}")
+PY
+
+  /usr/bin/codesign --verify --deep --strict --verbose=2 "$bundle_path"
+}
+
+install_app_bundle_atomically() {
+  local src_bundle="$1"
+  local dest_app="$2"
+  local expected_bundle_id="$3"
+  local expected_exec_name="$4"
+
+  local dest_dir
+  dest_dir="$(dirname "$dest_app")"
+  mkdir -p "$dest_dir"
+
+  # 1. Stage into an exclusive temp directory inside the target directory BEFORE touching $dest_app.
+  local stage_dir
+  stage_dir="$(/usr/bin/mktemp -d "${dest_dir}/.${expected_exec_name}.stage.XXXXXX")"
+  local stage_app="${stage_dir}/${expected_exec_name}.app"
+
+  cleanup_stage() {
+    if [[ -n "${stage_dir:-}" && -d "$stage_dir" ]]; then
+      rm -rf "$stage_dir" || true
+    fi
+  }
+
+  # 2. Copy new bundle into exclusive staging path and verify bundle ID, executable, and codesign.
+  if ! /usr/bin/ditto "$src_bundle" "$stage_app"; then
+    cleanup_stage
+    echo "Error: Failed to copy bundle into staging directory ${stage_app}" >&2
+    return 1
+  fi
+
+  if ! verify_app_bundle "$stage_app" "$expected_bundle_id" "$expected_exec_name"; then
+    cleanup_stage
+    echo "Error: Staged bundle verification failed; existing ${dest_app} left untouched." >&2
+    return 1
+  fi
+
+  # 3. Atomically publish/swap $stage_app <-> $dest_app, preserving previous version for rollback on failure.
+  local lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [[ "${FP_SKIP_LSREGISTER:-0}" == "1" ]]; then
+    lsregister=""
+  fi
+
+  if ! /usr/bin/python3 - "$stage_app" "$dest_app" "$dest_dir" "$expected_exec_name" "$lsregister" <<'PY'
+import ctypes
+import errno
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+stage_app, dest_app, dest_dir, app_name, lsregister = sys.argv[1:6]
+stage_app_b = os.fsencode(stage_app)
+dest_app_b = os.fsencode(dest_app)
+
+libc = ctypes.CDLL("libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+
+AT_FDCWD = -2
+RENAME_SWAP = 0x00000002
+RENAME_EXCL = 0x00000004
+
+def post_swap_check():
+    if not os.path.isdir(dest_app):
+        raise RuntimeError(f"Installed app missing at {dest_app} after swap")
+    if os.environ.get("FP_TEST_FAIL_POST_SWAP") == "1":
+        raise RuntimeError("Injected post-swap failure for rollback verification")
+    if lsregister and os.access(lsregister, os.X_OK):
+        res = subprocess.run([lsregister, "-f", dest_app], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"lsregister failed (exit {res.returncode}): {res.stderr.strip()}")
+
+if os.path.lexists(dest_app):
+    # Preferred path on APFS/HFS+: single kernel-atomic RENAME_SWAP (zero window where dest_app is absent!).
+    rc = libc.renameatx_np(AT_FDCWD, stage_app_b, AT_FDCWD, dest_app_b, RENAME_SWAP)
+    if rc == 0:
+        # After swap: dest_app = NEW verified bundle, stage_app = OLD working bundle backup.
+        try:
+            post_swap_check()
+        except Exception as exc:
+            # Atomic rollback: swap OLD bundle back into dest_app!
+            rb_rc = libc.renameatx_np(AT_FDCWD, stage_app_b, AT_FDCWD, dest_app_b, RENAME_SWAP)
+            if rb_rc != 0:
+                rb_err = ctypes.get_errno()
+                raise RuntimeError(f"Post-swap failed ({exc}) AND rollback swap failed: {os.strerror(rb_err)}")
+            raise
+    else:
+        err = ctypes.get_errno()
+        if err != errno.ENOTSUP and err != errno.EINVAL:
+            raise OSError(err, os.strerror(err), dest_app)
+
+        # Filesystem fallback without RENAME_SWAP: move old app to exclusive backup dir, move new in, rollback on error.
+        backup_dir = tempfile.mkdtemp(prefix=f".{app_name}.backup.", dir=dest_dir)
+        backup_app = os.path.join(backup_dir, f"{app_name}.app")
+        try:
+            os.rename(dest_app, backup_app)
+            try:
+                os.rename(stage_app, dest_app)
+                post_swap_check()
+            except Exception:
+                if os.path.lexists(dest_app):
+                    try:
+                        os.rename(dest_app, stage_app)
+                    except OSError:
+                        shutil.rmtree(dest_app, ignore_errors=True)
+                os.rename(backup_app, dest_app)
+                raise
+        finally:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+else:
+    # Fresh install: publish exclusively via RENAME_EXCL so we never overwrite an unexpected target.
+    rc = libc.renameatx_np(AT_FDCWD, stage_app_b, AT_FDCWD, dest_app_b, RENAME_EXCL)
+    if rc != 0:
+        err = ctypes.get_errno()
+        if err == errno.ENOTSUP:
+            if os.path.lexists(dest_app):
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dest_app)
+            os.rename(stage_app, dest_app)
+        else:
+            raise OSError(err, os.strerror(err), dest_app)
+    try:
+        post_swap_check()
+    except Exception:
+        shutil.rmtree(dest_app, ignore_errors=True)
+        raise
+PY
+  then
+    cleanup_stage
+    return 1
+  fi
+
+  # 4. Clean up staging directory (including swapped-out old bundle backup) ONLY after swap & verification succeeded.
+  cleanup_stage
+}
+
+if [[ "$INSTALL_BUNDLE_ONLY" -eq 1 ]]; then
+  install_app_bundle_atomically "$CUSTOM_SRC_BUNDLE" "$CUSTOM_DEST_APP" "$BUNDLE_ID" "$APP_NAME"
+  if [[ -n "$CUSTOM_CLI_DIR" ]]; then
+    write_fp_launcher "${CUSTOM_CLI_DIR}/fp" "${CUSTOM_DEST_APP}/Contents/MacOS/${APP_NAME}"
+  fi
+  exit 0
+fi
+
 cd "$REPO_ROOT"
 
-APP_NAME="FinderPlus"
-BUNDLE_ID="com.finderplus.app"
 BUILD_ROOT="${REPO_ROOT}/build"
 APP_BUNDLE="${BUILD_ROOT}/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -371,7 +783,7 @@ PLIST
 
 echo "==> [4/5] Signing ${APP_BUNDLE} with ad-hoc codesign..."
 /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
-/usr/bin/codesign --verify --verbose=2 "$APP_BUNDLE"
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
 if [[ "$INSTALL_APP" -eq 1 ]]; then
   echo "==> [5/5] Installing to /Applications/FinderPlus.app & installing 'fp' CLI launcher..."
@@ -381,154 +793,14 @@ if [[ "$INSTALL_APP" -eq 1 ]]; then
     mkdir -p "${HOME}/Applications"
   fi
 
-  rm -rf "$DEST_APP"
-  /usr/bin/ditto "$APP_BUNDLE" "$DEST_APP"
-
-  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-  if [[ -x "$LSREGISTER" ]]; then
-    "$LSREGISTER" -f "$DEST_APP" || true
-  fi
+  install_app_bundle_atomically "$APP_BUNDLE" "$DEST_APP" "$BUNDLE_ID" "$APP_NAME"
 
   INSTALLED_BIN="${DEST_APP}/Contents/MacOS/${APP_NAME}"
-  SINGLE_QUOTED_BIN="'${INSTALLED_BIN//\'/\'\\\'\'}'"
-
-  is_managed_fp_launcher() {
-    local candidate="$1"
-    if [[ -L "$candidate" ]]; then
-      local link_target
-      link_target="$(readlink "$candidate" 2>/dev/null || true)"
-      case "$link_target" in
-        *FinderPlus.app*|*/FinderPlus)
-          return 0
-          ;;
-        *)
-          return 1
-          ;;
-      esac
-    elif [[ -f "$candidate" ]]; then
-      if head -c 512 "$candidate" 2>/dev/null | grep -q "# FinderPlus CLI Launcher"; then
-        return 0
-      fi
-      return 1
-    fi
-    return 1
-  }
-
-  write_fp_launcher() {
-    local dest_path="$1"
-    if [[ -e "$dest_path" || -L "$dest_path" ]]; then
-      if ! is_managed_fp_launcher "$dest_path"; then
-        echo "    Warning: Skipping ${dest_path} (unrelated third-party binary detected)" >&2
-        return 0
-      fi
-      rm -f "$dest_path"
-    fi
-
-    local tmp_path="${dest_path}.tmp.$$"
-    cat > "$tmp_path" <<EOF
-#!/bin/bash
-# FinderPlus CLI Launcher (managed by com.finderplus.app)
-set -euo pipefail
-
-TARGET_EXEC=${SINGLE_QUOTED_BIN}
-
-for arg in "\$@"; do
-  if [[ "\$arg" == "--" ]]; then
-    break
-  fi
-  case "\$arg" in
-    -h|--help|-v|--version|--activate-default|--restore-finder)
-      exec "\$TARGET_EXEC" "\$@"
-      ;;
-  esac
-done
-
-APP_BUNDLE=""
-case "\$TARGET_EXEC" in
-  *.app/Contents/MacOS/*)
-    APP_BUNDLE="\${TARGET_EXEC%%/Contents/MacOS/*}"
-    ;;
-esac
-
-if [[ -z "\$APP_BUNDLE" || ! -d "\$APP_BUNDLE" ]]; then
-  exec "\$TARGET_EXEC" "\$@"
-fi
-
-resolve_abs_path() {
-  local p="\$1"
-  if [[ "\$p" != /* ]]; then
-    p="\${PWD}/\${p}"
-  fi
-  if [[ -d "\$p" ]]; then
-    (cd "\$p" 2>/dev/null && pwd) || printf '%s\n' "\$p"
-  elif [[ -e "\$p" || -L "\$p" ]]; then
-    local dir base
-    dir="\$(cd "\$(dirname "\$p")" 2>/dev/null && pwd)" || dir="\$(dirname "\$p")"
-    base="\$(basename "\$p")"
-    if [[ "\$dir" == "/" ]]; then
-      printf '/%s\n' "\$base"
-    else
-      printf '%s/%s\n' "\$dir" "\$base"
-    fi
-  else
-    printf '%s\n' "\$p"
-  fi
-}
-
-RESOLVED_PATHS=()
-EXTRA_ARGS=()
-while [[ \$# -gt 0 ]]; do
-  case "\$1" in
-    -d|--dual)
-      shift
-      ;;
-    --window-size)
-      EXTRA_ARGS+=("\$1")
-      if [[ \$# -gt 1 ]]; then
-        EXTRA_ARGS+=("\$2")
-        shift 2
-      else
-        shift
-      fi
-      ;;
-    --)
-      shift
-      while [[ \$# -gt 0 ]]; do
-        RESOLVED_PATHS+=("\$(resolve_abs_path "\$1")")
-        shift
-      done
-      ;;
-    -*)
-      EXTRA_ARGS+=("\$1")
-      shift
-      ;;
-    *)
-      RESOLVED_PATHS+=("\$(resolve_abs_path "\$1")")
-      shift
-      ;;
-  esac
-done
-
-if [[ \${#RESOLVED_PATHS[@]} -eq 0 ]]; then
-  RESOLVED_PATHS+=("\$PWD")
-fi
-
-if [[ \${#EXTRA_ARGS[@]} -gt 0 ]]; then
-  exec /usr/bin/open -a "\$APP_BUNDLE" "\${RESOLVED_PATHS[@]}" --args "\${EXTRA_ARGS[@]}"
-else
-  exec /usr/bin/open -a "\$APP_BUNDLE" "\${RESOLVED_PATHS[@]}"
-fi
-EOF
-    chmod 755 "$tmp_path"
-    mv -f "$tmp_path" "$dest_path"
-    echo "    Installed CLI launcher: ${dest_path} -> ${DEST_APP}"
-  }
-
   mkdir -p "${HOME}/.local/bin"
-  write_fp_launcher "${HOME}/.local/bin/fp"
+  write_fp_launcher "${HOME}/.local/bin/fp" "$INSTALLED_BIN"
 
   if [[ -d "/opt/homebrew/bin" && -w "/opt/homebrew/bin" ]]; then
-    write_fp_launcher "/opt/homebrew/bin/fp"
+    write_fp_launcher "/opt/homebrew/bin/fp" "$INSTALLED_BIN"
   fi
 
   echo "==> Installed successfully at ${DEST_APP}"
