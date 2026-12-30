@@ -7,6 +7,7 @@
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-000000?logo=apple&logoColor=white)](https://www.apple.com/macos/)
 [![Swift 6](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](https://swift.org/)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-6E78FF)](#实测性能表现)
+[![GitHub Release](https://img.shields.io/github/v/release/oxcod/finder-plus?color=3B82F6)](https://github.com/oxcod/finder-plus/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -99,9 +100,22 @@ FinderPlusCore       核心领域模型、12 个 Sendable 服务协议、视觉 
 
 ---
 
-## 编译、安装与 `fp` CLI 使用
+## 下载安装、编译与 `fp` CLI 使用
 
-### 环境要求
+### 下载预编译安装包（推荐）
+
+直接前往 [**GitHub Releases**](https://github.com/oxcod/finder-plus/releases/latest) 下载适用于 Apple Silicon（`arm64`，macOS 15+）的最新安装包：
+
+- **`FinderPlus-1.0.0-arm64.dmg`** — 打开镜像后将 `FinderPlus.app` 拖入 `Applications` 即可。
+- **`FinderPlus-1.0.0-arm64.zip`** — 免镜像独立压缩包。
+
+> [!NOTE]
+> 当前安装包使用本地 ad-hoc 签名（未经过付费 Apple Developer 公证）。首次打开请右键 `FinderPlus.app` → **打开**，或在终端执行：
+> ```bash
+> xattr -cr /Applications/FinderPlus.app
+> ```
+
+### 从源码编译 — 环境要求
 
 - macOS 15.0+（推荐 Apple Silicon）
 - Swift 6.0+ 工具链（Xcode 或 macOS Command Line Tools）

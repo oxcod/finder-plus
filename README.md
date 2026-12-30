@@ -7,6 +7,7 @@
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-000000?logo=apple&logoColor=white)](https://www.apple.com/macos/)
 [![Swift 6](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](https://swift.org/)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-6E78FF)](#verified-benchmarks)
+[![GitHub Release](https://img.shields.io/github/v/release/oxcod/finder-plus?color=3B82F6)](https://github.com/oxcod/finder-plus/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -99,9 +100,22 @@ Measured on Apple M2 Max (`arm64`, Release Build):
 
 ---
 
-## Build, Install & `fp` CLI Usage
+## Download, Build & `fp` CLI Usage
 
-### Requirements
+### Prebuilt macOS Installer (Recommended)
+
+Download the latest Apple Silicon (`arm64`, macOS 15+) installer directly from [**GitHub Releases**](https://github.com/oxcod/finder-plus/releases/latest):
+
+- **`FinderPlus-1.0.0-arm64.dmg`** — Open the DMG and drag `FinderPlus.app` into `Applications`.
+- **`FinderPlus-1.0.0-arm64.zip`** — Standalone compressed `.app` bundle.
+
+> [!NOTE]
+> Release builds are ad-hoc signed (not notarized with a paid Apple Developer ID). On first launch, right-click `FinderPlus.app` → **Open**, or run:
+> ```bash
+> xattr -cr /Applications/FinderPlus.app
+> ```
+
+### Build from Source — Requirements
 
 - macOS 15.0+ (Apple Silicon recommended)
 - Swift 6.0+ toolchain (Xcode or macOS Command Line Tools)
