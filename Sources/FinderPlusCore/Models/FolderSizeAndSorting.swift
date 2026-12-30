@@ -9,6 +9,8 @@ public struct FolderSizeInfo: Sendable, Hashable, Codable {
     public let directoryCount: Int
     public let calculatedAt: Date
     public let isSkipped: Bool
+    public let isPartial: Bool
+    public let skippedSubdirectoryCount: Int
 
     public init(
         logicalBytes: Int64,
@@ -16,7 +18,9 @@ public struct FolderSizeInfo: Sendable, Hashable, Codable {
         fileCount: Int = 0,
         directoryCount: Int = 0,
         calculatedAt: Date = Date(),
-        isSkipped: Bool = false
+        isSkipped: Bool = false,
+        isPartial: Bool = false,
+        skippedSubdirectoryCount: Int = 0
     ) {
         self.logicalBytes = logicalBytes
         self.allocatedBytes = allocatedBytes ?? logicalBytes
@@ -24,6 +28,35 @@ public struct FolderSizeInfo: Sendable, Hashable, Codable {
         self.directoryCount = directoryCount
         self.calculatedAt = calculatedAt
         self.isSkipped = isSkipped
+        let sanitizedSkipped = max(0, skippedSubdirectoryCount)
+        self.skippedSubdirectoryCount = sanitizedSkipped
+        self.isPartial = isPartial || sanitizedSkipped > 0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case logicalBytes
+        case allocatedBytes
+        case fileCount
+        case directoryCount
+        case calculatedAt
+        case isSkipped
+        case isPartial
+        case skippedSubdirectoryCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let logical = try container.decode(Int64.self, forKey: .logicalBytes)
+        self.logicalBytes = logical
+        self.allocatedBytes = try container.decodeIfPresent(Int64.self, forKey: .allocatedBytes) ?? logical
+        self.fileCount = try container.decodeIfPresent(Int.self, forKey: .fileCount) ?? 0
+        self.directoryCount = try container.decodeIfPresent(Int.self, forKey: .directoryCount) ?? 0
+        self.calculatedAt = try container.decodeIfPresent(Date.self, forKey: .calculatedAt) ?? Date()
+        self.isSkipped = try container.decodeIfPresent(Bool.self, forKey: .isSkipped) ?? false
+        let decodedSkipped = max(0, try container.decodeIfPresent(Int.self, forKey: .skippedSubdirectoryCount) ?? 0)
+        let decodedPartial = try container.decodeIfPresent(Bool.self, forKey: .isPartial) ?? false
+        self.skippedSubdirectoryCount = decodedSkipped
+        self.isPartial = decodedPartial || decodedSkipped > 0
     }
 }
 

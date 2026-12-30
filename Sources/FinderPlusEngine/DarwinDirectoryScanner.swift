@@ -123,13 +123,124 @@ final class ContentTypeCache: Sendable {
     }
 }
 
+// MARK: - Cooperative Scan Cancellation & Bounded I/O Gate
+
+final class ScanCancellationToken: Sendable {
+    private let cancelled = Atomic<Bool>(false)
+
+    var isCancelled: Bool {
+        cancelled.load(ordering: .relaxed)
+    }
+
+    func cancel() {
+        cancelled.store(true, ordering: .relaxed)
+    }
+}
+
+private actor ScanConcurrencyLimiter {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private let maxConcurrent: Int
+    private var activeCount: Int = 0
+    private var queue: [Waiter?] = []
+    private var headIndex: Int = 0
+    private var indexByID: [UUID: Int] = [:]
+
+    init(maxConcurrent: Int) {
+        self.maxConcurrent = max(1, maxConcurrent)
+    }
+
+    func acquire() async throws {
+        try Task.checkCancellation()
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let idx = queue.count
+                queue.append(Waiter(id: waiterID, continuation: continuation))
+                indexByID[waiterID] = idx
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let idx = indexByID.removeValue(forKey: id) else { return }
+        if let waiter = queue[idx] {
+            queue[idx] = nil
+            compactHeadIfNeeded()
+            waiter.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    func release() {
+        while headIndex < queue.count {
+            let maybeWaiter = queue[headIndex]
+            queue[headIndex] = nil
+            headIndex += 1
+            if let waiter = maybeWaiter {
+                indexByID.removeValue(forKey: waiter.id)
+                compactHeadIfNeeded()
+                waiter.continuation.resume()
+                return
+            }
+        }
+        compactHeadIfNeeded()
+        activeCount = max(0, activeCount - 1)
+    }
+
+    private func compactHeadIfNeeded() {
+        while headIndex < queue.count && queue[headIndex] == nil {
+            headIndex += 1
+        }
+        if headIndex >= queue.count {
+            queue.removeAll(keepingCapacity: true)
+            headIndex = 0
+        } else if headIndex >= 64 && headIndex * 2 >= queue.count {
+            let remaining = Array(queue[headIndex...])
+            queue = remaining
+            headIndex = 0
+            indexByID.removeAll(keepingCapacity: true)
+            for (i, entry) in queue.enumerated() {
+                if let entry {
+                    indexByID[entry.id] = i
+                }
+            }
+        }
+    }
+}
+
 // MARK: - DarwinDirectoryScanner
 
-/// High-throughput Darwin `getattrlistbulk` directory scanner with strict record/NUL bounds safety
-/// and full Finder-tag enrichment across arbitrary directory sizes.
+/// High-throughput Darwin `getattrlistbulk` directory scanner with strict record/NUL bounds safety,
+/// bounded background I/O concurrency, cooperative cancellation, and full Finder-tag enrichment.
 public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
     public static let finderTagsXattrName = "com.apple.metadata:_kMDItemUserTags"
     private static let parallelTagProbeThreshold = 256
+    private static let cancellationCheckStride = 32
+    private static let maxConcurrentScans = 6
+    private static let scanLimiter = ScanConcurrencyLimiter(maxConcurrent: maxConcurrentScans)
+    private static let scanQueue = DispatchQueue(
+        label: "com.finderplus.engine.directory-scanner",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let tagProbeQueue = DispatchQueue(
+        label: "com.finderplus.engine.tag-probe",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     public static let packageExtensions: Set<String> = [
         "app",
@@ -154,21 +265,80 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
     }
 
     public func scanDirectory(at url: URL, includeHidden: Bool) async throws -> DirectorySnapshot {
-        try Self.scanDirectorySync(
-            at: url,
-            includeHidden: includeHidden,
-            readTags: true,
-            currentUID: currentUID,
-            currentGID: currentGID
-        )
+        try await scanDirectory(at: url, includeHidden: includeHidden, readTags: true)
+    }
+
+    public func scanDirectory(
+        at url: URL,
+        includeHidden: Bool,
+        readTags: Bool
+    ) async throws -> DirectorySnapshot {
+        try Task.checkCancellation()
+        try await Self.scanLimiter.acquire()
+        defer {
+            Task { await Self.scanLimiter.release() }
+        }
+        try Task.checkCancellation()
+
+        let uid = currentUID
+        let gid = currentGID
+        let cancelToken = ScanCancellationToken()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                Self.scanQueue.async {
+                    if cancelToken.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    do {
+                        let snapshot = try Self.scanDirectorySync(
+                            at: url,
+                            includeHidden: includeHidden,
+                            readTags: readTags,
+                            currentUID: uid,
+                            currentGID: gid,
+                            cancelToken: cancelToken
+                        )
+                        continuation.resume(returning: snapshot)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            cancelToken.cancel()
+        }
     }
 
     public func statItem(at url: URL) async throws -> FileItem {
-        try Self.statItemSync(
-            at: url,
-            currentUID: currentUID,
-            currentGID: currentGID
-        )
+        try Task.checkCancellation()
+        let uid = currentUID
+        let gid = currentGID
+        let cancelToken = ScanCancellationToken()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                Self.scanQueue.async {
+                    if cancelToken.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    do {
+                        let item = try Self.statItemSync(
+                            at: url,
+                            currentUID: uid,
+                            currentGID: gid
+                        )
+                        continuation.resume(returning: item)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            cancelToken.cancel()
+        }
     }
 
     // MARK: - Synchronous Core (`getattrlistbulk`)
@@ -178,8 +348,13 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
         includeHidden: Bool,
         readTags: Bool = true,
         currentUID: uid_t = Darwin.getuid(),
-        currentGID: gid_t = Darwin.getgid()
+        currentGID: gid_t = Darwin.getgid(),
+        cancelToken: ScanCancellationToken? = nil
     ) throws -> DirectorySnapshot {
+        if cancelToken?.isCancelled == true {
+            throw CancellationError()
+        }
+
         let startNanos = DispatchTime.now().uptimeNanoseconds
         let standardizedDir = url.standardizedFileURL
         let dirPath = standardizedDir.path
@@ -238,6 +413,10 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
         let options = UInt64(FSOPT_PACK_INVAL_ATTRS)
 
         while true {
+            if cancelToken?.isCancelled == true {
+                throw CancellationError()
+            }
+
             let entryCount = Darwin.getattrlistbulk(fd, &attrList, buffer, bufferSize, options)
             if entryCount < 0 {
                 let err = Darwin.errno
@@ -246,6 +425,10 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
             }
             if entryCount == 0 {
                 break
+            }
+
+            if cancelToken?.isCancelled == true {
+                throw CancellationError()
             }
 
             if items.capacity < items.count + Int(entryCount) {
@@ -262,16 +445,26 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
                 prefixLen: prefixLen,
                 currentUID: currentUID,
                 currentGID: currentGID,
+                cancelToken: cancelToken,
                 localCTI: &localCTI,
                 into: &items
             )
         }
 
+        if cancelToken?.isCancelled == true {
+            throw CancellationError()
+        }
+
         // Enrich Finder tags across ALL entries (no 512-entry cutoff!):
         // - Small/medium directories (< 256 items): single reusable stack buffer, zero GCD dispatch overhead.
-        // - Large directories (>= 256 items, e.g. 650..50,000+ items): parallel multi-core `getxattr` probe.
+        // - Large directories (>= 256 items, e.g. 650..50,000+ items): bounded parallel `getxattr` probe
+        //   with cooperative cancellation checks per batch.
         if readTags && !items.isEmpty {
-            enrichFinderTagsForAllItems(&items, prefixUTF8: prefixUTF8)
+            try enrichFinderTagsForAllItems(&items, prefixUTF8: prefixUTF8, cancelToken: cancelToken)
+        }
+
+        if cancelToken?.isCancelled == true {
+            throw CancellationError()
         }
 
         let elapsedMicros = (DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000
@@ -296,6 +489,7 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
         prefixLen: Int,
         currentUID: uid_t,
         currentGID: gid_t,
+        cancelToken: ScanCancellationToken? = nil,
         localCTI: inout [String: String],
         into items: inout [FileItem]
     ) {
@@ -323,7 +517,10 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
         let trailingCommonFixedBytes = 4 + timespecSize + timespecSize + 4 + 4 + 4 + 4 + 8
 
         var recordOffset = 0
-        for _ in 0..<entryCount {
+        for entryIndex in 0..<entryCount {
+            if (entryIndex & 63) == 0, cancelToken?.isCancelled == true {
+                break
+            }
             let remaining = bufferByteLength - recordOffset
             guard remaining >= 4 else {
                 break
@@ -554,17 +751,23 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
         }
     }
 
-    // MARK: - Full-Directory Finder Tag Enrichment (Zero Cutoff, Parallelized for Large Folders)
+    // MARK: - Full-Directory Finder Tag Enrichment (Zero Cutoff, Bounded Parallel + Cancellation-Aware)
 
     private static func enrichFinderTagsForAllItems(
         _ items: inout [FileItem],
-        prefixUTF8: [CChar]
-    ) {
+        prefixUTF8: [CChar],
+        cancelToken: ScanCancellationToken?
+    ) throws {
+        if cancelToken?.isCancelled == true {
+            throw CancellationError()
+        }
+
         let count = items.count
         let prefixLen = prefixUTF8.count
         let pathCapacity = max(Int(PATH_MAX) + 4, prefixLen + 1_028)
 
         if count < parallelTagProbeThreshold {
+            var cancelled = false
             withUnsafeTemporaryAllocation(of: CChar.self, capacity: pathCapacity) { pathBuf in
                 withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 1_024) { tagBuf in
                     guard let pathBase = pathBuf.baseAddress,
@@ -573,6 +776,10 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
                         memcpy(pathBase, src.baseAddress!, prefixLen)
                     }
                     for idx in 0..<count {
+                        if (idx & (cancellationCheckStride - 1)) == 0, cancelToken?.isCancelled == true {
+                            cancelled = true
+                            return
+                        }
                         let tags = readFinderTagsJoiningName(
                             items[idx].name,
                             pathBase: pathBase,
@@ -587,46 +794,66 @@ public struct DarwinDirectoryScanner: DirectoryScannerProtocol, Sendable {
                     }
                 }
             }
+            if cancelled || cancelToken?.isCancelled == true {
+                throw CancellationError()
+            }
             return
         }
 
         // Extract lightweight Swift names (zero `URL.path` Objective-C bridging!)
         let names = items.map(\.name)
-        let workerCount = min(16, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        let workerCount = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
         let chunkSize = (count + workerCount - 1) / workerCount
         let discovered = Mutex<[(Int, [FinderTag])]>([])
+        let group = DispatchGroup()
 
-        DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+        for worker in 0..<workerCount {
             let start = worker * chunkSize
             let end = min(count, start + chunkSize)
-            guard start < end else { return }
+            guard start < end else { continue }
 
-            var localMatches: [(Int, [FinderTag])] = []
-            withUnsafeTemporaryAllocation(of: CChar.self, capacity: pathCapacity) { pathBuf in
-                withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 1_024) { tagBuf in
-                    guard let pathBase = pathBuf.baseAddress,
-                          let tagBase = tagBuf.baseAddress else { return }
-                    _ = prefixUTF8.withUnsafeBufferPointer { src in
-                        memcpy(pathBase, src.baseAddress!, prefixLen)
-                    }
-                    for idx in start..<end {
-                        let tags = readFinderTagsJoiningName(
-                            names[idx],
-                            pathBase: pathBase,
-                            pathCapacity: pathCapacity,
-                            prefixLen: prefixLen,
-                            scratchBase: tagBase,
-                            scratchCount: tagBuf.count
-                        )
-                        if !tags.isEmpty {
-                            localMatches.append((idx, tags))
+            group.enter()
+            Self.tagProbeQueue.async {
+                defer { group.leave() }
+                if cancelToken?.isCancelled == true { return }
+
+                var localMatches: [(Int, [FinderTag])] = []
+                withUnsafeTemporaryAllocation(of: CChar.self, capacity: pathCapacity) { pathBuf in
+                    withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 1_024) { tagBuf in
+                        guard let pathBase = pathBuf.baseAddress,
+                              let tagBase = tagBuf.baseAddress else { return }
+                        _ = prefixUTF8.withUnsafeBufferPointer { src in
+                            memcpy(pathBase, src.baseAddress!, prefixLen)
+                        }
+                        for idx in start..<end {
+                            if ((idx - start) & (cancellationCheckStride - 1)) == 0,
+                               cancelToken?.isCancelled == true {
+                                return
+                            }
+                            let tags = readFinderTagsJoiningName(
+                                names[idx],
+                                pathBase: pathBase,
+                                pathCapacity: pathCapacity,
+                                prefixLen: prefixLen,
+                                scratchBase: tagBase,
+                                scratchCount: tagBuf.count
+                            )
+                            if !tags.isEmpty {
+                                localMatches.append((idx, tags))
+                            }
                         }
                     }
                 }
+                if !localMatches.isEmpty && cancelToken?.isCancelled != true {
+                    discovered.withLock { $0.append(contentsOf: localMatches) }
+                }
             }
-            if !localMatches.isEmpty {
-                discovered.withLock { $0.append(contentsOf: localMatches) }
-            }
+        }
+
+        group.wait()
+
+        if cancelToken?.isCancelled == true {
+            throw CancellationError()
         }
 
         let hits = discovered.withLock { $0 }

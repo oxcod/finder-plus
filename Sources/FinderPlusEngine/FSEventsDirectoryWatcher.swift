@@ -29,10 +29,17 @@ public final class FSEventsDirectoryWatcher: DirectoryWatcherProtocol, Sendable 
         }
     }
 
+    static let streamCreateFlags = FSEventStreamCreateFlags(
+        kFSEventStreamCreateFlagFileEvents |
+        kFSEventStreamCreateFlagUseCFTypes |
+        kFSEventStreamCreateFlagNoDefer |
+        kFSEventStreamCreateFlagWatchRoot
+    )
+
     private struct ActiveSubscription: @unchecked Sendable {
         let id: UUID
         let watchedDirectoryURL: URL
-        let realWatchedPath: String
+        var realWatchedPath: String?
         var streamRef: FSEventStreamRef?
         let continuation: AsyncStream<DirectoryChangeEvent>.Continuation
     }
@@ -67,16 +74,17 @@ public final class FSEventsDirectoryWatcher: DirectoryWatcherProtocol, Sendable 
 
     public func watch(directory url: URL) -> AsyncStream<DirectoryChangeEvent> {
         let watchedURL = url.standardizedFileURL
-        let realPath = Self.canonicalKernelRealPath(for: watchedURL)
         let subscriptionID = UUID()
 
         return AsyncStream { continuation in
             // Register pending subscription synchronously before dispatching setup so an immediate
             // `onTermination` or `stopWatching` before `eventQueue` runs cancels cleanly with zero leaks!
+            // NOTE: `realpath` canonicalization is deferred onto `eventQueue` so callers (including
+            // `@MainActor`) never perform synchronous filesystem syscalls when subscribing.
             let initial = ActiveSubscription(
                 id: subscriptionID,
                 watchedDirectoryURL: watchedURL,
-                realWatchedPath: realPath,
+                realWatchedPath: nil,
                 streamRef: nil,
                 continuation: continuation
             )
@@ -168,7 +176,16 @@ public final class FSEventsDirectoryWatcher: DirectoryWatcherProtocol, Sendable 
         }
 
         let watchedURL = pending.watchedDirectoryURL
-        let realPath = pending.realWatchedPath
+        let realPath = Self.canonicalKernelRealPath(for: watchedURL)
+
+        // Bail out early if cancelled while `realpath` ran on `eventQueue`
+        let stillRegistered = subscriptions.withLock { dict -> Bool in
+            guard var current = dict[id] else { return false }
+            current.realWatchedPath = realPath
+            dict[id] = current
+            return true
+        }
+        guard stillRegistered else { return }
 
         let box = CallbackContextBox(
             subscriptionID: id,
@@ -203,11 +220,7 @@ public final class FSEventsDirectoryWatcher: DirectoryWatcherProtocol, Sendable 
             )
 
             let pathsToWatch = [realPath as CFString] as CFArray
-            let streamFlags = FSEventStreamCreateFlags(
-                kFSEventStreamCreateFlagFileEvents |
-                kFSEventStreamCreateFlagUseCFTypes |
-                kFSEventStreamCreateFlagNoDefer
-            )
+            let streamFlags = Self.streamCreateFlags
 
             let callback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPaths, eventFlags, _ in
                 guard let clientCallBackInfo, numEvents > 0 else { return }

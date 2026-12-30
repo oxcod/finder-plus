@@ -50,6 +50,10 @@ private final class ActiveSearchRegistry: Sendable {
         }
     }
 
+    func activeIDs() -> Set<UUID> {
+        entries.withLock { Set($0.keys) }
+    }
+
     func cancelAll() {
         let all = entries.withLock { dict -> [Entry] in
             let vals = Array(dict.values)
@@ -73,6 +77,10 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
     private static let batchSizeLimit = 32
     private static let batchTimeLimitNanos: UInt64 = 25_000_000 // 25ms
     private static let maxNativeContentFileBytes: Int64 = 32 * 1_024 * 1_024
+    static let maxRipgrepLineBufferBytes = 16 * 1_024
+    static let maxNullDelimitedRecordBytes = 16 * 1_024
+    static let maxNativeLineBufferBytes = 64 * 1_024
+    private static let nativeReadChunkBytes = 64 * 1_024
     private static let maxPhase0Depth2Directories = 512
     private static let maxPhase0ScannedEntries = 20_000
     private static let executionQueue = DispatchQueue(
@@ -108,11 +116,27 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
     }
 
     public func cancelActiveSearches() async {
+        // Never allow an already-cancelled stale task to wipe out a newly registered search.
+        guard !Task.isCancelled else { return }
         registry.cancelAll()
     }
 
-    public func search(_ query: SearchQuery) -> AsyncThrowingStream<[SearchResult], Error> {
+    /// Cancels only the specific search identified by `id`, leaving all other active searches unaffected.
+    public func cancelSearch(id searchID: UUID) async {
+        registry.cancelAndRemove(id: searchID)
+    }
+
+    /// Starts a search and returns both its unique search ID (for targeted cancellation) and its result stream.
+    public func startSearch(_ query: SearchQuery) -> (id: UUID, stream: AsyncThrowingStream<[SearchResult], Error>) {
         let searchID = UUID()
+        return (searchID, search(query, id: searchID))
+    }
+
+    public func search(_ query: SearchQuery) -> AsyncThrowingStream<[SearchResult], Error> {
+        search(query, id: UUID())
+    }
+
+    public func search(_ query: SearchQuery, id searchID: UUID) -> AsyncThrowingStream<[SearchResult], Error> {
         registry.register(id: searchID)
 
         return AsyncThrowingStream { continuation in
@@ -148,6 +172,10 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                 }
             }
         }
+    }
+
+    func activeSearchIDsForTesting() -> Set<UUID> {
+        registry.activeIDs()
     }
 
     // MARK: - Spotlight Multi-Extension Predicate Builder
@@ -1035,7 +1063,8 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             "--no-heading",
             "--color=never",
             "--no-ignore",
-            "--with-filename"
+            "--with-filename",
+            "--max-filesize", "32M"
         ]
         if query.includeHidden {
             baseArgs.append("--hidden")
@@ -1348,7 +1377,9 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         }
     }
 
-    /// Scans a single regular `FileItem` for content line matches; returns `false` when cancelled or `maxResults` reached.
+    /// Scans a single regular `FileItem` for content line matches using bounded chunked I/O
+    /// and line-by-line streaming (never loading the entire file into a `[Substring]` array);
+    /// returns `false` when cancelled or `maxResults` reached.
     private func scanNativeRegularFileContent(
         item: FileItem,
         matcher: PreparedMatcher,
@@ -1362,26 +1393,54 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             return true
         }
 
-        guard let data = try? Data(contentsOf: item.url, options: [.mappedIfSafe]) else {
+        let fd = item.url.path.withCString { cPath in
+            Darwin.open(cPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else {
             return true
         }
-        let probeCount = min(4_096, data.count)
-        if data.prefix(probeCount).contains(0) {
-            return true
+        defer {
+            _ = Darwin.close(fd)
         }
-        guard let content = String(data: data, encoding: .utf8) else {
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              Int64(st.st_size) <= Self.maxNativeContentFileBytes else {
             return true
         }
 
-        var lineNumber = 0
-        for lineSub in content.split(separator: "\n", omittingEmptySubsequences: false) {
-            lineNumber += 1
+        let maxLineBytes = Self.maxNativeLineBufferBytes
+        let overlapBytes = min(maxLineBytes / 4, max(256, matcher.query.text.utf8.count * 2))
+
+        var lineBuf: [UInt8] = []
+        lineBuf.reserveCapacity(min(4_096, maxLineBytes))
+        var lineNumber = 1
+        var matchedCurrentLine = false
+        var probedBinaryBytes = 0
+        var shouldContinue = true
+
+        func evaluateLineSegment(_ bytes: [UInt8], trimCR: Bool, isOversizedSegment: Bool) -> Bool {
             if registry.isCancelled(searchID) || emitter.hasReachedLimit {
                 return false
             }
-            let line = lineSub.hasSuffix("\r") ? String(lineSub.dropLast()) : String(lineSub)
-            if Self.matchesContentLine(line, matcher: matcher) {
-                let preview = line.count > 240 ? String(line.prefix(240)) : line
+            guard !bytes.isEmpty else { return true }
+            let slice: ArraySlice<UInt8> = (trimCR && bytes.last == 0x0D) ? bytes.dropLast() : bytes[...]
+            guard !slice.isEmpty else { return true }
+
+            let lineStr: String
+            if isOversizedSegment {
+                lineStr = String(decoding: slice, as: UTF8.self)
+            } else if let valid = String(bytes: slice, encoding: .utf8) {
+                lineStr = valid
+            } else {
+                return true
+            }
+
+            if Self.matchesContentLine(lineStr, matcher: matcher) {
+                matchedCurrentLine = true
+                let preview = Self.extractBoundedLinePreview(from: lineStr, matcher: matcher, limit: 240)
                 let score = Self.scoreContentMatch(item: item, preview: preview, matcher: matcher)
                 let res = SearchResult(
                     item: item,
@@ -1389,12 +1448,140 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                     matchedLinePreview: preview,
                     score: score
                 )
-                if !emitter.push(res) {
-                    return false
+                return emitter.push(res)
+            }
+            return true
+        }
+
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: Self.nativeReadChunkBytes) { readBuf in
+            guard let base = readBuf.baseAddress else { return }
+            while shouldContinue {
+                if registry.isCancelled(searchID) || emitter.hasReachedLimit {
+                    shouldContinue = false
+                    break
+                }
+                let n = Darwin.read(fd, base, readBuf.count)
+                if n < 0 {
+                    let err = Darwin.errno
+                    if err == EINTR { continue }
+                    break
+                }
+                if n == 0 {
+                    break
+                }
+
+                // Binary file sniff across the first 4,096 bytes before doing line parsing
+                if probedBinaryBytes < 4_096 {
+                    let probeLen = min(n, 4_096 - probedBinaryBytes)
+                    for i in 0..<probeLen where base[i] == 0 {
+                        return
+                    }
+                    probedBinaryBytes += probeLen
+                }
+
+                var pos = 0
+                while pos < n {
+                    var nlPos = pos
+                    while nlPos < n && base[nlPos] != 0x0A {
+                        nlPos += 1
+                    }
+
+                    if !matchedCurrentLine {
+                        var segPos = pos
+                        while segPos < nlPos {
+                            let room = maxLineBytes - lineBuf.count
+                            let avail = nlPos - segPos
+                            if avail <= room {
+                                lineBuf.append(contentsOf: UnsafeBufferPointer(start: base + segPos, count: avail))
+                                segPos = nlPos
+                            } else {
+                                if room > 0 {
+                                    lineBuf.append(contentsOf: UnsafeBufferPointer(start: base + segPos, count: room))
+                                    segPos += room
+                                }
+                                if !evaluateLineSegment(lineBuf, trimCR: false, isOversizedSegment: true) {
+                                    shouldContinue = false
+                                    return
+                                }
+                                if matchedCurrentLine {
+                                    lineBuf.removeAll(keepingCapacity: true)
+                                    break
+                                }
+                                // Keep a bounded overlap tail so matches straddling the 64 KB window are still detected
+                                let keepCount = min(overlapBytes, lineBuf.count)
+                                if keepCount > 0 {
+                                    var tailStart = lineBuf.count - keepCount
+                                    // Advance past any UTF-8 continuation bytes (`10xxxxxx`)
+                                    var skip = 0
+                                    while skip < 3 && tailStart < lineBuf.count && (lineBuf[tailStart] & 0xC0) == 0x80 {
+                                        tailStart += 1
+                                        skip += 1
+                                    }
+                                    if tailStart < lineBuf.count {
+                                        let tail = Array(lineBuf[tailStart...])
+                                        lineBuf.removeAll(keepingCapacity: true)
+                                        lineBuf.append(contentsOf: tail)
+                                    } else {
+                                        lineBuf.removeAll(keepingCapacity: true)
+                                    }
+                                } else {
+                                    lineBuf.removeAll(keepingCapacity: true)
+                                }
+                            }
+                        }
+                    }
+
+                    if nlPos < n {
+                        // Complete line reached
+                        if !matchedCurrentLine && !lineBuf.isEmpty {
+                            if !evaluateLineSegment(lineBuf, trimCR: true, isOversizedSegment: false) {
+                                shouldContinue = false
+                                return
+                            }
+                        }
+                        lineBuf.removeAll(keepingCapacity: true)
+                        matchedCurrentLine = false
+                        lineNumber += 1
+                        pos = nlPos + 1
+                    } else {
+                        break
+                    }
                 }
             }
         }
-        return true
+
+        if !shouldContinue {
+            return false
+        }
+
+        if !matchedCurrentLine && !lineBuf.isEmpty {
+            if !evaluateLineSegment(lineBuf, trimCR: true, isOversizedSegment: false) {
+                return false
+            }
+        }
+
+        return !registry.isCancelled(searchID) && !emitter.hasReachedLimit
+    }
+
+    private static func extractBoundedLinePreview(
+        from line: String,
+        matcher: PreparedMatcher,
+        limit: Int
+    ) -> String {
+        guard line.count > limit else { return line }
+        if !matcher.query.useRegex, !matcher.query.text.isEmpty {
+            let options: String.CompareOptions = matcher.query.caseSensitive ? [] : [.caseInsensitive]
+            if let range = line.range(of: matcher.query.text, options: options) {
+                let distToStart = line.distance(from: line.startIndex, to: range.lowerBound)
+                if distToStart >= limit {
+                    let contextBefore = min(distToStart, 40)
+                    let startIdx = line.index(range.lowerBound, offsetBy: -contextBefore)
+                    let slice = line[startIdx...]
+                    return String(slice.prefix(limit))
+                }
+            }
+        }
+        return String(line.prefix(limit))
     }
 
     // MARK: - 3. `.spotlight` via `/usr/bin/mdfind -onlyin <root>`
@@ -1501,6 +1688,8 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             arguments: arguments,
             currentDirectoryURL: currentDirectoryURL,
             delimiter: 0x00,
+            maxRecordBytes: Self.maxNullDelimitedRecordBytes,
+            truncateOversizedRecords: false,
             allowedExitCodes: allowedExitCodes,
             searchID: searchID
         ) { slice in
@@ -1524,6 +1713,8 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
             arguments: arguments,
             currentDirectoryURL: currentDirectoryURL,
             delimiter: 0x0A,
+            maxRecordBytes: Self.maxRipgrepLineBufferBytes,
+            truncateOversizedRecords: true,
             allowedExitCodes: allowedExitCodes,
             searchID: searchID,
             onToken: onLine
@@ -1535,6 +1726,8 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         arguments: [String],
         currentDirectoryURL: URL? = nil,
         delimiter: UInt8,
+        maxRecordBytes: Int,
+        truncateOversizedRecords: Bool,
         allowedExitCodes: Set<Int32>,
         searchID: UUID,
         onToken: (ArraySlice<UInt8>) -> Bool
@@ -1558,8 +1751,10 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         try process.run()
 
         let readFD = stdoutPipe.fileHandleForReading.fileDescriptor
+        let effectiveCap = max(512, maxRecordBytes)
         var pending: [UInt8] = []
-        pending.reserveCapacity(8_192)
+        pending.reserveCapacity(min(8_192, effectiveCap))
+        var recordExceededLimit = false
         var stoppedEarly = false
 
         withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 32_768) { readBuf in
@@ -1578,19 +1773,43 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
                     break
                 }
 
-                pending.append(contentsOf: UnsafeBufferPointer(start: base, count: n))
-                var searchStart = 0
-                while let delimIdx = pending[searchStart...].firstIndex(of: delimiter) {
-                    let tokenSlice = pending[searchStart..<delimIdx]
-                    searchStart = delimIdx + 1
-                    if !onToken(tokenSlice) {
-                        stoppedEarly = true
+                var pos = 0
+                while pos < n {
+                    var delimPos = pos
+                    while delimPos < n && base[delimPos] != delimiter {
+                        delimPos += 1
+                    }
+
+                    let segLen = delimPos - pos
+                    if segLen > 0 && !recordExceededLimit {
+                        let room = effectiveCap - pending.count
+                        if segLen <= room {
+                            pending.append(contentsOf: UnsafeBufferPointer(start: base + pos, count: segLen))
+                        } else {
+                            if truncateOversizedRecords && room > 0 {
+                                pending.append(contentsOf: UnsafeBufferPointer(start: base + pos, count: room))
+                            } else if !truncateOversizedRecords {
+                                pending.removeAll(keepingCapacity: true)
+                            }
+                            recordExceededLimit = true
+                        }
+                    }
+
+                    if delimPos < n {
+                        if !recordExceededLimit || truncateOversizedRecords {
+                            if !onToken(pending[...]) {
+                                stoppedEarly = true
+                                break
+                            }
+                        }
+                        pending.removeAll(keepingCapacity: true)
+                        recordExceededLimit = false
+                        pos = delimPos + 1
+                    } else {
                         break
                     }
                 }
-                if searchStart > 0 {
-                    pending.removeFirst(searchStart)
-                }
+
                 if stoppedEarly {
                     break
                 }
@@ -1598,7 +1817,9 @@ public final class HybridSearchEngine: SearchEngineProtocol, Sendable {
         }
 
         if !stoppedEarly && !pending.isEmpty && !registry.isCancelled(searchID) {
-            _ = onToken(pending[...])
+            if !recordExceededLimit || truncateOversizedRecords {
+                _ = onToken(pending[...])
+            }
         }
 
         if (stoppedEarly || registry.isCancelled(searchID)) && process.isRunning {

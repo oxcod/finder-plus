@@ -1160,6 +1160,13 @@ struct FinderPlusEngineTests {
         #expect(rootMounts.contains("/dev"))
         #expect(!rootMounts.contains("/"))
 
+        let homeLibrary = NSHomeDirectory() + "/Library"
+        let cloudStorage = homeLibrary + "/CloudStorage"
+        let libraryBoundaries = DarwinFolderSizeService.childMountPointPaths(under: homeLibrary)
+        #expect(libraryBoundaries.contains(cloudStorage))
+        let cloudStorageBoundaries = DarwinFolderSizeService.childMountPointPaths(under: cloudStorage)
+        #expect(!cloudStorageBoundaries.contains(cloudStorage))
+
         // Verify `parseMinimalRecordsFromBuffer` skips directories matching `excludedMountPaths`
         // Layout: length(4) + returned(20) + error(4) + nameRef(8 @ +28) + objType(4 @ +36) + name("Data\0" @ +40)
         var dirBuf = [UInt8](repeating: 0, count: 64)

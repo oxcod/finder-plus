@@ -268,11 +268,17 @@ public struct SearchQuery: Sendable, Hashable, Codable {
                 if spec.hasPrefix(">="), let b = parseByteLiteral(String(spec.dropFirst(2))) {
                     query.minSizeBytes = b
                 } else if spec.hasPrefix(">"), let b = parseByteLiteral(String(spec.dropFirst(1))) {
-                    query.minSizeBytes = b + 1
+                    let (nextMin, overflow) = b.addingReportingOverflow(1)
+                    if !overflow {
+                        query.minSizeBytes = nextMin
+                    }
                 } else if spec.hasPrefix("<="), let b = parseByteLiteral(String(spec.dropFirst(2))) {
                     query.maxSizeBytes = b
                 } else if spec.hasPrefix("<"), let b = parseByteLiteral(String(spec.dropFirst(1))) {
-                    query.maxSizeBytes = max(0, b - 1)
+                    let (prevMax, overflow) = b.subtractingReportingOverflow(1)
+                    if !overflow && prevMax >= 0 {
+                        query.maxSizeBytes = prevMax
+                    }
                 }
             } else if lower == "dm:today" {
                 query.modifiedAfter = Calendar.current.startOfDay(for: now)
@@ -286,21 +292,44 @@ public struct SearchQuery: Sendable, Hashable, Codable {
         return query
     }
 
-    private static func parseByteLiteral(_ spec: String) -> Int64? {
-        let multipliers: [(String, Double)] = [
-            ("tb", 1_000_000_000_000),
-            ("gb", 1_000_000_000),
-            ("mb", 1_000_000),
-            ("kb", 1_000),
-            ("b", 1)
-        ]
-        for (suffix, mult) in multipliers where spec.hasSuffix(suffix) {
-            let numStr = String(spec.dropLast(suffix.count))
-            if let v = Double(numStr) {
-                return Int64(v * mult)
-            }
+    static func parseByteLiteral(_ spec: String) -> Int64? {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("-"), !trimmed.hasPrefix("+") else {
+            return nil
         }
-        return Int64(spec)
+
+        let multipliers: [(suffix: String, intMult: Int64, doubleMult: Double)] = [
+            ("tb", 1_000_000_000_000, 1_000_000_000_000),
+            ("gb", 1_000_000_000, 1_000_000_000),
+            ("mb", 1_000_000, 1_000_000),
+            ("kb", 1_000, 1_000),
+            ("b", 1, 1)
+        ]
+
+        for (suffix, intMult, doubleMult) in multipliers where trimmed.hasSuffix(suffix) {
+            let numStr = String(trimmed.dropLast(suffix.count))
+            guard !numStr.isEmpty, !numStr.hasPrefix("-"), !numStr.hasPrefix("+") else {
+                return nil
+            }
+            if let exactInt = Int64(numStr) {
+                guard exactInt >= 0 else { return nil }
+                let (product, overflow) = exactInt.multipliedReportingOverflow(by: intMult)
+                return overflow ? nil : product
+            }
+            guard let value = Double(numStr), value.isFinite, value >= 0 else {
+                return nil
+            }
+            let scaled = value * doubleMult
+            guard scaled.isFinite, scaled >= 0 else {
+                return nil
+            }
+            return Int64(exactly: scaled.rounded(.towardZero))
+        }
+
+        guard let rawBytes = Int64(trimmed), rawBytes >= 0 else {
+            return nil
+        }
+        return rawBytes
     }
 }
 

@@ -18,43 +18,121 @@ private final class WalkCancellationToken: Sendable {
     }
 }
 
-// MARK: - Bounded Async Concurrency Gate
+// MARK: - Bounded Cancellation-Aware Async Concurrency Gate
 
-/// Lightweight actor semaphore capping concurrent recursive disk walks so file descriptors are never exhausted.
+/// Lightweight cancellation-aware actor semaphore capping concurrent recursive disk walks
+/// with O(1) amortized head-indexed dequeue (no `removeFirst()` array shifts).
 private actor WalkConcurrencyLimiter {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     private let maxConcurrent: Int
     private var activeCount: Int = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var queue: [Waiter?] = []
+    private var headIndex: Int = 0
+    private var indexByID: [UUID: Int] = [:]
 
     init(maxConcurrent: Int) {
         self.maxConcurrent = max(1, maxConcurrent)
     }
 
-    func acquire() async {
+    func acquire() async throws {
+        try Task.checkCancellation()
         if activeCount < maxConcurrent {
             activeCount += 1
             return
         }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let idx = queue.count
+                queue.append(Waiter(id: waiterID, continuation: continuation))
+                indexByID[waiterID] = idx
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let idx = indexByID.removeValue(forKey: id) else { return }
+        if let waiter = queue[idx] {
+            queue[idx] = nil
+            compactHeadIfNeeded()
+            waiter.continuation.resume(throwing: CancellationError())
         }
     }
 
     func release() {
-        if !waiters.isEmpty {
-            let next = waiters.removeFirst()
-            next.resume()
-        } else {
-            activeCount = max(0, activeCount - 1)
+        while headIndex < queue.count {
+            let maybeWaiter = queue[headIndex]
+            queue[headIndex] = nil
+            headIndex += 1
+            if let waiter = maybeWaiter {
+                indexByID.removeValue(forKey: waiter.id)
+                compactHeadIfNeeded()
+                waiter.continuation.resume()
+                return
+            }
         }
+        compactHeadIfNeeded()
+        activeCount = max(0, activeCount - 1)
+    }
+
+    private func compactHeadIfNeeded() {
+        while headIndex < queue.count && queue[headIndex] == nil {
+            headIndex += 1
+        }
+        if headIndex >= queue.count {
+            queue.removeAll(keepingCapacity: true)
+            headIndex = 0
+        } else if headIndex >= 64 && headIndex * 2 >= queue.count {
+            let remaining = Array(queue[headIndex...])
+            queue = remaining
+            headIndex = 0
+            indexByID.removeAll(keepingCapacity: true)
+            for (i, entry) in queue.enumerated() {
+                if let entry {
+                    indexByID[entry.id] = i
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Internal Test Seam for Syscall Fault Injection & Concurrency Observation
+
+struct FolderSizeWalkHooks: Sendable {
+    var onOpenDirectory: (@Sendable (_ path: String, _ isRoot: Bool) -> Int32?)?
+    var onBulkReadError: (@Sendable (_ path: String, _ isRoot: Bool, _ iteration: Int) -> Int32?)?
+    var onWalkEntered: (@Sendable (_ rootPath: String) -> Void)?
+    var onWalkExited: (@Sendable (_ rootPath: String) -> Void)?
+
+    init(
+        onOpenDirectory: (@Sendable (_ path: String, _ isRoot: Bool) -> Int32?)? = nil,
+        onBulkReadError: (@Sendable (_ path: String, _ isRoot: Bool, _ iteration: Int) -> Int32?)? = nil,
+        onWalkEntered: (@Sendable (_ rootPath: String) -> Void)? = nil,
+        onWalkExited: (@Sendable (_ rootPath: String) -> Void)? = nil
+    ) {
+        self.onOpenDirectory = onOpenDirectory
+        self.onBulkReadError = onBulkReadError
+        self.onWalkEntered = onWalkEntered
+        self.onWalkExited = onWalkExited
     }
 }
 
 // MARK: - DarwinFolderSizeService
 
 /// Actor-backed recursive `getattrlistbulk` folder sizer with a 4,096-entry LRU cache,
-/// per-subscriber reference-counted in-flight deduplication, invalidation generation tokens,
-/// strict root & nested symlink non-traversal, and proportional sibling streaming.
+/// per-subscriber reference-counted in-flight deduplication, subscriber-safe force-refresh migration,
+/// bounded fixed-window streaming concurrency, FD-pinned `openat(..., O_DIRECTORY | O_NOFOLLOW)`
+/// cycle/symlink-safe traversal, partial I/O tracking, and O(N) sibling proportion reconciliation.
 public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     public static let defaultMaxCacheEntries = 4_096
     private static let progressReportFileInterval = 4_096
@@ -79,6 +157,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     private struct InFlightJob {
         let id: UUID
         let startGeneration: UInt64
+        let walkExclusions: Set<String>
         let cancelToken: WalkCancellationToken
         let task: Task<FolderSizeInfo, Error>
         var subscribers: Set<UUID>
@@ -87,11 +166,25 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         var lastFileCount: Int = 0
     }
 
+    private struct SupersededRedirect {
+        let targetJobID: UUID
+        let targetTask: Task<FolderSizeInfo, Error>
+        var pendingWaiters: Int
+    }
+
+    private struct VisitedDirectoryID: Hashable, Sendable {
+        let dev: Int32
+        let ino: UInt64
+    }
+
     private let maxCacheEntries: Int
+    private let maxConcurrentWalks: Int
     private let limiter: WalkConcurrencyLimiter
+    private let walkHooks: FolderSizeWalkHooks?
     private var cache: [URL: CacheEntry] = [:]
     private var accessCounter: UInt64 = 0
     private var inFlight: [URL: InFlightJob] = [:]
+    private var supersededRedirects: [UUID: SupersededRedirect] = [:]
     private var excludedDirectoryNames: Set<String>
 
     private var currentGeneration: UInt64 = 0
@@ -102,8 +195,25 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         maxConcurrentWalks: Int = 6,
         excludedDirectoryNames: Set<String> = Set(AppSettings.defaultExcludedDirectoryNames)
     ) {
+        let boundedConcurrency = max(1, maxConcurrentWalks)
         self.maxCacheEntries = max(16, maxCacheEntries)
-        self.limiter = WalkConcurrencyLimiter(maxConcurrent: maxConcurrentWalks)
+        self.maxConcurrentWalks = boundedConcurrency
+        self.limiter = WalkConcurrencyLimiter(maxConcurrent: boundedConcurrency)
+        self.walkHooks = nil
+        self.excludedDirectoryNames = Self.normalizeExcludedDirectoryNames(excludedDirectoryNames)
+    }
+
+    init(
+        maxCacheEntries: Int = DarwinFolderSizeService.defaultMaxCacheEntries,
+        maxConcurrentWalks: Int = 6,
+        excludedDirectoryNames: Set<String> = Set(AppSettings.defaultExcludedDirectoryNames),
+        walkHooks: FolderSizeWalkHooks?
+    ) {
+        let boundedConcurrency = max(1, maxConcurrentWalks)
+        self.maxCacheEntries = max(16, maxCacheEntries)
+        self.maxConcurrentWalks = boundedConcurrency
+        self.limiter = WalkConcurrencyLimiter(maxConcurrent: boundedConcurrency)
+        self.walkHooks = walkHooks
         self.excludedDirectoryNames = Self.normalizeExcludedDirectoryNames(excludedDirectoryNames)
     }
 
@@ -323,8 +433,16 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             case completed(URL, Result<FolderSizeInfo, Error>)
         }
 
+        // Fixed-concurrency sliding window: keep at most `maxConcurrentWalks` child tasks active
+        // in the TaskGroup instead of allocating N upfront tasks/continuations for huge directories.
+        let windowSize = min(maxConcurrentWalks, pendingURLs.count)
+        var nextPendingIndex = 0
+
         await withTaskGroup(of: BatchEvent.self) { group in
-            for rawURL in pendingURLs {
+            func enqueueNextIfAvailable() {
+                guard !Task.isCancelled, nextPendingIndex < pendingURLs.count else { return }
+                let rawURL = pendingURLs[nextPendingIndex]
+                nextPendingIndex += 1
                 group.addTask {
                     do {
                         let info = try await self.calculateInternal(
@@ -342,12 +460,18 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                 }
             }
 
+            for _ in 0..<windowSize {
+                enqueueNextIfAvailable()
+            }
+
             for await event in group {
-                if Task.isCancelled { break }
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
                 switch event {
                 case .completed(let rawURL, .success(let info)):
-                    let maxIncreased = info.logicalBytes > runningMaxBytes
-                    if maxIncreased {
+                    if info.logicalBytes > runningMaxBytes {
                         runningMaxBytes = info.logicalBytes
                     }
                     let effectiveMax = max(runningMaxBytes, info.logicalBytes)
@@ -356,26 +480,30 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                         emittedProportions[rawURL] = prop
                     }
                     continuation.yield((rawURL, newState))
-
-                    if maxIncreased {
-                        for prior in completedInfos {
-                            let updated = FolderSizeState.ready(from: prior.info, maxSiblingBytes: runningMaxBytes)
-                            if case .ready(_, _, _, _, let newProp) = updated {
-                                let oldProp = emittedProportions[prior.url] ?? -1.0
-                                if abs(newProp - oldProp) > 1e-9 {
-                                    emittedProportions[prior.url] = newProp
-                                    continuation.yield((prior.url, updated))
-                                }
-                            }
-                        }
-                    }
                     completedInfos.append((rawURL, info))
 
                 case .completed(let rawURL, .failure(let error)):
                     if error is CancellationError || (error as? FinderPlusError) == .operationCancelled {
-                        continue
+                        // Do not surface cancellation as `.failed`
+                    } else {
+                        continuation.yield((rawURL, .failed(error.localizedDescription)))
                     }
-                    continuation.yield((rawURL, .failed(error.localizedDescription)))
+                }
+
+                enqueueNextIfAvailable()
+            }
+        }
+
+        // Single O(N) final proportion reconciliation pass at batch completion (eliminates O(N^2) re-broadcast storm).
+        if !Task.isCancelled && runningMaxBytes > 0 {
+            for prior in completedInfos {
+                let updated = FolderSizeState.ready(from: prior.info, maxSiblingBytes: runningMaxBytes)
+                if case .ready(_, _, _, _, let newProp) = updated {
+                    let oldProp = emittedProportions[prior.url] ?? -1.0
+                    if abs(newProp - oldProp) > 1e-9 {
+                        emittedProportions[prior.url] = newProp
+                        continuation.yield((prior.url, updated))
+                    }
                 }
             }
         }
@@ -411,7 +539,17 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             return hit.info
         }
 
-        if !forceRefresh, var existing = inFlight[key] {
+        // When `forceRefresh == true` AND the root URL itself is in `excludedDirectoryNames`
+        // (explicit user Get Info on `node_modules`), walk that root without self-exclusion.
+        let walkExclusions: Set<String> = (forceRefresh && rootIsExcluded) ? [] : excludedDirectoryNames
+        let shouldCacheResult = !(forceRefresh && rootIsExcluded)
+
+        // Reuse an active in-flight job whenever:
+        // - `!forceRefresh`, OR
+        // - `forceRefresh == true` and the active walk is ALREADY running for the current generation
+        //   with identical exclusions (prevents cancelling other subscribers unnecessarily).
+        if var existing = inFlight[key],
+           (!forceRefresh || (existing.startGeneration == currentGeneration && existing.walkExclusions == walkExclusions)) {
             existing.subscribers.insert(subscriberID)
             if let progressHandler {
                 existing.progressListeners[subscriberID] = progressHandler
@@ -420,52 +558,51 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             let existingTask = existing.task
             inFlight[key] = existing
 
-            defer {
-                detachSubscriberOnCompletion(key: key, jobID: existingID, subscriberID: subscriberID)
-            }
-            return try await withTaskCancellationHandler {
-                try await existingTask.value
-            } onCancel: {
-                Task {
-                    await self.handleSubscriberCancelled(
-                        key: key,
-                        jobID: existingID,
-                        subscriberID: subscriberID
-                    )
-                }
-            }
+            return try await awaitJobFollowingSupersedes(
+                key: key,
+                initialJobID: existingID,
+                initialTask: existingTask,
+                subscriberID: subscriberID,
+                isOwner: false,
+                startGeneration: existing.startGeneration,
+                shouldCache: shouldCacheResult
+            )
         }
 
-        if forceRefresh, let oldJob = inFlight.removeValue(forKey: key) {
-            oldJob.cancelToken.cancel()
-            oldJob.task.cancel()
-        }
+        let supersededOldJob: InFlightJob? = forceRefresh ? inFlight.removeValue(forKey: key) : nil
 
         let jobID = UUID()
         let startGen = currentGeneration
         let cancelToken = WalkCancellationToken()
-        // When `forceRefresh == true` AND the root URL itself is in `excludedDirectoryNames`
-        // (explicit user Get Info on `node_modules`), walk that root without self-exclusion.
-        let walkExclusions: Set<String> = (forceRefresh && rootIsExcluded) ? [] : excludedDirectoryNames
-        let shouldCacheResult = !(forceRefresh && rootIsExcluded)
-        var listeners: [UUID: @Sendable (Int64, Int) -> Void] = [:]
+        var mergedSubscribers: Set<UUID> = supersededOldJob?.subscribers ?? []
+        mergedSubscribers.insert(subscriberID)
+        var listeners: [UUID: @Sendable (Int64, Int) -> Void] = supersededOldJob?.progressListeners ?? [:]
         if let progressHandler {
             listeners[subscriberID] = progressHandler
         }
 
         let limiter = self.limiter
+        let hooks = self.walkHooks
         let task = Task<FolderSizeInfo, Error> { [weak self] in
-            await limiter.acquire()
+            try await limiter.acquire()
             defer {
                 Task { await limiter.release() }
             }
+            if Task.isCancelled || cancelToken.isCancelled {
+                throw FinderPlusError.operationCancelled
+            }
             return try await withCheckedThrowingContinuation { continuation in
                 Self.walkQueue.async { [weak self] in
+                    if cancelToken.isCancelled {
+                        continuation.resume(throwing: FinderPlusError.operationCancelled)
+                        return
+                    }
                     do {
                         let result = try Self.walkFolderSizeSync(
                             at: key,
                             excludedDirectoryNames: walkExclusions,
-                            cancelToken: cancelToken
+                            cancelToken: cancelToken,
+                            hooks: hooks
                         ) { partialBytes, files in
                             guard let self else { return }
                             Task {
@@ -488,39 +625,127 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         inFlight[key] = InFlightJob(
             id: jobID,
             startGeneration: startGen,
+            walkExclusions: walkExclusions,
             cancelToken: cancelToken,
             task: task,
-            subscribers: [subscriberID],
+            subscribers: mergedSubscribers,
             progressListeners: listeners
         )
 
-        do {
-            let info = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                Task {
-                    await self.handleSubscriberCancelled(
+        // If `forceRefresh` superseded an older in-flight job, migrate its subscribers to the
+        // replacement task before cancelling the stale walk so they never remain stuck in `.calculating`.
+        if let oldJob = supersededOldJob {
+            if !oldJob.subscribers.isEmpty {
+                supersededRedirects[oldJob.id] = SupersededRedirect(
+                    targetJobID: jobID,
+                    targetTask: task,
+                    pendingWaiters: oldJob.subscribers.count
+                )
+                if supersededRedirects.count > 256 {
+                    let excess = supersededRedirects.count - 128
+                    for staleID in supersededRedirects.keys.prefix(excess) {
+                        supersededRedirects.removeValue(forKey: staleID)
+                    }
+                }
+            }
+            oldJob.cancelToken.cancel()
+            oldJob.task.cancel()
+        }
+
+        return try await awaitJobFollowingSupersedes(
+            key: key,
+            initialJobID: jobID,
+            initialTask: task,
+            subscriberID: subscriberID,
+            isOwner: true,
+            startGeneration: startGen,
+            shouldCache: shouldCacheResult
+        )
+    }
+
+    private func awaitJobFollowingSupersedes(
+        key: URL,
+        initialJobID: UUID,
+        initialTask: Task<FolderSizeInfo, Error>,
+        subscriberID: UUID,
+        isOwner initialIsOwner: Bool,
+        startGeneration: UInt64,
+        shouldCache: Bool
+    ) async throws -> FolderSizeInfo {
+        var currentJobID = initialJobID
+        var currentTask = initialTask
+        var isOwner = initialIsOwner
+
+        while true {
+            let observedJobID = currentJobID
+            do {
+                let info = try await withTaskCancellationHandler {
+                    try await currentTask.value
+                } onCancel: {
+                    Task {
+                        await self.handleSubscriberCancelled(
+                            key: key,
+                            jobID: observedJobID,
+                            subscriberID: subscriberID
+                        )
+                    }
+                }
+
+                if isOwner {
+                    finishJobSuccess(
                         key: key,
-                        jobID: jobID,
+                        jobID: currentJobID,
+                        startGeneration: startGeneration,
+                        info: info,
+                        shouldCache: shouldCache
+                    )
+                }
+                // If this job was superseded just before it finished naturally, ensure this subscriber
+                // is also detached from any replacement job and decrement any unused redirect slot.
+                detachSubscriberOnCompletion(
+                    key: key,
+                    jobID: currentJobID,
+                    subscriberID: subscriberID
+                )
+                _ = consumeSupersededRedirect(for: currentJobID)
+                return info
+            } catch {
+                let isCancelError = (error is CancellationError)
+                    || ((error as? FinderPlusError) == .operationCancelled)
+                if !Task.isCancelled, isCancelError, let redirect = consumeSupersededRedirect(for: currentJobID) {
+                    currentJobID = redirect.targetJobID
+                    currentTask = redirect.targetTask
+                    isOwner = false
+                    continue
+                }
+
+                if isOwner {
+                    finishJobFailure(key: key, jobID: currentJobID)
+                } else {
+                    detachSubscriberOnCompletion(
+                        key: key,
+                        jobID: currentJobID,
                         subscriberID: subscriberID
                     )
                 }
+                if error is CancellationError {
+                    throw FinderPlusError.operationCancelled
+                }
+                throw error
             }
-            finishJobSuccess(
-                key: key,
-                jobID: jobID,
-                startGeneration: startGen,
-                info: info,
-                shouldCache: shouldCacheResult
-            )
-            return info
-        } catch {
-            finishJobFailure(key: key, jobID: jobID)
-            if error is CancellationError {
-                throw FinderPlusError.operationCancelled
-            }
-            throw error
         }
+    }
+
+    private func consumeSupersededRedirect(for oldJobID: UUID) -> (targetJobID: UUID, targetTask: Task<FolderSizeInfo, Error>)? {
+        guard var redirect = supersededRedirects[oldJobID] else { return nil }
+        let result = (redirect.targetJobID, redirect.targetTask)
+        redirect.pendingWaiters -= 1
+        if redirect.pendingWaiters <= 0 {
+            supersededRedirects.removeValue(forKey: oldJobID)
+        } else {
+            supersededRedirects[oldJobID] = redirect
+        }
+        return result
     }
 
     private func broadcastProgress(key: URL, jobID: UUID, partialBytes: Int64, fileCount: Int) {
@@ -535,14 +760,14 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     }
 
     private func detachSubscriberOnCompletion(key: URL, jobID: UUID, subscriberID: UUID) {
-        guard var job = inFlight[key], job.id == jobID else { return }
+        guard var job = inFlight[key], (job.id == jobID || job.subscribers.contains(subscriberID)) else { return }
         job.subscribers.remove(subscriberID)
         job.progressListeners.removeValue(forKey: subscriberID)
         inFlight[key] = job
     }
 
     private func handleSubscriberCancelled(key: URL, jobID: UUID, subscriberID: UUID) {
-        guard var job = inFlight[key], job.id == jobID else { return }
+        guard var job = inFlight[key], (job.id == jobID || job.subscribers.contains(subscriberID)) else { return }
         job.subscribers.remove(subscriberID)
         job.progressListeners.removeValue(forKey: subscriberID)
         // Only cancel the underlying disk walk when the LAST active subscriber departs!
@@ -567,7 +792,8 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             return
         }
         inFlight.removeValue(forKey: key)
-        guard shouldCache else { return }
+        // NEVER store partial I/O-errored results into the permanent full LRU cache as complete!
+        guard shouldCache, !info.isPartial else { return }
 
         // Verify no invalidation stamp after `startGeneration` affected `key`
         let keyPath = key.path
@@ -617,10 +843,13 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
 
     // MARK: - Thread-Safe Child Mount-Point Boundary Discovery (`getfsstat`)
 
-    /// Returns all currently mounted filesystem paths that are strict descendants of `rootPath`,
-    /// preventing recursive folder walks from crossing volume boundaries (such as `/System/Volumes/Data`,
-    /// `/System/Volumes/VM`, `/Volumes/*`, `/dev`, or autofs/network mounts).
-    static func childMountPointPaths(under rootPath: String) -> Set<String> {
+    /// Returns all currently mounted filesystem paths (plus `~/Library/CloudStorage`) that are
+    /// strict descendants of `rootPath`, preventing recursive folder walks from crossing volume
+    /// or FileProvider boundaries. CloudStorage is registered INDEPENDENTLY of `getfsstat` succeeding.
+    static func childMountPointPaths(
+        under rootPath: String,
+        mountPathsProvider: (() -> [String]?)? = nil
+    ) -> Set<String> {
         let normalizedRoot = normalizeMountPath(rootPath)
         let rootPrefix = normalizedRoot == "/" ? "/" : (normalizedRoot + "/")
 
@@ -635,6 +864,42 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         }()
         let canonicalPrefix = canonicalRoot == "/" ? "/" : (canonicalRoot + "/")
 
+        var excluded: Set<String> = []
+        let registerDescendantBoundary: (String) -> Void = { rawBoundary in
+            let boundary = normalizeMountPath(rawBoundary)
+            if boundary != normalizedRoot && boundary.hasPrefix(rootPrefix) {
+                excluded.insert(boundary)
+            }
+            if canonicalRoot != normalizedRoot,
+               boundary != canonicalRoot,
+               boundary.hasPrefix(canonicalPrefix) {
+                let rel = String(boundary.dropFirst(canonicalPrefix.count))
+                excluded.insert(rootPrefix + rel)
+            }
+        }
+
+        // macOS FileProvider cloud drives under `~/Library/CloudStorage` are virtual domains that
+        // do not appear as traditional `getfsstat` mount points, yet recursive `getattrlistbulk`
+        // walks into disconnected providers can stall for 15s+ with `ETIMEDOUT`. Register this
+        // boundary unconditionally BEFORE querying `getfsstat` so `getfsstat` failure never drops it.
+        let cloudStoragePath = normalizeMountPath(NSHomeDirectory() + "/Library/CloudStorage")
+        registerDescendantBoundary(cloudStoragePath)
+
+        let rawMounts: [String]
+        if let mountPathsProvider {
+            rawMounts = mountPathsProvider() ?? []
+        } else {
+            rawMounts = Self.queryMountedFilesystemPaths()
+        }
+
+        for mntPath in rawMounts {
+            registerDescendantBoundary(mntPath)
+        }
+
+        return excluded
+    }
+
+    private static func queryMountedFilesystemPaths() -> [String] {
         let count = Darwin.getfsstat(nil, 0, MNT_NOWAIT)
         guard count > 0 else { return [] }
 
@@ -646,24 +911,17 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         }
         guard fetched > 0 else { return [] }
 
-        var excluded: Set<String> = []
+        var mounts: [String] = []
+        mounts.reserveCapacity(Int(fetched))
         for idx in 0..<Int(fetched) {
             let mntPath: String = withUnsafePointer(to: stats[idx].f_mntonname) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStr in
-                    normalizeMountPath(String(cString: cStr))
+                    String(cString: cStr)
                 }
             }
-            if mntPath != normalizedRoot && mntPath.hasPrefix(rootPrefix) {
-                excluded.insert(mntPath)
-            }
-            if canonicalRoot != normalizedRoot,
-               mntPath != canonicalRoot,
-               mntPath.hasPrefix(canonicalPrefix) {
-                let rel = String(mntPath.dropFirst(canonicalPrefix.count))
-                excluded.insert(rootPrefix + rel)
-            }
+            mounts.append(mntPath)
         }
-        return excluded
+        return mounts
     }
 
     private static func normalizeMountPath(_ raw: String) -> String {
@@ -675,12 +933,19 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         return trimmed
     }
 
-    // MARK: - Minimal `getattrlistbulk` Iterative Tree Walker (Max 1 FD Open at Any Instant!)
+    // MARK: - FD-Pinned `openat(..., O_DIRECTORY | O_NOFOLLOW)` + `getattrlistbulk` Tree Walker
+
+    private struct DirectoryFrame {
+        let fd: Int32
+        let path: String
+        var pendingChildNames: [String]
+    }
 
     private static func walkFolderSizeSync(
         at rootURL: URL,
         excludedDirectoryNames: Set<String> = [],
         cancelToken: WalkCancellationToken,
+        hooks: FolderSizeWalkHooks? = nil,
         onProgress: (Int64, Int) -> Void
     ) throws -> FolderSizeInfo {
         if cancelToken.isCancelled {
@@ -688,6 +953,10 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         }
 
         let rootPath = rootURL.path
+        hooks?.onWalkEntered?(rootPath)
+        defer {
+            hooks?.onWalkExited?(rootPath)
+        }
 
         // Strict `lstat` check on root URL: NEVER traverse root directory symlinks!
         var rootStat = Darwin.stat()
@@ -706,6 +975,40 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                 fileCount: 1,
                 directoryCount: 0
             )
+        }
+
+        // Open root FD with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and verify via `fstat`
+        if let injectedRootOpenErr = hooks?.onOpenDirectory?(rootPath, true) {
+            throw DarwinDirectoryScanner.mapErrno(injectedRootOpenErr, for: rootURL)
+        }
+        var rootFD = rootPath.withCString { cPath in
+            Darwin.open(cPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        if rootFD < 0 {
+            let err = Darwin.errno
+            if err == ELOOP {
+                return FolderSizeInfo(logicalBytes: 0, allocatedBytes: 0, fileCount: 0, directoryCount: 0)
+            }
+            throw DarwinDirectoryScanner.mapErrno(err, for: rootURL)
+        }
+        defer {
+            if rootFD >= 0 {
+                _ = Darwin.close(rootFD)
+            }
+        }
+
+        var rootFstat = Darwin.stat()
+        if Darwin.fstat(rootFD, &rootFstat) != 0 {
+            throw DarwinDirectoryScanner.mapErrno(Darwin.errno, for: rootURL)
+        }
+        guard (rootFstat.st_mode & S_IFMT) == S_IFDIR else {
+            return FolderSizeInfo(logicalBytes: 0, allocatedBytes: 0, fileCount: 0, directoryCount: 0)
+        }
+
+        var visitedDirectories: Set<VisitedDirectoryID> = []
+        visitedDirectories.reserveCapacity(64)
+        if rootFstat.st_ino != 0 {
+            visitedDirectories.insert(VisitedDirectoryID(dev: rootFstat.st_dev, ino: rootFstat.st_ino))
         }
 
         let excludedMountPaths = childMountPointPaths(under: rootPath)
@@ -731,6 +1034,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         var totalAllocatedBytes: Int64 = 0
         var totalFiles = 0
         var totalDirectories = 0
+        var skippedSubdirectoryCount = 0
         var nextProgressThreshold = progressReportFileInterval
         var lastProgressEmitNs: UInt64 = 0
 
@@ -742,38 +1046,139 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             }
         }
 
-        var stack: [String] = [rootPath]
-        stack.reserveCapacity(64)
-        var isRootIteration = true
+        var frameStack: [DirectoryFrame] = []
+        frameStack.reserveCapacity(32)
+        defer {
+            for frame in frameStack {
+                _ = Darwin.close(frame.fd)
+            }
+        }
 
-        while let currentDir = stack.popLast() {
+        // Scan root directory on its verified open FD first
+        let rootChildNames = try scanSingleDirectoryForSizing(
+            fd: rootFD,
+            directoryPath: rootPath,
+            isRoot: true,
+            excludedDirectoryNames: excludedDirectoryNames,
+            excludedMountPaths: excludedMountPaths,
+            attrList: &attrList,
+            buffer: buffer,
+            bufferSize: bufferSize,
+            cancelToken: cancelToken,
+            hooks: hooks,
+            totalLogicalBytes: &totalLogicalBytes,
+            totalAllocatedBytes: &totalAllocatedBytes,
+            totalFiles: &totalFiles,
+            totalDirectories: &totalDirectories,
+            skippedSubdirectoryCount: &skippedSubdirectoryCount,
+            nextProgressThreshold: &nextProgressThreshold,
+            onProgress: throttledProgress
+        )
+
+        if !rootChildNames.isEmpty {
+            frameStack.append(DirectoryFrame(fd: rootFD, path: rootPath, pendingChildNames: rootChildNames))
+            rootFD = -1 // Ownership transferred to `frameStack`
+        }
+
+        // Iterative DFS using verified parent directory FDs + `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+        // + tail-call FD closing when a parent frame's last child is popped.
+        while !frameStack.isEmpty {
             if cancelToken.isCancelled {
                 throw FinderPlusError.operationCancelled
             }
 
-            let isRoot = isRootIteration
-            isRootIteration = false
+            let topIdx = frameStack.count - 1
+            let childName = frameStack[topIdx].pendingChildNames.removeLast()
+            let parentFD = frameStack[topIdx].fd
+            let parentPath = frameStack[topIdx].path
+            let parentPrefix = parentPath.hasSuffix("/") ? parentPath : (parentPath + "/")
+            let childPath = parentPrefix + childName
 
-            // Scoped single-directory scan guarantees `defer { Darwin.close(fd) }` runs before descending!
-            let subdirs = try scanSingleDirectoryForSizing(
-                directoryPath: currentDir,
-                isRoot: isRoot,
+            let injectedOpenErr = hooks?.onOpenDirectory?(childPath, false)
+            var childFD: Int32
+            let openErr: Int32
+            if let injectedOpenErr {
+                childFD = -1
+                openErr = injectedOpenErr
+            } else {
+                childFD = childName.withCString { cName in
+                    Darwin.openat(parentFD, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                }
+                openErr = childFD < 0 ? Darwin.errno : 0
+            }
+
+            // Close parent FD immediately once its final child has been opened (minimizes open FD count)
+            if frameStack[topIdx].pendingChildNames.isEmpty {
+                _ = Darwin.close(parentFD)
+                frameStack.removeLast()
+            }
+
+            if childFD < 0 {
+                if isSkippableSubdirectoryErrno(openErr) {
+                    skippedSubdirectoryCount += 1
+                    continue
+                }
+                throw DarwinDirectoryScanner.mapErrno(
+                    openErr,
+                    for: URL(fileURLWithPath: childPath, isDirectory: true)
+                )
+            }
+
+            defer {
+                if childFD >= 0 {
+                    _ = Darwin.close(childFD)
+                }
+            }
+
+            var childStat = Darwin.stat()
+            if Darwin.fstat(childFD, &childStat) != 0 {
+                let err = Darwin.errno
+                if isSkippableSubdirectoryErrno(err) {
+                    skippedSubdirectoryCount += 1
+                    continue
+                }
+                throw DarwinDirectoryScanner.mapErrno(
+                    err,
+                    for: URL(fileURLWithPath: childPath, isDirectory: true)
+                )
+            }
+
+            guard (childStat.st_mode & S_IFMT) == S_IFDIR else {
+                skippedSubdirectoryCount += 1
+                continue
+            }
+
+            if childStat.st_ino != 0 {
+                let dirID = VisitedDirectoryID(dev: childStat.st_dev, ino: childStat.st_ino)
+                if !visitedDirectories.insert(dirID).inserted {
+                    // Already visited directory (cycle or bind/hardlink duplicate): skip safely
+                    continue
+                }
+            }
+
+            let grandChildNames = try scanSingleDirectoryForSizing(
+                fd: childFD,
+                directoryPath: childPath,
+                isRoot: false,
                 excludedDirectoryNames: excludedDirectoryNames,
                 excludedMountPaths: excludedMountPaths,
                 attrList: &attrList,
                 buffer: buffer,
                 bufferSize: bufferSize,
                 cancelToken: cancelToken,
+                hooks: hooks,
                 totalLogicalBytes: &totalLogicalBytes,
                 totalAllocatedBytes: &totalAllocatedBytes,
                 totalFiles: &totalFiles,
                 totalDirectories: &totalDirectories,
+                skippedSubdirectoryCount: &skippedSubdirectoryCount,
                 nextProgressThreshold: &nextProgressThreshold,
                 onProgress: throttledProgress
             )
 
-            if !subdirs.isEmpty {
-                stack.append(contentsOf: subdirs)
+            if !grandChildNames.isEmpty {
+                frameStack.append(DirectoryFrame(fd: childFD, path: childPath, pendingChildNames: grandChildNames))
+                childFD = -1 // Ownership transferred to `frameStack`
             }
         }
 
@@ -781,13 +1186,26 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             logicalBytes: totalLogicalBytes,
             allocatedBytes: totalAllocatedBytes,
             fileCount: totalFiles,
-            directoryCount: totalDirectories
+            directoryCount: totalDirectories,
+            isPartial: skippedSubdirectoryCount > 0,
+            skippedSubdirectoryCount: skippedSubdirectoryCount
         )
     }
 
-    /// Opens a single directory FD with `defer { Darwin.close(fd) }`, reads all packed records,
-    /// propagates any non-`EINTR` `getattrlistbulk < 0` I/O failure, and returns immediate child directories.
+    static func isSkippableSubdirectoryErrno(_ err: Int32) -> Bool {
+        switch err {
+        case ENOENT, EACCES, EPERM, ENOTDIR, ELOOP, ETIMEDOUT, EIO, ENXIO, ENOTSUP, EOPNOTSUPP, ESTALE, ECANCELED, ENAMETOOLONG:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Reads all packed `getattrlistbulk` records from an already-opened, verified directory FD,
+    /// propagates root-level I/O failures while tolerating unreadable/disconnected descendant subdirectories
+    /// (incrementing `skippedSubdirectoryCount`), and returns immediate child directory names.
     private static func scanSingleDirectoryForSizing(
+        fd: Int32,
         directoryPath: String,
         isRoot: Bool,
         excludedDirectoryNames: Set<String>,
@@ -796,60 +1214,64 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         buffer: UnsafeMutableRawPointer,
         bufferSize: Int,
         cancelToken: WalkCancellationToken,
+        hooks: FolderSizeWalkHooks?,
         totalLogicalBytes: inout Int64,
         totalAllocatedBytes: inout Int64,
         totalFiles: inout Int,
         totalDirectories: inout Int,
+        skippedSubdirectoryCount: inout Int,
         nextProgressThreshold: inout Int,
         onProgress: (Int64, Int) -> Void
     ) throws -> [String] {
-        let dirURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
-        let fd = directoryPath.withCString { cPath in
-            Darwin.open(cPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        }
-        if fd < 0 {
-            let err = Darwin.errno
-            if isRoot {
-                throw DarwinDirectoryScanner.mapErrno(err, for: dirURL)
-            }
-            // If a child directory vanished mid-scan (`ENOENT`), skip it; propagate real I/O errors
-            if err == ENOENT || err == EACCES || err == EPERM {
-                return []
-            }
-            throw DarwinDirectoryScanner.mapErrno(err, for: dirURL)
-        }
-        defer {
-            _ = Darwin.close(fd)
-        }
-
         let dirPrefix = directoryPath.hasSuffix("/") ? directoryPath : (directoryPath + "/")
         let options = UInt64(FSOPT_PACK_INVAL_ATTRS)
-        var discoveredSubdirs: [String] = []
+        var discoveredChildNames: [String] = []
+        var iteration = 0
 
         while true {
             if cancelToken.isCancelled {
                 throw FinderPlusError.operationCancelled
             }
 
-            let count = Darwin.getattrlistbulk(fd, &attrList, buffer, bufferSize, options)
+            let count: Int32
+            let bulkErr: Int32
+            if let injectedBulkErr = hooks?.onBulkReadError?(directoryPath, isRoot, iteration) {
+                count = -1
+                bulkErr = injectedBulkErr
+            } else {
+                count = Darwin.getattrlistbulk(fd, &attrList, buffer, bufferSize, options)
+                bulkErr = count < 0 ? Darwin.errno : 0
+            }
+            iteration += 1
+
             if count < 0 {
-                let err = Darwin.errno
-                if err == EINTR { continue }
-                // Propagate non-EINTR `getattrlistbulk < 0` errors so partial totals are NEVER cached as `.ready`!
-                throw DarwinDirectoryScanner.mapErrno(err, for: dirURL)
+                if bulkErr == EINTR { continue }
+                if !isRoot && isSkippableSubdirectoryErrno(bulkErr) {
+                    // Record partial completeness so caller knows a descendant failed and LRU
+                    // never caches this incomplete total as complete.
+                    skippedSubdirectoryCount += 1
+                    break
+                }
+                // Propagate root-level (or non-skippable) `getattrlistbulk < 0` errors;
+                // URL is constructed lazily ONLY on this error branch.
+                throw DarwinDirectoryScanner.mapErrno(
+                    bulkErr,
+                    for: URL(fileURLWithPath: directoryPath, isDirectory: true)
+                )
             }
             if count == 0 {
                 break
             }
 
-            parseMinimalRecordsFromBuffer(
+            parseMinimalRecordsCore(
                 buffer: UnsafeRawPointer(buffer),
                 bufferByteLength: bufferSize,
                 entryCount: Int(count),
                 dirPrefix: dirPrefix,
                 excludedDirectoryNames: excludedDirectoryNames,
                 excludedMountPaths: excludedMountPaths,
-                discoveredSubdirs: &discoveredSubdirs,
+                storeFullPath: false,
+                discoveredSubdirs: &discoveredChildNames,
                 totalLogicalBytes: &totalLogicalBytes,
                 totalAllocatedBytes: &totalAllocatedBytes,
                 totalFiles: &totalFiles,
@@ -859,7 +1281,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             )
         }
 
-        return discoveredSubdirs
+        return discoveredChildNames
     }
 
     // MARK: - Bounds-Hardened Minimal `getattrlistbulk` Record Parser
@@ -871,6 +1293,40 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         dirPrefix: String,
         excludedDirectoryNames: Set<String> = [],
         excludedMountPaths: Set<String> = [],
+        discoveredSubdirs: inout [String],
+        totalLogicalBytes: inout Int64,
+        totalAllocatedBytes: inout Int64,
+        totalFiles: inout Int,
+        totalDirectories: inout Int,
+        nextProgressThreshold: inout Int,
+        onProgress: (Int64, Int) -> Void
+    ) {
+        parseMinimalRecordsCore(
+            buffer: buffer,
+            bufferByteLength: bufferByteLength,
+            entryCount: entryCount,
+            dirPrefix: dirPrefix,
+            excludedDirectoryNames: excludedDirectoryNames,
+            excludedMountPaths: excludedMountPaths,
+            storeFullPath: true,
+            discoveredSubdirs: &discoveredSubdirs,
+            totalLogicalBytes: &totalLogicalBytes,
+            totalAllocatedBytes: &totalAllocatedBytes,
+            totalFiles: &totalFiles,
+            totalDirectories: &totalDirectories,
+            nextProgressThreshold: &nextProgressThreshold,
+            onProgress: onProgress
+        )
+    }
+
+    private static func parseMinimalRecordsCore(
+        buffer: UnsafeRawPointer,
+        bufferByteLength: Int,
+        entryCount: Int,
+        dirPrefix: String,
+        excludedDirectoryNames: Set<String>,
+        excludedMountPaths: Set<String>,
+        storeFullPath: Bool,
         discoveredSubdirs: inout [String],
         totalLogicalBytes: inout Int64,
         totalAllocatedBytes: inout Int64,
@@ -955,12 +1411,17 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                 if !excludedDirectoryNames.isEmpty && excludedDirectoryNames.contains(childName) {
                     continue
                 }
-                let childPath = dirPrefix + childName
-                if !excludedMountPaths.isEmpty && excludedMountPaths.contains(childPath) {
-                    continue
+                if !excludedMountPaths.isEmpty {
+                    let childPath = dirPrefix + childName
+                    if excludedMountPaths.contains(childPath) {
+                        continue
+                    }
+                    totalDirectories += 1
+                    discoveredSubdirs.append(storeFullPath ? childPath : childName)
+                } else {
+                    totalDirectories += 1
+                    discoveredSubdirs.append(storeFullPath ? (dirPrefix + childName) : childName)
                 }
-                totalDirectories += 1
-                discoveredSubdirs.append(childPath)
             } else if objType == VLNK.rawValue {
                 // NEVER follow symlinks (`VLNK`) or include symlink target sizes!
                 continue

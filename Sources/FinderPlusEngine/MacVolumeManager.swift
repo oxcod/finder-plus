@@ -41,6 +41,11 @@ private final class WorkspaceObserverBox: Sendable {
 /// Enumerates mounted volumes, constructs FinderPlus sidebar sections (Favorites, Volumes, iCloud Drive,
 /// and Finder Color Tags), streams live mount/unmount updates, and ejects removable volumes safely.
 public struct MacVolumeManager: VolumeManagerProtocol, Sendable {
+    private static let ioQueue = DispatchQueue(
+        label: "com.finderplus.engine.volumes",
+        qos: .utility
+    )
+
     public let homeDirectoryURL: URL
 
     public init(homeDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser) {
@@ -48,7 +53,11 @@ public struct MacVolumeManager: VolumeManagerProtocol, Sendable {
     }
 
     public func listVolumes() async -> [VolumeInfo] {
-        Self.enumerateMountedVolumesSync()
+        await withCheckedContinuation { continuation in
+            Self.ioQueue.async {
+                continuation.resume(returning: Self.enumerateMountedVolumesSync())
+            }
+        }
     }
 
     public func sidebarItems(includeTags: Bool) async -> [SidebarItem] {
@@ -58,8 +67,20 @@ public struct MacVolumeManager: VolumeManagerProtocol, Sendable {
         let favorites = SidebarItem.defaultFavorites(home: homeDirectoryURL)
         items.append(contentsOf: favorites)
 
-        // 2. Mounted Volumes
-        let volumes = Self.enumerateMountedVolumesSync()
+        // 2. Mounted Volumes + 3. iCloud Drive probe offloaded to background I/O queue
+        let homeURL = homeDirectoryURL
+        let (volumes, iCloudDocsURL): ([VolumeInfo], URL?) = await withCheckedContinuation { continuation in
+            Self.ioQueue.async {
+                let enumerated = Self.enumerateMountedVolumesSync()
+                let candidateCloudURL = homeURL
+                    .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+                var isCloudDir: ObjCBool = false
+                let hasCloud = FileManager.default.fileExists(atPath: candidateCloudURL.path, isDirectory: &isCloudDir)
+                    && isCloudDir.boolValue
+                continuation.resume(returning: (enumerated, hasCloud ? candidateCloudURL : nil))
+            }
+        }
+
         for volume in volumes {
             let symbol: String
             if volume.isNetwork {
@@ -82,11 +103,7 @@ public struct MacVolumeManager: VolumeManagerProtocol, Sendable {
             ))
         }
 
-        // 3. iCloud Drive (if present on disk)
-        let iCloudDocsURL = homeDirectoryURL
-            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
-        var isCloudDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: iCloudDocsURL.path, isDirectory: &isCloudDir), isCloudDir.boolValue {
+        if let iCloudDocsURL {
             items.append(SidebarItem(
                 id: "cloud:icloud-drive",
                 title: "iCloud Drive",
@@ -115,8 +132,28 @@ public struct MacVolumeManager: VolumeManagerProtocol, Sendable {
     }
 
     public func observeVolumes() -> AsyncStream<[VolumeInfo]> {
-        AsyncStream { continuation in
-            continuation.yield(Self.enumerateMountedVolumesSync())
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let stateLock = Mutex<(terminated: Bool, refreshPending: Bool)>((false, false))
+
+            let scheduleRefresh: @Sendable () -> Void = {
+                let shouldDispatch = stateLock.withLock { state -> Bool in
+                    guard !state.terminated, !state.refreshPending else { return false }
+                    state.refreshPending = true
+                    return true
+                }
+                guard shouldDispatch else { return }
+                Self.ioQueue.async {
+                    let isTerminatedBefore = stateLock.withLock { state -> Bool in
+                        state.refreshPending = false
+                        return state.terminated
+                    }
+                    guard !isTerminatedBefore else { return }
+                    let snapshot = Self.enumerateMountedVolumesSync()
+                    let isTerminatedAfter = stateLock.withLock { $0.terminated }
+                    guard !isTerminatedAfter else { return }
+                    continuation.yield(snapshot)
+                }
+            }
 
             let observerBox = WorkspaceObserverBox()
             let center = NSWorkspace.shared.notificationCenter
@@ -128,14 +165,19 @@ public struct MacVolumeManager: VolumeManagerProtocol, Sendable {
 
             let registered = notificationNames.map { name in
                 center.addObserver(forName: name, object: nil, queue: nil) { _ in
-                    continuation.yield(Self.enumerateMountedVolumesSync())
+                    scheduleRefresh()
                 }
             }
             observerBox.store(registered)
 
             continuation.onTermination = { @Sendable _ in
+                stateLock.withLock { $0.terminated = true }
                 observerBox.tearDown()
             }
+
+            // Defer initial volume enumeration onto background `ioQueue` so callers
+            // (including `@MainActor`) never block on `mountedVolumeURLs` / `statfs`.
+            scheduleRefresh()
         }
     }
 
