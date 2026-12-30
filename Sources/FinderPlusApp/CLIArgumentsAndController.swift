@@ -335,9 +335,8 @@ final class FinderPlusAppController {
         guard let app = NSApp else { return }
         app.setActivationPolicy(.regular)
         workspace.startIfNeeded()
-        workspace.applyAppearanceToApplication()
-
         let window = ensureMainWindow()
+        workspace.applyAppearanceToApplication()
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }

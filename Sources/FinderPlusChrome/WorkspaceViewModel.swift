@@ -209,7 +209,7 @@ public final class WorkspaceViewModel {
         }
     }
 
-    public var systemIsDark: Bool = true
+    public var systemIsDark: Bool = WorkspaceViewModel.detectSystemIsDark()
 
     public var language: AppLanguage {
         settings.language.resolved
@@ -217,6 +217,10 @@ public final class WorkspaceViewModel {
 
     public var theme: ThemePalette {
         ThemeTokens.palette(for: settings.appearanceMode, systemIsDark: systemIsDark)
+    }
+
+    public var resolvedColorScheme: ColorScheme {
+        theme.isDark ? .dark : .light
     }
 
     // MARK: Multi-Pane Layout, Tabs & Sync Browsing
@@ -302,7 +306,7 @@ public final class WorkspaceViewModel {
 
     private struct PendingWatchBatch: Sendable {
         var affectedURLs: Set<URL> = []
-        var requiresFullRescan: Bool = false
+        var requiresRootRescan: Bool = false
     }
 
     private struct TransferStickyResolutions: Sendable {
@@ -313,7 +317,10 @@ public final class WorkspaceViewModel {
     @ObservationIgnored private var directoryViewStore: [String: DirectoryViewSettings] = [:]
     @ObservationIgnored private var scanGenerationBySlot: [PaneSlot: UInt64] = [:]
     @ObservationIgnored private var scanTasks: [PaneSlot: Task<Void, Never>] = [:]
+    @ObservationIgnored private var watcherScanTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var folderSizeTasks: [PaneSlot: Task<Void, Never>] = [:]
+    @ObservationIgnored private var silentFolderSizeRefreshTasksBySlot: [PaneSlot: [URL: Task<Void, Never>]] = [:]
+    @ObservationIgnored private var folderSizeCompletedAtByURL: [URL: Date] = [:]
     @ObservationIgnored private var pendingFolderSizesBySlot: [PaneSlot: [URL: FolderSizeState]] = [:]
     @ObservationIgnored private var folderSizeFlushTasks: [PaneSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var excludedDirectoriesSyncTask: Task<Void, Never>?
@@ -333,6 +340,8 @@ public final class WorkspaceViewModel {
     @ObservationIgnored private var progressClearTask: Task<Void, Never>?
     @ObservationIgnored private var isSyncNavigating: Bool = false
     @ObservationIgnored private var hasStartedLifecycle: Bool = false
+    @ObservationIgnored private var effectiveAppearanceObservation: NSKeyValueObservation?
+    @ObservationIgnored private var systemThemeObserver: NSObjectProtocol?
 
     // Per-Transfer Isolated Merge-First Conflict Continuation Queue
     @ObservationIgnored private var activeConflictTransferID: UUID?
@@ -447,7 +456,7 @@ public final class WorkspaceViewModel {
         guard !hasStartedLifecycle else { return }
         hasStartedLifecycle = true
 
-        refreshSystemAppearanceFlag()
+        installAppearanceObservers()
         applyAppearanceToApplication()
         BrowserUILanguageStore.shared.sync(settings.language)
 
@@ -506,7 +515,12 @@ public final class WorkspaceViewModel {
 
     public func shutdown() {
         for task in scanTasks.values { task.cancel() }
+        for task in watcherScanTasks.values { task.cancel() }
         for task in folderSizeTasks.values { task.cancel() }
+        for slotTasks in silentFolderSizeRefreshTasksBySlot.values {
+            for task in slotTasks.values { task.cancel() }
+        }
+        silentFolderSizeRefreshTasksBySlot.removeAll()
         for task in folderSizeFlushTasks.values { task.cancel() }
         excludedDirectoriesSyncTask?.cancel()
         for task in gitTasks.values { task.cancel() }
@@ -519,6 +533,12 @@ public final class WorkspaceViewModel {
         statusClearTask?.cancel()
         toastClearTask?.cancel()
         progressClearTask?.cancel()
+        effectiveAppearanceObservation?.invalidate()
+        effectiveAppearanceObservation = nil
+        if let systemThemeObserver {
+            DistributedNotificationCenter.default().removeObserver(systemThemeObserver)
+            self.systemThemeObserver = nil
+        }
 
         // Resume any pending conflict continuations with `.skip` so tasks never leak on teardown
         if let activeCont = activeConflictContinuation {
@@ -539,11 +559,42 @@ public final class WorkspaceViewModel {
         }
     }
 
-    public func refreshSystemAppearanceFlag() {
-        if let app = NSApp {
+    public static func detectSystemIsDark() -> Bool {
+        if let app = NSApp, app.appearance == nil {
             let match = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
-            systemIsDark = (match != .aqua)
+            return match == .darkAqua
         }
+        let style = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleInterfaceStyle"] as? String
+        return style?.caseInsensitiveCompare("Dark") == .orderedSame
+    }
+
+    private func installAppearanceObservers() {
+        if effectiveAppearanceObservation == nil, let app = NSApp {
+            effectiveAppearanceObservation = app.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshSystemAppearanceFlag()
+                }
+            }
+        }
+        if systemThemeObserver == nil {
+            systemThemeObserver = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshSystemAppearanceFlag()
+                }
+            }
+        }
+    }
+
+    public func refreshSystemAppearanceFlag() {
+        let detected = Self.detectSystemIsDark()
+        if systemIsDark != detected {
+            systemIsDark = detected
+        }
+        syncWindowAppearances()
     }
 
     public func applyAppearanceToApplication() {
@@ -554,9 +605,25 @@ public final class WorkspaceViewModel {
         case .light:
             app.appearance = NSAppearance(named: .aqua)
         case .system:
+            // Keep NSApp.appearance = nil so NSApp.effectiveAppearance tracks macOS
+            // Automatic Light/Dark transitions live via KVO.
             app.appearance = nil
         }
         refreshSystemAppearanceFlag()
+    }
+
+    private func syncWindowAppearances() {
+        guard let app = NSApp else { return }
+        let targetName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
+        let targetAppearance = NSAppearance(named: targetName)
+        for window in app.windows {
+            if window.appearance?.name != targetName {
+                window.appearance = targetAppearance
+            }
+            if let sheet = window.attachedSheet, sheet.appearance?.name != targetName {
+                sheet.appearance = targetAppearance
+            }
+        }
     }
 
     // MARK: - Active Pane & Tab Accessors
@@ -1098,7 +1165,10 @@ public final class WorkspaceViewModel {
         let directoryURL = tab.directoryURL.standardizedFileURL
 
         scanTasks[targetSlot]?.cancel()
+        watcherScanTasks[targetSlot]?.cancel()
+        watcherScanTasks.removeValue(forKey: targetSlot)
         folderSizeTasks[targetSlot]?.cancel()
+        cancelSilentFolderSizeRefreshes(in: targetSlot)
         folderSizeFlushTasks[targetSlot]?.cancel()
         folderSizeFlushTasks.removeValue(forKey: targetSlot)
         pendingFolderSizesBySlot.removeValue(forKey: targetSlot)
@@ -1384,6 +1454,7 @@ public final class WorkspaceViewModel {
     public func startFolderSizeStream(for slot: PaneSlot? = nil, forceRefresh: Bool = false) {
         let targetSlot = slot ?? activeSlot
         folderSizeTasks[targetSlot]?.cancel()
+        cancelSilentFolderSizeRefreshes(in: targetSlot)
         folderSizeFlushTasks[targetSlot]?.cancel()
         folderSizeFlushTasks.removeValue(forKey: targetSlot)
         pendingFolderSizesBySlot.removeValue(forKey: targetSlot)
@@ -1396,6 +1467,12 @@ public final class WorkspaceViewModel {
             .filter { $0.isDirectory && !$0.isPackage && !$0.isSymlink }
             .map(\.url)
         guard !folderURLs.isEmpty else { return }
+
+        if forceRefresh {
+            for url in folderURLs {
+                folderSizeCompletedAtByURL.removeValue(forKey: url.standardizedFileURL)
+            }
+        }
 
         let maxHint = state.maxSiblingLogicalBytes
         let excludedDirs = settings.effectiveFolderSizeExcludedDirectories
@@ -1469,7 +1546,19 @@ public final class WorkspaceViewModel {
         }
 
         for (url, sz) in buffered {
-            state.folderSizes[url] = sz
+            if case .calculating(let incomingBytes, let incomingFiles) = sz,
+               case .calculating(let existingBytes, let existingFiles) = state.folderSizes[url],
+               incomingBytes < existingBytes {
+                state.folderSizes[url] = .calculating(
+                    partialBytes: existingBytes,
+                    fileCount: max(existingFiles, incomingFiles)
+                )
+            } else {
+                state.folderSizes[url] = sz
+            }
+            if sz.isReady {
+                folderSizeCompletedAtByURL[url.standardizedFileURL] = Date()
+            }
         }
 
         // Update item `.size` in-place and recompute `maxSiblingLogicalBytes` without full resort
@@ -1526,9 +1615,11 @@ public final class WorkspaceViewModel {
         let folderSizesRef = services.folderSizes
 
         if recalculateVisiblePanes {
+            folderSizeCompletedAtByURL.removeAll()
             for slot in PaneSlot.allCases {
                 folderSizeTasks[slot]?.cancel()
                 folderSizeTasks.removeValue(forKey: slot)
+                cancelSilentFolderSizeRefreshes(in: slot)
                 folderSizeFlushTasks[slot]?.cancel()
                 folderSizeFlushTasks.removeValue(forKey: slot)
                 pendingFolderSizesBySlot.removeValue(forKey: slot)
@@ -1707,27 +1798,265 @@ public final class WorkspaceViewModel {
         event: DirectoryChangeEvent
     ) {
         var batch = pendingWatchBatchBySlot[slot] ?? PendingWatchBatch()
-        batch.affectedURLs.formUnion(event.affectedURLs.map(\.standardizedFileURL))
-        if event.flags.contains(.rootChanged) || event.flags.contains(.mustRescanSubdirectories) {
-            batch.requiresFullRescan = true
+        let standardizedAffected = event.affectedURLs.map(\.standardizedFileURL)
+        batch.affectedURLs.formUnion(standardizedAffected)
+        if event.flags.contains(.rootChanged) {
+            batch.requiresRootRescan = true
+        } else if event.flags.contains(.mustRescanSubdirectories) {
+            // Only treat coalesced subtree rescan flags as a root-listing change if they were not
+            // strictly confined to deep descendant paths (e.g. `/Users/pkq/Library/...` when viewing `/`).
+            if standardizedAffected.isEmpty
+                || standardizedAffected.contains(where: { Self.isRootOrDirectChild($0, of: directoryURL) }) {
+                batch.requiresRootRescan = true
+            }
         }
         pendingWatchBatchBySlot[slot] = batch
 
         watchDebounceTasks[slot]?.cancel()
         watchDebounceTasks[slot] = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(90))
+            try? await Task.sleep(for: .milliseconds(120))
             guard let self, !Task.isCancelled else { return }
             let consumed = self.pendingWatchBatchBySlot.removeValue(forKey: slot) ?? PendingWatchBatch()
             guard self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else { return }
 
-            await self.services.gitStatus.invalidate(for: directoryURL)
-            if consumed.requiresFullRescan || consumed.affectedURLs.isEmpty {
-                await self.services.folderSizes.invalidate(at: directoryURL)
+            let hasDirectListingChange = consumed.requiresRootRescan
+                || consumed.affectedURLs.isEmpty
+                || consumed.affectedURLs.contains { Self.isRootOrDirectChild($0, of: directoryURL) }
+
+            let currentState = self.paneStates[slot]
+            let displayedDirsByPath: [String: FileItem] = Dictionary(
+                uniqueKeysWithValues: (currentState?.displayedItems ?? [])
+                    .filter { $0.isDirectory && !$0.isPackage && !$0.isSymlink }
+                    .map { ($0.url.standardizedFileURL.path, $0) }
+            )
+            let excludedDirs = self.settings.effectiveFolderSizeExcludedDirectories
+
+            var affectedVisibleChildDirs: Set<URL> = []
+            for affected in consumed.affectedURLs {
+                if let childPath = Self.immediateChildPath(of: directoryURL, containing: affected),
+                   let item = displayedDirsByPath[childPath],
+                   !AppSettings.isExcludedDirectoryName(item.name, in: excludedDirs) {
+                    affectedVisibleChildDirs.insert(item.url)
+                }
             }
-            for url in consumed.affectedURLs {
-                await self.services.folderSizes.invalidate(at: url)
+
+            let shouldRefreshGit = self.settings.showGitStatusBadges
+                && (hasDirectListingChange || currentState?.gitStatus != nil)
+
+            // Ignore pure deep-descendant background noise inside hidden or excluded subtrees
+            // (for example `/private/var/log/...` while viewing `/`).
+            if !hasDirectListingChange && affectedVisibleChildDirs.isEmpty && !shouldRefreshGit {
+                return
             }
-            self.reloadDirectory(in: slot, preserveSelection: true)
+
+            if shouldRefreshGit {
+                await self.services.gitStatus.invalidate(for: directoryURL)
+            }
+
+            if hasDirectListingChange {
+                self.refreshDirectoryListingFromWatcher(
+                    in: slot,
+                    expectedDirectoryURL: directoryURL,
+                    refreshGit: shouldRefreshGit
+                )
+            } else if shouldRefreshGit {
+                let expectedGen = self.scanGenerationBySlot[slot] ?? 0
+                self.startGitStatusEnrichment(
+                    for: directoryURL,
+                    in: slot,
+                    expectedGeneration: expectedGen
+                )
+            }
+
+            if self.settings.calculateFolderSizesAutomatically && !affectedVisibleChildDirs.isEmpty {
+                self.scheduleSilentWatcherFolderSizeRefreshes(
+                    for: affectedVisibleChildDirs,
+                    in: slot,
+                    directoryURL: directoryURL
+                )
+            }
+        }
+    }
+
+    private func refreshDirectoryListingFromWatcher(
+        in slot: PaneSlot,
+        expectedDirectoryURL directoryURL: URL,
+        refreshGit: Bool
+    ) {
+        watcherScanTasks[slot]?.cancel()
+        let expectedTabID = activeTab(for: slot).id
+        let expectedGen = scanGenerationBySlot[slot] ?? 0
+        let scannerRef = services.scanner
+
+        watcherScanTasks[slot] = Task { [weak self] in
+            do {
+                let snapshot = try await scannerRef.scanDirectory(
+                    at: directoryURL,
+                    includeHidden: true
+                )
+                guard let self, !Task.isCancelled else { return }
+                guard self.scanGenerationBySlot[slot] == expectedGen else { return }
+                let activeNow = self.activeTab(for: slot)
+                guard activeNow.id == expectedTabID,
+                      activeNow.directoryURL.standardizedFileURL == directoryURL else { return }
+
+                var state = self.paneStates[slot] ?? PaneRuntimeState()
+                let previousURLs = Set(state.rawItems.map(\.url))
+                state.rawItems = snapshot.items
+                state.scanDurationMicroseconds = snapshot.scanDurationMicroseconds
+                state.isLoading = false
+                state.errorMessage = nil
+
+                let currentURLs = Set(snapshot.items.map(\.url))
+                state.folderSizes = state.folderSizes.filter { currentURLs.contains($0.key) }
+                if let renameURL = state.inlineRenameTargetURL, !currentURLs.contains(renameURL) {
+                    state.inlineRenameTargetURL = nil
+                }
+
+                self.paneStates[slot] = state
+                self.recomputeDisplayedItems(in: slot)
+
+                if refreshGit {
+                    self.startGitStatusEnrichment(
+                        for: directoryURL,
+                        in: slot,
+                        expectedGeneration: expectedGen
+                    )
+                }
+
+                if self.settings.calculateFolderSizesAutomatically {
+                    let excludedDirs = self.settings.effectiveFolderSizeExcludedDirectories
+                    let newlyAddedFolderURLs = Set(
+                        (self.paneStates[slot]?.displayedItems ?? [])
+                            .filter { item in
+                                item.isDirectory
+                                    && !item.isPackage
+                                    && !item.isSymlink
+                                    && !AppSettings.isExcludedDirectoryName(item.name, in: excludedDirs)
+                                    && (!previousURLs.contains(item.url) || self.paneStates[slot]?.folderSizes[item.url] == nil)
+                            }
+                            .map { $0.url.standardizedFileURL }
+                    )
+                    if !newlyAddedFolderURLs.isEmpty {
+                        self.scheduleSilentWatcherFolderSizeRefreshes(
+                            for: newlyAddedFolderURLs,
+                            in: slot,
+                            directoryURL: directoryURL
+                        )
+                    }
+                }
+            } catch {
+                // Keep current listing intact on transient watcher rescan error.
+            }
+        }
+    }
+
+    private func scheduleSilentWatcherFolderSizeRefreshes(
+        for folderURLs: Set<URL>,
+        in slot: PaneSlot,
+        directoryURL: URL
+    ) {
+        let expectedGen = scanGenerationBySlot[slot] ?? 0
+        let folderSizesRef = services.folderSizes
+        let now = Date()
+
+        for rawURL in folderURLs {
+            let folderURL = rawURL.standardizedFileURL
+            let currentSizeState = paneStates[slot]?.folderSizes[folderURL]
+
+            // Never cancel or restart an already in-flight folder walk due to background FSEvents churn!
+            if let currentSizeState, currentSizeState.isCalculating {
+                continue
+            }
+            if silentFolderSizeRefreshTasksBySlot[slot]?[folderURL] != nil {
+                continue
+            }
+
+            if case .ready(_, _, let fileCount, let directoryCount, _) = currentSizeState {
+                let cooldown = Self.watcherFolderSizeCooldownSeconds(
+                    fileCount: fileCount,
+                    directoryCount: directoryCount
+                )
+                if let completedAt = folderSizeCompletedAtByURL[folderURL],
+                   now.timeIntervalSince(completedAt) < cooldown {
+                    continue
+                }
+            }
+
+            let shouldForceRefresh = (currentSizeState?.isReady == true)
+            let task = Task { [weak self] in
+                defer {
+                    self?.silentFolderSizeRefreshTasksBySlot[slot]?.removeValue(forKey: folderURL)
+                }
+                guard let info = try? await folderSizesRef.calculateFolderSize(
+                    at: folderURL,
+                    forceRefresh: shouldForceRefresh
+                ) else {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                guard self.scanGenerationBySlot[slot] == expectedGen,
+                      self.activeTab(for: slot).directoryURL.standardizedFileURL == directoryURL else {
+                    return
+                }
+                let maxHint = self.paneStates[slot]?.maxSiblingLogicalBytes ?? 0
+                let readyState = FolderSizeState.ready(
+                    from: info,
+                    maxSiblingBytes: max(maxHint, info.logicalBytes)
+                )
+                self.enqueueFolderSizeUpdate(
+                    url: folderURL,
+                    sizeState: readyState,
+                    in: slot,
+                    directoryURL: directoryURL,
+                    expectedGeneration: expectedGen
+                )
+            }
+            silentFolderSizeRefreshTasksBySlot[slot, default: [:]][folderURL] = task
+        }
+    }
+
+    private func cancelSilentFolderSizeRefreshes(in slot: PaneSlot) {
+        if let tasks = silentFolderSizeRefreshTasksBySlot.removeValue(forKey: slot) {
+            for task in tasks.values {
+                task.cancel()
+            }
+        }
+    }
+
+    private static func isRootOrDirectChild(_ candidate: URL, of directory: URL) -> Bool {
+        let dirPath = directory.standardizedFileURL.path
+        let candPath = candidate.standardizedFileURL.path
+        if candPath == dirPath { return true }
+        let prefix = dirPath.hasSuffix("/") ? dirPath : (dirPath + "/")
+        guard candPath.hasPrefix(prefix) else { return false }
+        let rel = candPath.dropFirst(prefix.count)
+        return !rel.isEmpty && !rel.contains("/")
+    }
+
+    private static func immediateChildPath(of directory: URL, containing candidate: URL) -> String? {
+        let dirPath = directory.standardizedFileURL.path
+        let candPath = candidate.standardizedFileURL.path
+        let prefix = dirPath.hasSuffix("/") ? dirPath : (dirPath + "/")
+        guard candPath.hasPrefix(prefix) else { return nil }
+        let rel = candPath.dropFirst(prefix.count)
+        guard !rel.isEmpty else { return nil }
+        if let slashIdx = rel.firstIndex(of: "/") {
+            let firstComponent = String(rel[..<slashIdx])
+            return prefix + firstComponent
+        }
+        return candPath
+    }
+
+    private static func watcherFolderSizeCooldownSeconds(fileCount: Int, directoryCount: Int) -> TimeInterval {
+        if fileCount < 1_000 && directoryCount < 200 {
+            return 2.0
+        } else if fileCount < 10_000 {
+            return 15.0
+        } else if fileCount < 50_000 {
+            return 60.0
+        } else {
+            return 300.0
         }
     }
 

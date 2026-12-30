@@ -1047,12 +1047,13 @@ final class DetailsTableBrowserViewController: NSViewController, NSTableViewData
         let directoryChanged = (currentDirectoryURL != nextConfig.directoryURL)
         currentDirectoryURL = nextConfig.directoryURL
 
+        let themeChanged = (prevConfig.theme != nextConfig.theme)
         if !isInitialMount && !directoryChanged && !metricsChanged && displayedURLs == nextURLs {
             // Fast 120Hz Path: Same ordered rows (e.g. async `folderSizes` streamed in, `gitStatus` arrived,
-            // `cutState` toggled, `isActivePane` changed, `language` toggled, or `inlineRenameTargetURL` changed).
+            // `cutState` toggled, `isActivePane` changed, `language` toggled, `theme` switched, or `inlineRenameTargetURL` changed).
             // Update ONLY visible / materialized rows in-place — zero scroll reset, zero selection flicker, active rename preserved!
             displayedItems = nextConfig.items
-            if languageChanged || excludedSetChanged {
+            if languageChanged || excludedSetChanged || themeChanged {
                 refreshAllMaterializedRows()
             } else {
                 refreshVisibleRowsInPlace(

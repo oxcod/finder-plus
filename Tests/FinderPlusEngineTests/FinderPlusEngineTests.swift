@@ -1176,4 +1176,79 @@ struct FinderPlusEngineTests {
             }
         }
     }
+
+    @Test("DarwinFolderSizeService discovers child mount-point boundaries and excludes them from recursive walks")
+    func folderSizeSkipsNestedMountPointBoundaries() throws {
+        let systemMounts = DarwinFolderSizeService.childMountPointPaths(under: "/System")
+        #expect(systemMounts.contains("/System/Volumes/Data"))
+        #expect(systemMounts.contains("/System/Volumes/VM"))
+        #expect(!systemMounts.contains("/System"))
+
+        let dataVolumeMounts = DarwinFolderSizeService.childMountPointPaths(under: "/System/Volumes/Data")
+        #expect(!dataVolumeMounts.contains("/System/Volumes/Data"))
+
+        let rootMounts = DarwinFolderSizeService.childMountPointPaths(under: "/")
+        #expect(rootMounts.contains("/dev"))
+        #expect(!rootMounts.contains("/"))
+
+        // Verify `parseMinimalRecordsFromBuffer` skips directories matching `excludedMountPaths`
+        // Layout: length(4) + returned(20) + error(4) + nameRef(8 @ +28) + objType(4 @ +36) + name("Data\0" @ +40)
+        var dirBuf = [UInt8](repeating: 0, count: 64)
+        dirBuf.withUnsafeMutableBytes { raw in
+            raw.storeBytes(of: UInt32(64), toByteOffset: 0, as: UInt32.self)
+            var ret = attribute_set_t()
+            ret.commonattr = ATTR_CMN_RETURNED_ATTRS | attrgroup_t(ATTR_CMN_NAME) | attrgroup_t(ATTR_CMN_OBJTYPE)
+            raw.storeBytes(of: ret, toByteOffset: 4, as: attribute_set_t.self)
+            raw.storeBytes(of: UInt32(0), toByteOffset: 24, as: UInt32.self)
+            let nameRef = attrreference_t(attr_dataoffset: 12, attr_length: 5)
+            raw.storeBytes(of: nameRef, toByteOffset: 28, as: attrreference_t.self)
+            raw.storeBytes(of: fsobj_type_t(VDIR.rawValue), toByteOffset: 36, as: fsobj_type_t.self)
+            let nameBytes: [UInt8] = Array("Data".utf8) + [0]
+            for (idx, b) in nameBytes.enumerated() {
+                raw[40 + idx] = b
+            }
+
+            var subdirsSkipped: [String] = []
+            var logical: Int64 = 0
+            var alloc: Int64 = 0
+            var files = 0
+            var dirsSkipped = 0
+            var nextThresh = 4_096
+            DarwinFolderSizeService.parseMinimalRecordsFromBuffer(
+                buffer: raw.baseAddress!,
+                bufferByteLength: raw.count,
+                entryCount: 1,
+                dirPrefix: "/System/Volumes/",
+                excludedMountPaths: ["/System/Volumes/Data"],
+                discoveredSubdirs: &subdirsSkipped,
+                totalLogicalBytes: &logical,
+                totalAllocatedBytes: &alloc,
+                totalFiles: &files,
+                totalDirectories: &dirsSkipped,
+                nextProgressThreshold: &nextThresh,
+                onProgress: { _, _ in }
+            )
+            #expect(subdirsSkipped.isEmpty)
+            #expect(dirsSkipped == 0)
+
+            var subdirsIncluded: [String] = []
+            var dirsIncluded = 0
+            DarwinFolderSizeService.parseMinimalRecordsFromBuffer(
+                buffer: raw.baseAddress!,
+                bufferByteLength: raw.count,
+                entryCount: 1,
+                dirPrefix: "/System/Volumes/",
+                excludedMountPaths: [],
+                discoveredSubdirs: &subdirsIncluded,
+                totalLogicalBytes: &logical,
+                totalAllocatedBytes: &alloc,
+                totalFiles: &files,
+                totalDirectories: &dirsIncluded,
+                nextProgressThreshold: &nextThresh,
+                onProgress: { _, _ in }
+            )
+            #expect(subdirsIncluded == ["/System/Volumes/Data"])
+            #expect(dirsIncluded == 1)
+        }
+    }
 }

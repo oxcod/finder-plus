@@ -1030,7 +1030,7 @@ public struct FileInfoSheetView: View {
                                         .opacity(someHaveColor && !allHaveColor ? 0.65 : 1.0)
                                         .overlay(
                                             Circle()
-                                                .strokeBorder(Color.white, lineWidth: allHaveColor ? 2 : (someHaveColor ? 1 : 0))
+                                                .strokeBorder(theme.textPrimary.swiftUIColor, lineWidth: allHaveColor ? 2 : (someHaveColor ? 1 : 0))
                                         )
                                 }
                                 .buttonStyle(.plain)

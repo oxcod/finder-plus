@@ -58,6 +58,7 @@ private actor WalkConcurrencyLimiter {
 public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     public static let defaultMaxCacheEntries = 4_096
     private static let progressReportFileInterval = 4_096
+    private static let minProgressReportIntervalNs: UInt64 = 150_000_000 // 150ms wall-clock throttle
     private static let walkQueue = DispatchQueue(
         label: "com.finderplus.engine.folder-sizer",
         qos: .utility,
@@ -82,6 +83,8 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         let task: Task<FolderSizeInfo, Error>
         var subscribers: Set<UUID>
         var progressListeners: [UUID: @Sendable (Int64, Int) -> Void]
+        var lastPartialBytes: Int64 = 0
+        var lastFileCount: Int = 0
     }
 
     private let maxCacheEntries: Int
@@ -144,8 +147,8 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     public func cachedSize(for url: URL) async -> FolderSizeState {
         let key = normalizeKey(url)
         guard var entry = cache[key] else {
-            if inFlight[key] != nil {
-                return .calculating(partialBytes: 0, fileCount: 0)
+            if let job = inFlight[key] {
+                return .calculating(partialBytes: job.lastPartialBytes, fileCount: job.lastFileCount)
             }
             return .uncalculated
         }
@@ -300,7 +303,15 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         }
 
         for rawURL in pendingURLs {
-            continuation.yield((rawURL, .calculating(partialBytes: 0, fileCount: 0)))
+            let key = normalizeKey(rawURL)
+            if let existing = inFlight[key] {
+                continuation.yield((
+                    rawURL,
+                    .calculating(partialBytes: existing.lastPartialBytes, fileCount: existing.lastFileCount)
+                ))
+            } else {
+                continuation.yield((rawURL, .calculating(partialBytes: 0, fileCount: 0)))
+            }
         }
 
         if pendingURLs.isEmpty {
@@ -513,9 +524,13 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
     }
 
     private func broadcastProgress(key: URL, jobID: UUID, partialBytes: Int64, fileCount: Int) {
-        guard let job = inFlight[key], job.id == jobID else { return }
+        guard var job = inFlight[key], job.id == jobID else { return }
+        guard partialBytes > job.lastPartialBytes || fileCount > job.lastFileCount else { return }
+        job.lastPartialBytes = max(job.lastPartialBytes, partialBytes)
+        job.lastFileCount = max(job.lastFileCount, fileCount)
+        inFlight[key] = job
         for callback in job.progressListeners.values {
-            callback(partialBytes, fileCount)
+            callback(job.lastPartialBytes, job.lastFileCount)
         }
     }
 
@@ -600,6 +615,66 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         return targetPath.hasPrefix(candidatePrefix)
     }
 
+    // MARK: - Thread-Safe Child Mount-Point Boundary Discovery (`getfsstat`)
+
+    /// Returns all currently mounted filesystem paths that are strict descendants of `rootPath`,
+    /// preventing recursive folder walks from crossing volume boundaries (such as `/System/Volumes/Data`,
+    /// `/System/Volumes/VM`, `/Volumes/*`, `/dev`, or autofs/network mounts).
+    static func childMountPointPaths(under rootPath: String) -> Set<String> {
+        let normalizedRoot = normalizeMountPath(rootPath)
+        let rootPrefix = normalizedRoot == "/" ? "/" : (normalizedRoot + "/")
+
+        let canonicalRoot: String = {
+            var resolved = [CChar](repeating: 0, count: Int(PATH_MAX) + 4)
+            let ok = normalizedRoot.withCString { Darwin.realpath($0, &resolved) != nil }
+            if ok {
+                let bytes = resolved.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                return normalizeMountPath(String(decoding: bytes, as: UTF8.self))
+            }
+            return normalizedRoot
+        }()
+        let canonicalPrefix = canonicalRoot == "/" ? "/" : (canonicalRoot + "/")
+
+        let count = Darwin.getfsstat(nil, 0, MNT_NOWAIT)
+        guard count > 0 else { return [] }
+
+        let capacity = Int(count) + 8
+        var stats = Array(repeating: statfs(), count: capacity)
+        let byteSize = Int32(capacity * MemoryLayout<statfs>.stride)
+        let fetched = stats.withUnsafeMutableBufferPointer { buf -> Int32 in
+            Darwin.getfsstat(buf.baseAddress, byteSize, MNT_NOWAIT)
+        }
+        guard fetched > 0 else { return [] }
+
+        var excluded: Set<String> = []
+        for idx in 0..<Int(fetched) {
+            let mntPath: String = withUnsafePointer(to: stats[idx].f_mntonname) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStr in
+                    normalizeMountPath(String(cString: cStr))
+                }
+            }
+            if mntPath != normalizedRoot && mntPath.hasPrefix(rootPrefix) {
+                excluded.insert(mntPath)
+            }
+            if canonicalRoot != normalizedRoot,
+               mntPath != canonicalRoot,
+               mntPath.hasPrefix(canonicalPrefix) {
+                let rel = String(mntPath.dropFirst(canonicalPrefix.count))
+                excluded.insert(rootPrefix + rel)
+            }
+        }
+        return excluded
+    }
+
+    private static func normalizeMountPath(_ raw: String) -> String {
+        guard raw.count > 1, raw.hasSuffix("/") else { return raw }
+        var trimmed = raw
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+
     // MARK: - Minimal `getattrlistbulk` Iterative Tree Walker (Max 1 FD Open at Any Instant!)
 
     private static func walkFolderSizeSync(
@@ -633,6 +708,8 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
             )
         }
 
+        let excludedMountPaths = childMountPointPaths(under: rootPath)
+
         var cmn: attrgroup_t = ATTR_CMN_RETURNED_ATTRS
         cmn |= attrgroup_t(ATTR_CMN_NAME)
         cmn |= attrgroup_t(ATTR_CMN_ERROR)
@@ -655,6 +732,15 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         var totalFiles = 0
         var totalDirectories = 0
         var nextProgressThreshold = progressReportFileInterval
+        var lastProgressEmitNs: UInt64 = 0
+
+        let throttledProgress: (Int64, Int) -> Void = { bytes, files in
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if lastProgressEmitNs == 0 || nowNs &- lastProgressEmitNs >= minProgressReportIntervalNs {
+                lastProgressEmitNs = nowNs
+                onProgress(bytes, files)
+            }
+        }
 
         var stack: [String] = [rootPath]
         stack.reserveCapacity(64)
@@ -673,6 +759,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                 directoryPath: currentDir,
                 isRoot: isRoot,
                 excludedDirectoryNames: excludedDirectoryNames,
+                excludedMountPaths: excludedMountPaths,
                 attrList: &attrList,
                 buffer: buffer,
                 bufferSize: bufferSize,
@@ -682,7 +769,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                 totalFiles: &totalFiles,
                 totalDirectories: &totalDirectories,
                 nextProgressThreshold: &nextProgressThreshold,
-                onProgress: onProgress
+                onProgress: throttledProgress
             )
 
             if !subdirs.isEmpty {
@@ -704,6 +791,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         directoryPath: String,
         isRoot: Bool,
         excludedDirectoryNames: Set<String>,
+        excludedMountPaths: Set<String>,
         attrList: inout attrlist,
         buffer: UnsafeMutableRawPointer,
         bufferSize: Int,
@@ -760,6 +848,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                 entryCount: Int(count),
                 dirPrefix: dirPrefix,
                 excludedDirectoryNames: excludedDirectoryNames,
+                excludedMountPaths: excludedMountPaths,
                 discoveredSubdirs: &discoveredSubdirs,
                 totalLogicalBytes: &totalLogicalBytes,
                 totalAllocatedBytes: &totalAllocatedBytes,
@@ -781,6 +870,7 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
         entryCount: Int,
         dirPrefix: String,
         excludedDirectoryNames: Set<String> = [],
+        excludedMountPaths: Set<String> = [],
         discoveredSubdirs: inout [String],
         totalLogicalBytes: inout Int64,
         totalAllocatedBytes: inout Int64,
@@ -865,8 +955,12 @@ public actor DarwinFolderSizeService: FolderSizeServiceProtocol {
                 if !excludedDirectoryNames.isEmpty && excludedDirectoryNames.contains(childName) {
                     continue
                 }
+                let childPath = dirPrefix + childName
+                if !excludedMountPaths.isEmpty && excludedMountPaths.contains(childPath) {
+                    continue
+                }
                 totalDirectories += 1
-                discoveredSubdirs.append(dirPrefix + childName)
+                discoveredSubdirs.append(childPath)
             } else if objType == VLNK.rawValue {
                 // NEVER follow symlinks (`VLNK`) or include symlink target sizes!
                 continue

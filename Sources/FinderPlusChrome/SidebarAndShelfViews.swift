@@ -19,7 +19,10 @@ public struct FinderPlusSidebarView: View {
         let lang = viewModel.settings.language
 
         ZStack {
-            SidebarVisualEffectBackground(fallbackColor: theme.surfaceSidebarFallback.nsColor)
+            SidebarVisualEffectBackground(
+                fallbackColor: theme.surfaceSidebarFallback.nsColor,
+                isDark: theme.isDark
+            )
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -566,6 +569,7 @@ public struct FinderPlusSidebarView: View {
 
 struct SidebarVisualEffectBackground: NSViewRepresentable {
     let fallbackColor: NSColor
+    let isDark: Bool
 
     func makeNSView(context: Context) -> NSView {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
@@ -578,11 +582,17 @@ struct SidebarVisualEffectBackground: NSViewRepresentable {
         effectView.material = .sidebar
         effectView.blendingMode = .withinWindow
         effectView.state = .followsWindowActiveState
+        effectView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         return effectView
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        if !(nsView is NSVisualEffectView) {
+        if let effectView = nsView as? NSVisualEffectView {
+            let targetName: NSAppearance.Name = isDark ? .darkAqua : .aqua
+            if effectView.appearance?.name != targetName {
+                effectView.appearance = NSAppearance(named: targetName)
+            }
+        } else {
             nsView.layer?.backgroundColor = fallbackColor.cgColor
         }
     }

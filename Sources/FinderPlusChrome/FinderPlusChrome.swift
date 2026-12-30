@@ -175,7 +175,7 @@ public struct FinderPlusRootView: View {
             )
         )
         .frame(minWidth: 900, minHeight: 600)
-        .preferredColorScheme(colorSchemeForAppearance(vm.settings.appearanceMode))
+        .preferredColorScheme(vm.resolvedColorScheme)
         .onAppear {
             vm.startIfNeeded()
         }
@@ -189,6 +189,7 @@ public struct FinderPlusRootView: View {
             )
         ) { conflict in
             ConflictResolutionSheetView(conflict: conflict, viewModel: vm)
+                .preferredColorScheme(vm.resolvedColorScheme)
         }
         .sheet(
             item: Binding(
@@ -197,6 +198,7 @@ public struct FinderPlusRootView: View {
             )
         ) { req in
             BatchRenameSheetView(request: req, viewModel: vm)
+                .preferredColorScheme(vm.resolvedColorScheme)
         }
         .sheet(
             item: Binding(
@@ -205,6 +207,7 @@ public struct FinderPlusRootView: View {
             )
         ) { req in
             NewItemTemplateSheetView(request: req, viewModel: vm)
+                .preferredColorScheme(vm.resolvedColorScheme)
         }
         .sheet(
             item: Binding(
@@ -213,6 +216,7 @@ public struct FinderPlusRootView: View {
             )
         ) { req in
             FileInfoSheetView(request: req, viewModel: vm)
+                .preferredColorScheme(vm.resolvedColorScheme)
         }
         .sheet(
             item: Binding(
@@ -221,6 +225,7 @@ public struct FinderPlusRootView: View {
             )
         ) { req in
             PermanentDeleteSheetView(request: req, viewModel: vm)
+                .preferredColorScheme(vm.resolvedColorScheme)
         }
         .sheet(
             isPresented: Binding(
@@ -229,6 +234,7 @@ public struct FinderPlusRootView: View {
             )
         ) {
             SettingsSheetView(viewModel: vm)
+                .preferredColorScheme(vm.resolvedColorScheme)
         }
         .sheet(
             isPresented: Binding(
@@ -237,6 +243,7 @@ public struct FinderPlusRootView: View {
             )
         ) {
             SaveWorkspaceSheetView(viewModel: vm)
+                .preferredColorScheme(vm.resolvedColorScheme)
         }
     }
 
@@ -253,14 +260,6 @@ public struct FinderPlusRootView: View {
                     NSCursor.pop()
                 }
             }
-    }
-
-    private func colorSchemeForAppearance(_ mode: AppAppearanceMode) -> ColorScheme? {
-        switch mode {
-        case .dark: .dark
-        case .light: .light
-        case .system: nil
-        }
     }
 }
 
